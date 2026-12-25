@@ -127,7 +127,7 @@ test("not shortened: errors, plain text, tools without a short form, answers tha
     ["gma3_preset", result({ preset: "1.1", note: "x" }, true)],
     ["gma3_preset", { content: [{ type: "text" as const, text: "plain" }] }],
     ["gma3_preset", { content: [{ type: "text" as const, text: "{broken" }] }],
-    ["gma3_save_show", result({ note: "x", value: 1.23456 })],
+    ["gma3_dump", result({ note: "x", value: 1.23456 })],
     ["gma3_patch_list", result({ total: 0, fixtures: [] })],
   ] as const) assert.equal(shortenResult(tool, r), r);
   assert.deepEqual(condense({ a: [1.23456, "x", null] }), { a: [1.235, "x", null] });
@@ -141,4 +141,57 @@ test("cues of several sequences: one short listing each, a missing sequence keep
   assert.deepEqual(expand(s.sequences[0].items).map((r: any) => [r.name, r.TrigType]), [["C1", "Go"], ["C2", "Go"], ["C3", "Go"]]);
   assert.deepEqual(s.sequences[0].playback, { active: true });
   assert.equal(s.sequences[2].error, "no object found");
+});
+
+test("a wheel's selectors: shared fields once, every slot's channel sets and DMX ranges kept", () => {
+  const sel = (channelSet: string, dmxFrom: number, dmxTo: number) => ({ mode: "Mode 1", channel: "Head_Gobo1", attribute: "Gobo1", channelSet, bits: 8, dmxFrom, dmxTo });
+  const slots = [{ index: 1, name: "open", selectedBy: [sel("open", 0, 7), sel("open spin", 128, 135)] }, { index: 2, name: "dots", selectedBy: [sel("dots", 8, 15)] }, { index: 3, name: "unused", selectedBy: [] }];
+  const w = (shortForm("gma3_patch_type_structure", { wheels: [{ index: 1, name: "G1", slots }] }) as any).wheels[0];
+  assert.deepEqual(w.selectedByAll, { mode: "Mode 1", channel: "Head_Gobo1", attribute: "Gobo1", bits: 8 });
+  assert.deepEqual(expand(w.slots).map((s: any) => s.selectedBy.map((r: unknown[]) => ({ ...w.selectedByAll, ...Object.fromEntries(w.selectedByCols.map((c: string, i: number) => [c, r[i]])) }))), slots.map((s) => s.selectedBy));
+});
+
+const batch = (over: object = {}) => ({
+  operation: "store_group", outcome: "succeeded", summary: "3 item(s): 3 succeeded", verification: { status: "matched" }, detailHint: "x",
+  warnings: [1, 2, 3].map((i) => `item ${i}: commands that name Group ${i} are not changed`),
+  items: [1, 2, 3].map((i) => ({ item: i, target: `Group ${i}`, outcome: "succeeded", verification: "matched", summary: "store_group succeeded. read-back matched." })),
+  steps: [1, 2, 3].map((i) => ({ name: `item ${i}: Group ${i}`, status: "succeeded" })), ...over,
+});
+
+test("a write in which everything succeeded: the targets and each warning once, no steps", () => {
+  const s = shortForm("gma3_store_group", batch()) as any;
+  assert.deepEqual(expand(s.items), [1, 2, 3].map((i) => ({ outcome: "succeeded", verification: "matched", target: `Group ${i}` })));
+  assert.deepEqual(s.warnings, ["items 1-3: commands that name <target> are not changed"]);
+  assert.equal(s.steps, undefined);
+  const own = shortForm("gma3_store_group", batch({ warnings: ["item 1: a", "item 2: b", "general", "general"] })) as any;
+  assert.deepEqual(own.warnings, ["item 1: a", "item 2: b", "general"]);
+});
+
+test("a write with any failed, unverified or odd part keeps its steps, items and warnings", () => {
+  const items = batch().items;
+  for (const over of [
+    { verification: { status: "mismatched" } },
+    { outcome: "partial" },
+    { items: [items[0], { ...items[1], verification: "mismatched", summary: "read-back MISMATCHED: x" }, items[2]] },
+    { steps: [{ name: "a", status: "skipped" }] },
+  ]) {
+    const s = shortForm("gma3_store_group", batch(over)) as any;
+    assert.ok(s.steps, JSON.stringify(over).slice(0, 60));
+    assert.equal(s.warnings.length, 3);
+  }
+});
+
+test("save_show: name, size and time from the summary; a failed read-back stays whole", () => {
+  const full = { operation: "save_show", outcome: "succeeded", summary: "Saved A.show (10 bytes, 2026-01-01 10:00:00 console time).", current: "A", dialog: "none (x)", path: "/shows", target: { name: "A" }, verification: { status: "matched", checked: "A.show", expected: { file: "A.show" }, actual: { size: 10 } }, file: { size: 10 }, previous: { current: "A" }, steps: [{ name: "save", status: "succeeded" }], hook: { started: true } };
+  assert.deepEqual(shortForm("gma3_save_show", full), { operation: "save_show", outcome: "succeeded", summary: full.summary, current: "A", verification: { status: "matched", checked: "A.show" }, hook: { started: true } });
+  const bad = { ...full, verification: { ...full.verification, status: "unavailable" } };
+  assert.deepEqual(shortForm("gma3_save_show", bad), bad);
+});
+
+test("fixture output: values that could not be read stay null, and the reason stays", () => {
+  const ch = (a: string, i: number) => ({ attribute: a, address: i, value: null, percent: null, default: "000000" });
+  const s = shortForm("gma3_fixture_output", { tool: "x", notes: ["n"], limitations: ["universe 1 not granted"], channels: [ch("Pan", 1), ch("Tilt", 2), ch("Dimmer", 3)] }) as any;
+  assert.equal(s.channels.all.value, null);
+  assert.deepEqual(s.limitations, ["universe 1 not granted"]);
+  assert.equal(expand(s.channels).length, 3);
 });

@@ -151,7 +151,7 @@ as the display text the editor shows, and object references are resolved to the 
 
 ### Short answers and descriptions
 
-An MCP client keeps every answer and every loaded tool description in the model's context. The reading tools listed in
+An MCP client keeps every answer and every loaded tool description in the model's context. The tools listed in
 `SHORT_FORMS` (`src/shorten.ts`) therefore answer in a short form, which is still JSON:
 
 - A list of three or more objects is a table: `{"all": {"class": "Group"}, "cols": ["index", "name"], "rows": [[1, "Front"], [2, "Back"], [3, "Side"]]}`.
@@ -164,6 +164,10 @@ An MCP client keeps every answer and every loaded tool description in the model'
 - Listings give the common part of the addresses once (`addrPrefix`), with `<index>` where the rest is the row's index.
 - `gma3_preset` lists the fixture types once (`fixtureTypes`), `gma3_edit_recipe` only the lines that changed plus
   `unchangedLines`, `gma3_status` the state without counters and module versions.
+- `gma3_patch_type_structure` gives what all selectors of a wheel share once (`selectedByAll`); a slot's `selectedBy` rows
+  have the columns `selectedByCols`.
+- `gma3_store_group`, `gma3_store_preset`, `gma3_pool_objects`, `gma3_clone_fixtures` and `gma3_save_show` leave out the
+  steps when every step and item succeeded and was read back; a warning that several items share is one line.
 - Native addresses, fixed notes and echoes of the request are left out.
 
 `detail: true` on the call returns the full answer. An error, a partial result and an edit whose read-back did not match

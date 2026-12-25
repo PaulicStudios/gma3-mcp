@@ -316,6 +316,91 @@ function status(r: Json): Json {
 }
 
 // ---------------------------------------------------------------------------
+// Fixture types and output
+// ---------------------------------------------------------------------------
+
+/**
+ * What selects a wheel's slots: the fields all of the wheel's selectors share once (`selectedByAll`), each slot's
+ * selectors as rows of the others (`selectedByCols`). A wheel whose selectors have different fields is left as it is.
+ */
+function wheel(w: unknown): unknown {
+  if (!isObject(w) || !Array.isArray(w.slots) || !w.slots.every((s) => isObject(s) && Array.isArray(s.selectedBy) && s.selectedBy.every(isObject))) return w;
+  const slots = w.slots as Array<Json & { selectedBy: Json[] }>;
+  const every = slots.flatMap((s) => s.selectedBy);
+  if (every.length < 3) return w;
+  const keys = Object.keys(every[0]);
+  if (!every.every((e) => Object.keys(e).length === keys.length && keys.every((k) => k in e))) return w;
+  const shared = keys.filter((k) => every.every((e) => text(e[k]) === text(every[0][k])));
+  const cols = keys.filter((k) => !shared.includes(k));
+  if (!shared.length) return w;
+  return {
+    ...w,
+    selectedByAll: Object.fromEntries(shared.map((k) => [k, every[0][k]])),
+    selectedByCols: cols,
+    slots: slots.map((s) => ({ ...s, selectedBy: s.selectedBy.map((e) => cols.map((k) => e[k])) })),
+  };
+}
+
+const typeStructure = (r: Json): Json => (Array.isArray(r.wheels) ? { ...r, wheels: r.wheels.map(wheel) } : r);
+
+// ---------------------------------------------------------------------------
+// Writes: a result in which everything succeeded and was read back
+// ---------------------------------------------------------------------------
+
+const allSucceeded = (v: unknown): boolean => v === undefined || (Array.isArray(v) && v.every((s) => isObject(s) && s.status === "succeeded" && s.error === undefined));
+
+/** Whether nothing in a write's result needs a closer look: succeeded, read back equal, every step and item too. */
+function cleanWrite(r: Json): boolean {
+  if (r.outcome !== "succeeded" || !isObject(r.verification) || r.verification.status !== "matched") return false;
+  if (!allSucceeded(r.steps) || !allSucceeded(r.build)) return false;
+  return r.items === undefined || (Array.isArray(r.items) && r.items.every((i) => isObject(i) && i.outcome === "succeeded" && i.verification === "matched"));
+}
+
+/** "item 3: text" of several items with the same text (apart from the item's own target) as one line. */
+function mergeWarnings(warnings: unknown[], items: unknown): unknown[] {
+  const target = (n: number): string | undefined => {
+    const t = Array.isArray(items) && isObject(items[n - 1]) ? (items[n - 1] as Json).target : undefined;
+    return typeof t === "string" ? t.replace(/^(?:copy|move|delete|rename) /, "") : undefined;
+  };
+  const groups = new Map<string, { first: string; items: number[]; plain: boolean }>();
+  for (const w of warnings) {
+    if (typeof w !== "string") return warnings;
+    const m = w.match(/^item (\d+): ([\s\S]*)$/);
+    const no = m ? Number(m[1]) : undefined;
+    const own = no === undefined ? undefined : target(no);
+    const key = m ? `i${own ? m[2].replaceAll(own, "<target>") : m[2]}` : `p${w}`;
+    const g = groups.get(key);
+    if (!g) groups.set(key, { first: w, items: no === undefined ? [] : [no], plain: !m });
+    else if (no !== undefined) g.items.push(no);
+  }
+  return [...groups].map(([key, g]) => (g.plain || g.items.length < 2 ? g.first : `items ${compressRanges(g.items)}: ${key.slice(1)}`));
+}
+
+function write(r: Json): Json {
+  if (!cleanWrite(r)) return r;
+  const out = without(r, "steps", "build", "detailHint");
+  if (Array.isArray(r.warnings)) out.warnings = mergeWarnings(r.warnings, r.items);
+  if (Array.isArray(r.items)) {
+    out.items = r.items.map((i, n) => {
+      const item = { ...(i as Json) };
+      if (item.item === n + 1) delete item.item;
+      if (typeof item.summary === "string" && /^\w+ succeeded\. read-back matched\.$/.test(item.summary)) delete item.summary;
+      return item;
+    });
+  }
+  return out;
+}
+
+/** The summary holds the file's name, size and time; the read-back repeats them. */
+function saveShow(r: Json): Json {
+  if (!cleanWrite(r)) return r;
+  const out = without(write(r), "target", "file", "previous", "path");
+  out.verification = without(r.verification as Json, "expected", "actual");
+  if (typeof r.dialog === "string" && r.dialog.startsWith("none")) delete out.dialog;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Which tool gets which form
 // ---------------------------------------------------------------------------
 
@@ -345,7 +430,13 @@ export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
   gma3_patch_list: {},
   gma3_patch_types: {},
   gma3_patch_library: {},
-  gma3_patch_type_structure: { decimals: 5 },
+  gma3_patch_type_structure: { first: typeStructure, decimals: 5 },
+  gma3_fixture_output: { first: (r) => without(r, "tool", "note", "notes") },
+  gma3_store_group: { first: write },
+  gma3_store_preset: { first: write },
+  gma3_pool_objects: { first: write },
+  gma3_clone_fixtures: { first: write },
+  gma3_save_show: { first: saveShow },
   gma3_fixture_attributes: { first: (r) => without(r, "tool") },
   // Metres: 5 decimals keep a pose exact enough to write it back (the console's own read-back check is 0.1 mm).
   gma3_fixture_positions: { first: (r) => without(r, "axes"), decimals: 5 },
