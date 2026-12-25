@@ -46,7 +46,7 @@
  */
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
-import { mapAhead, readAhead } from "../ahead.js";
+import { aheadTimeout, mapAhead, readAhead } from "../ahead.js";
 import type { ToolResult } from "../results.js";
 import { parseConsoleBoolean } from "../results.js";
 import { Validator, ValidationError, cueNumber, describe, finiteNumber, objectNumber } from "../validate.js";
@@ -427,7 +427,7 @@ export async function presetUsage(ctx: ToolContext, raw: PresetUsageArgs): Promi
 
   const bridge = scopedBridge(ctx.bridge, dataPool);
   const t = ctx.requestTimeoutMs;
-  const tRead = Math.max(t, Math.min(t * 3, 60000));
+  const tRead = Math.max(aheadTimeout(t), Math.min(t * 3, 60000));
   const reasons: string[] = [];
   const unconfirmed = await unconfirmedListings(ctx.bridge, t);
   if (unconfirmed) reasons.push(unconfirmed);
@@ -507,7 +507,7 @@ export async function presetUsage(ctx: ToolContext, raw: PresetUsageArgs): Promi
         yield seq;
       }
     }
-    for await (const { item: seq, result: listing } of readAhead(toList(), (x) => listCues(bridge, x.no, t))) {
+    for await (const { item: seq, result: listing } of readAhead(toList(), (x) => listCues(bridge, x.no, aheadTimeout(t)))) {
       const before = budget.exhausted();
       if (before) {
         stopped = before;
@@ -634,7 +634,9 @@ export async function presetUsage(ctx: ToolContext, raw: PresetUsageArgs): Promi
 
   const complete = reasons.length === 0;
 
-  const scope = only ? `Sequence(s) ${only.join(", ")}` : "every sequence";
+  const inScopeText = only ? `Sequence(s) ${only.join(", ")}` : "every sequence";
+  // A resumed call read the rest only: what it did not find may have been found by the calls before it.
+  const scope = resume ? `the part of ${inScopeText} this call scanned (from Sequence ${resume.sequence} Cue ${resume.cue} on)` : inScopeText;
   let summary: string;
   if (target) {
     summary = usageTotal
@@ -676,7 +678,8 @@ export async function presetUsage(ctx: ToolContext, raw: PresetUsageArgs): Promi
       ? {
           usageCount: usageTotal,
           ...(detail ? { usagesShown: usages.length } : { usagesNote: "detail: true lists every use (part, fixtures, attributes, how it is referenced)" }),
-          ...(complete ? { unused: targets.filter((x) => !x.parts).map((x) => x.ref) } : {}),
+          // "unused" is a claim about the whole show: only one complete, unrestricted scan supports it.
+          ...(complete ? { [resume ? "notFoundInThisCall" : only ? "notFoundInTheseSequences" : "unused"]: targets.filter((x) => !x.parts).map((x) => x.ref) } : {}),
           ...(missing.length ? { missingPresets: missing } : {}),
           ...(unreadable.length ? { unreadablePresets: unreadable } : {}),
         }
@@ -874,7 +877,7 @@ export async function cueDiff(ctx: ToolContext, raw: { a?: unknown; b?: unknown;
   if (!v.ok || !a || !b) return validationError(tool, v.errors);
   const bridge = scopedBridge(ctx.bridge, dataPool);
   const t = Math.max(ctx.requestTimeoutMs, Math.min(ctx.requestTimeoutMs * 3, 60000));
-  const [ca, cb] = await mapAhead([a, b], (side) => readCue(bridge, side.sequence, side.cue, t));
+  const [ca, cb] = await mapAhead([a, b], (side) => readCue(bridge, side.sequence, side.cue, aheadTimeout(t)));
   for (const c of [ca, cb]) if (c.error) return toolError(tool, `${c.ref} could not be read: ${c.error}`);
   const reasons: string[] = [];
   for (const c of [ca, cb]) {
@@ -1047,7 +1050,7 @@ export async function trackingLeaks(
   const requireRevisit = raw.require_revisit !== false;
   const bridge = scopedBridge(ctx.bridge, dataPool);
   const t = ctx.requestTimeoutMs;
-  const tRead = Math.max(t, Math.min(t * 3, 60000));
+  const tRead = Math.max(aheadTimeout(t), Math.min(t * 3, 60000));
   const reasons: string[] = [];
   const unconfirmed = await unconfirmedListings(ctx.bridge, t);
   if (unconfirmed) reasons.push(unconfirmed);

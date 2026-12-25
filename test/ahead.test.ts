@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { READ_AHEAD, mapAhead, readAhead } from "../src/ahead.ts";
+import { READ_AHEAD, aheadTimeout, mapAhead, readAhead } from "../src/ahead.ts";
 
 /** src/ahead.ts: order, the window, exact stops, and no read left running after a failure or an early exit. */
 
@@ -82,4 +82,9 @@ test("read-ahead: a source that fails ends the scan with its error", async () =>
     throw new Error("source failed");
   }
   await assert.rejects(mapAhead(source(), async (n) => n), /source failed/);
+});
+
+test("aheadTimeout: a read waits for the ones sent before it", () => {
+  assert.equal(aheadTimeout(1000), 1000 * READ_AHEAD);
+  assert.equal(aheadTimeout(1000, 1), 1000);
 });

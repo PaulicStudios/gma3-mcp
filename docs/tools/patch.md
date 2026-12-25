@@ -590,7 +590,7 @@ GMA3_LIVE=1 GMA3_LIVE_EXCLUSIVE=1 GMA3_LIVE_IMPORT_GDTF='SHEHDS@180W_Beam@2026-1
 exclusive, verify?, detail?}`. Use it when a rig change needs more than one of remove, set and add: every session runs the
 isolation check over the whole patch, which takes most of its time, and here it runs once.
 
-1. `pre_check` (`patch.check` with `batch`): the whole plan against the live patch, each step as the earlier ones leave
+1. `check_batch` (`patch.check` with `batch`): the whole plan against the live patch, each step as the earlier ones leave
    it. An add can take the FID of a removed fixture and any address the removals and edits free.
 2. One session: enter, `remove`, `set`, one `patch.add` per block, the isolation check, one commit.
 3. Read-back of every touched fixture (`verify`, default true).

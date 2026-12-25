@@ -241,6 +241,8 @@ export interface TimecodeRead {
   settings: Record<string, unknown>;
   playing?: boolean;
   groups: Array<{ group: number; name?: string; markers?: number }>;
+  /** Targets, cues or child lists that could not be read (bridge 0.61.0). */
+  readErrors?: number;
   tracks: Array<{ group: number; track: number; name?: string; target?: { class?: string; addr?: string; name?: string; no?: number; invalid?: boolean } | null; play?: string; rec?: string }>;
   ranges: Array<{ group: number; track: number; range: number; rawStart?: number | null; duration?: string }>;
   subtracks: Array<{ group: number; track: number; range: number; subtrack: number; class?: string; count?: number }>;
@@ -276,6 +278,7 @@ export function tcSlotOf(v: unknown): { source: "internal" | "selected" | "slot"
 /** The show as a tool presents it: times in seconds and as timecode, actions by name, problems named. */
 export function presentShow(r: TimecodeRead, fps?: Fps) {
   const problems: string[] = [];
+  if (r.readErrors) problems.push(`${r.readErrors} target(s), cue(s) or child list(s) could not be read: a track shown without a target may have one, and events may be missing`);
   const tracks = r.tracks.map((tr) => {
     const evs = r.events.filter((e) => e.group === tr.group && e.track === tr.track);
     if (!tr.target) problems.push(`group ${tr.group} track ${tr.track} has no target (none assigned, or it was deleted)${evs.length ? `; its ${evs.length} event(s) do nothing` : ""}`);

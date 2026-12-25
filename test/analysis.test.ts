@@ -394,6 +394,23 @@ test("preset usage: an incomplete list scan names no preset unused; unreadable p
   }
 });
 
+test("preset usage: a resumed or narrowed list scan does not call a preset unused", async () => {
+  usageShow();
+  const first = await h.callJson("gma3_preset_usage", { presets: ["4.12", "4.13"], max_cues: 4 });
+  const resume = first.result.next.resume;
+  assert.ok(first.result.presets[0].usageCount > 0);
+  const rest = await h.callJson("gma3_preset_usage", { presets: ["4.12", "4.13"], resume });
+  assert.equal(rest.result.complete, true);
+  assert.equal(rest.result.unused, undefined);
+  assert.deepEqual(rest.result.notFoundInThisCall, ["Preset 4.12"]);
+  assert.match(rest.result.summary, new RegExp(`in the part of every sequence this call scanned \\(from Sequence ${resume.sequence} `));
+  const single = await h.callJson("gma3_preset_usage", { preset: "4.12", resume });
+  assert.match(single.result.summary, /no cue part in the part of every sequence this call scanned/);
+  const narrow = await h.callJson("gma3_preset_usage", { presets: ["4.12", "4.13"], sequences: [3] });
+  assert.equal(narrow.result.unused, undefined);
+  assert.deepEqual(narrow.result.notFoundInTheseSequences, ["Preset 4.12"]);
+});
+
 test("preset usage: a large show stays bounded (counts complete, rows capped)", async () => {
   const rows = Array.from({ length: 40 }, (_, i) => row(String(101 + i), "ColorRGB_R", 100, { absPreset: RED }));
   show.sequences = Array.from({ length: 30 }, (_, s) => ({ no: s + 1, name: `Seq ${s + 1}`, cues: Array.from({ length: 40 }, (_, c) => ({ no: c + 1, parts: [{ part: 0, rows }] })) }));

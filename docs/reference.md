@@ -211,7 +211,8 @@ covers hard values too; `gma3_cue_contents` returns them per part (`storedValues
 - **`gma3_preset_usage`** `{presets: ["4.12", "21.3", ...]}` (up to 500) answers for a whole list from one scan, so use
   it instead of one call per preset. Per preset: `consoleReferenceCount`, `usageCount` and, per sequence, the number of
   parts and the cues (`detail: true` also lists the rows). `unused` names the presets no cue part references, only when
-  the scan is complete; `missingPresets` and `unreadablePresets` name the rest. A stopped scan is resumed with the same list.
+  one call scanned every sequence to the end. A resumed call reports `notFoundInThisCall` instead (a preset is unused only
+  when no call of the series found it), and a call with `sequences` `notFoundInTheseSequences`; `missingPresets` and `unreadablePresets` name the rest. A stopped scan is resumed with the same list.
   `{preset: "4.12"}` lists one row per cue part that references the preset:
   `{sequence, cue, part, cueName, channels, fixtures, attributes, via}`, `via` being `absolute`, `relative`,
   `phaser step`, `cooked` or `recipe line n`, and per sequence the executors that play it (`executors: false` skips
@@ -253,7 +254,7 @@ Each cue costs one `cueContents` and one `preset.read` per part with data, so sc
 usages, 500 for leaks), `max_seconds` (90) and `max_results` (100 rows; the counts stay complete for what was
 scanned). The budget is checked before each sequence listing as well as before each cue. Up to
 four requests are sent ahead (`src/ahead.ts`), so the console always has the next one waiting; the answers are used in
-order, and a scan that stops may have read up to four cues more than it reports. A stopped usage scan returns
+order, a reply may take four times the request timeout (each waits for the ones before it), and a scan that stops may have read up to four cues more than it reports. A stopped usage scan returns
 `next.resume` to pass back as `resume` (`cue: "0.001"` for a sequence not listed yet: from its first cue). A leak scan is narrowed with `from`/`to`.
 Values stored before `from` are unknown. `complete: false` with `reasons` covers a budget stop, a failed
 `cueContents` or `preset.read`, a part with more than 5000 values (`truncated`), a part without a per-fixture table,
@@ -473,10 +474,10 @@ any console call, every range or list that uses a `part.line` number (`Part 0.1 
 
 `CheckFIDCollision` and `CheckDMXCollision` answer from the committed patch, also inside the edit patch, so a session that
 removes a fixture and adds another at its FID or address was refused. `patch.check` therefore accepts
-`batch: {remove: [fid], edits: [...], add: [{fid, count, patch?, type, mode}]}` and judges each step against the patch as the
+`batch: {remove: [fid], edits: [...], add: [{type, mode, fid, count?, address?}]}` and judges each step against the patch as the
 earlier ones leave it, and `patch.add` accepts `freed: [fid]`, the fixtures the session removed or readdressed. A
 collision the console reports is set aside only when the committed fixtures that hold the FID or range are all in `freed`; the
-copy itself is always checked. Used by `gma3_patch_batch`; without `freed`, `patch.add` behaves as before.
+copy itself is always checked. The batch check asks the console the same way and gives its refusal per add as `refused`. Used by `gma3_patch_batch`; without `freed`, `patch.add` behaves as before.
 
 ### Preset ranges (plugin v0.46.0)
 

@@ -44,6 +44,8 @@ import {
 const MAX_ADDS = 50;
 /** Fixtures the call may touch in all: every one is read back, and left out of the isolation check. */
 const MAX_TOTAL = 1024;
+/** The bridge refuses a longer fixture name (nameArg), in the middle of the session. */
+const MAX_NAME = 128;
 
 interface BatchArgs {
   remove?: number[];
@@ -71,8 +73,8 @@ interface Add {
 
 interface BatchCheck {
   remove: Array<{ fid: number; exists: boolean; current?: FixtureRow }>;
-  edits: Array<{ fid: number; exists: boolean; singleBreak?: boolean; current?: FixtureRow }>;
-  add: Array<{ fid: number; count: number; taken: number[]; singleBreak: boolean; type: { no: number; name: string }; mode: { name: string; footprint?: number } }>;
+  edits: Array<{ fid: number; exists: boolean; singleBreak?: boolean; footprint?: number; current?: FixtureRow }>;
+  add: Array<{ fid: number; count: number; taken: number[]; refused?: string; singleBreak: boolean; type: { no: number; name: string }; mode: { name: string; footprint?: number } }>;
   conflicts: unknown[];
   occupancyUnknown: Array<{ fid: number | string; reason: string }>;
 }
@@ -120,7 +122,7 @@ export async function patchBatch(ctx: ToolContext, raw: BatchArgs): Promise<Oper
     const fid = v.check(() => fidNumber(`set[${i}].fid`, e?.fid));
     if (e?.address !== undefined && e?.unpatch === true) v.fail(`set[${i}]: give address or unpatch, not both`);
     const address = e?.unpatch === true ? "" : v.check(() => dmxAddress(`set[${i}].address`, e?.address, { optional: true }));
-    const name = v.check(() => objectName(`set[${i}].name`, e?.name, { optional: true }));
+    const name = v.check(() => objectName(`set[${i}].name`, e?.name, { optional: true, maxLength: MAX_NAME }));
     if (address === undefined && name === undefined) v.fail(`set[${i}] changes nothing: give address, unpatch: true and/or name`);
     if (fid === undefined) return;
     if (editing.has(fid)) v.fail(`FID ${fid} appears twice in set`);
@@ -135,7 +137,7 @@ export async function patchBatch(ctx: ToolContext, raw: BatchArgs): Promise<Oper
     const fid = v.check(() => fidNumber(`add[${i}].fid`, a?.fid));
     const count = v.check(() => finiteNumber(`add[${i}].count`, a?.count ?? 1, { integer: true, min: 1, max: MAX_COUNT }));
     const address = v.check(() => dmxAddress(`add[${i}].address`, a?.address, { optional: true }));
-    const name = v.check(() => objectName(`add[${i}].name`, a?.name, { optional: true }));
+    const name = v.check(() => objectName(`add[${i}].name`, a?.name, { optional: true, maxLength: MAX_NAME }));
     if (type === undefined || mode === undefined || fid === undefined || count === undefined) return;
     const twice = fidsOf({ fid, count }).filter((f) => adding.has(f));
     if (twice.length) v.fail(`add[${i}]: FID ${fidRanges(twice)} is already used by an earlier add`);
@@ -184,10 +186,13 @@ export async function patchBatch(ctx: ToolContext, raw: BatchArgs): Promise<Oper
         for (const e of c.edits) {
           if (!e.exists) problems.push(`set: no fixture with FID ${e.fid}`);
           else if (e.singleBreak === false) problems.push(`set: FID ${e.fid} uses a multi-break mode; readdressing it is not supported (unpatch: true and name are)`);
+          else if (edits.find((x) => x.fid === e.fid)?.address && !((e.footprint ?? 0) > 0)) problems.push(`set: FID ${e.fid} has no DMX footprint, so it cannot get an address`);
         }
-        for (const a of c.add) {
+        for (const [n, a] of c.add.entries()) {
           if (a.taken.length) problems.push(`add: FID ${fidRanges(a.taken)} is not free, and this call does not remove it`);
           if (!a.singleBreak) problems.push(`add FID ${a.fid}: DMX mode ${a.mode.name} has more than one DMX break; multi-break modes are not supported`);
+          else if (adds[n]?.address && !((a.mode.footprint ?? 0) > 0)) problems.push(`add FID ${a.fid}: DMX mode ${a.mode.name} has no DMX footprint, so leave out its address`);
+          if (a.refused) problems.push(`add FID ${a.fid}: the console refuses it: ${a.refused}`);
         }
         if (c.conflicts.length) problems.push(`the new addresses are not free once this call's changes are made: ${JSON.stringify(c.conflicts)}`);
         const needsSpace = edits.some((e) => e.address) || adds.some((a) => a.address);

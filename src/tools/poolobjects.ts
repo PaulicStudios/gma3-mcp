@@ -369,10 +369,11 @@ export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs, shared:
         const few = (xs: string[], n = 8) => `${xs.slice(0, n).join("; ")}${xs.length > n ? `; and ${xs.length - n} more` : ""}`;
         if (found.uses.length) uses.push(`it is used by ${few(found.uses)}`);
         if (found.possible.length) unknowns.push(`it may be meant by ${few(found.possible)}`);
+        if (found.variables.length) warnings.push(`${found.variables.length} command(s) name their object only by a variable, which could be any object and was not resolved: ${few(found.variables, 3)}`);
         const gaps = [...index.incomplete, ...(src.kind === "preset" ? ["cue values and presets that reference it were not searched (gma3_preset_usage lists the cues)"] : [])];
         if (gaps.length) unknowns.push(`the console's reference list (References) of ${src.ref} could not be read (${before.referencesError ?? "not returned"}), and the search for uses was incomplete: ${few(gaps, 4)}`);
         else warnings.push(`the console has no reference list for ${src.ref}: executors, cue commands, macro lines, timecode shows, layouts, the agenda${recipeLines ? " and recipe lines" : ""} were searched instead; not searched: ${NOT_SEARCHED}`);
-        search = { searched: index.searched, uses: found.uses, ...(found.possible.length ? { possible: found.possible } : {}), complete: gaps.length === 0, notSearched: NOT_SEARCHED };
+        search = { searched: index.searched, uses: found.uses, ...(found.possible.length ? { possible: found.possible } : {}), ...(found.variables.length ? { variables: found.variables } : {}), complete: gaps.length === 0, notSearched: NOT_SEARCHED };
       }
       else if (before.references! > 0) uses.push(`the console lists ${before.references} object(s) that reference it (its References property)`);
       let running: boolean | null = null;
@@ -411,13 +412,15 @@ export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs, shared:
     if (preview) {
       return done({ ...extra, preview: true, plan: commands.map((c) => bridge.sentCommand?.(c.command) ?? c.command) }, undefined, `Preview only; nothing was sent (${commands.length} command(s) planned).`);
     }
+    // From here on the show differs from what the usage search read: it is kept for the next item only when a read-back
+    // proves that exactly this object is gone.
+    const searched = shared.usage;
+    shared.usage = undefined;
     for (const c of commands) {
       const step = await commandStep(bridge, c.name, c.command, t);
       steps.push(step);
       if (step.status !== "succeeded") return done(extra);
     }
-    // What a deleted object used is free for the next item of the call.
-    if (action === "delete") for (const index of shared.usage?.values() ?? []) index.entries = index.entries.filter((e) => e.owner !== src.ref);
     if (!verify) return done(extra);
 
     // Read back.
@@ -481,6 +484,11 @@ export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs, shared:
     }
     const checked = checks.join("; ");
     const verification: Verification = unavailable !== undefined ? { status: "unavailable", checked, detail: unavailable } : problems.length ? { status: "mismatched", checked, detail: problems.join("; ") } : { status: "matched", checked };
+    if (action === "delete" && verification.status === "matched" && searched) {
+      // What the deleted object used is free for the next item.
+      for (const index of searched.values()) index.entries = index.entries.filter((e) => e.owner !== src.ref);
+      shared.usage = searched;
+    }
     return done(extra, verification);
   };
   return preview ? body() : ctx.mutations.run(body);

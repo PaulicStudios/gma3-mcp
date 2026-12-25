@@ -211,6 +211,16 @@ check("read: the empty second track", res and res.tracks[2].target == nil and re
 r = request("timecode.read", { timecode = 901, maxEvents = 4 })
 check("the event read is bounded and says so", r.ok and r.result.truncated == true and #r.result.events == 4 and r.result.eventCount == 6, J(r))
 
+check("read: nothing failed, so no readErrors", r.ok and r.result.readErrors == nil, J(r))
+do
+  local t1 = registry[registry[registry[tc].kids[1]].kids[2]]
+  local target = t1.props.target
+  t1.props.target = function() error("raised") end
+  r = request("timecode.read", { timecode = 901 })
+  check("read: a target that could not be read is counted, not shown as absent", r.ok and r.result.readErrors == 1 and r.result.tracks[1].target == nil, J(r.ok and r.result.readErrors))
+  t1.props.target = target
+end
+
 -- A target set in the same request as the subtrack: the console's frame rule.
 r = request("timecode.edit", { timecode = 901, action = "set_target", group = 1, track = 2, target = "Sequence 908" })
 local t2 = registry[registry[registry[tc].kids[1]].kids[3]]

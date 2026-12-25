@@ -42,11 +42,13 @@ an object of that pool. Move, delete and rename refuse a locked object (or one w
     an executor whose No or Object read failed (`fieldErrors`) makes it incomplete, and an incomplete scan refuses;
   - referenced by other objects: the object's `References` property (a preset's is text `"<handle>:<count>,..."`,
     sb-03), counted. Not every class has a readable one (a sequence's is not returned, onPC 2.5.1.1, 2026-12-25). Then
-    the places that can name the object are searched instead (`src/tools/usagescan.ts`, result `usage.search`), once per
-    call (about 5 s for 628 cues): cue part commands and macro lines (by number, list, range or quoted name), timecode
+    the places that can name the object are searched instead (`src/tools/usagescan.ts`, result `usage.search`; about 5 s for 628 cues), once per
+    call as long as nothing but verified deletes happens in between: commands of cue parts (OffCue and CueZero included) and macro lines (by number, list, range or quoted name), timecode
     tracks and Goto events, layout elements, and for groups and MAtricks the recipe lines of cue parts and presets. A use
-    found refuses, and so does a command that may mean the object (a variable, `*`), a place that could not be read, any
+    found refuses, and so does a command that may mean the object (its keyword with a variable or `*`, its
+    keyword followed by anything but a number or a quoted name, e.g. Lua `Sequences[n]`), a place that could not be read, any
     agenda entry (they are counted, not read), and always a preset (cue values are not searched; `gma3_preset_usage` does).
+    A command whose whole object is a variable (`Go+ $target`) could mean anything: it is a warning, not a refusal.
     Never searched, and named in a warning: remotes, views, quickeys, plugin code and other data pools;
   - a sequence that is running (`object` op, `hasActivePlayback`).
 

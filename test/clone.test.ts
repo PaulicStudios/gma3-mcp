@@ -13,7 +13,9 @@ const TYPES: Record<number, string> = { 301: "Old Spot", 302: "Old Spot", 101: "
 
 let h: Harness;
 let presets: Record<string, { name: string; lock?: string; rows: Row[]; deps?: unknown[]; truncated?: boolean }>;
-let broken: "" | "nothing" | "bystander" | "wrong";
+/** Attributes a type has; "Prism" is only on the old one. */
+const attributes = (fid: number) => ["Pan", "Tilt", "Zoom", "Gobo1", "Shutter1", ...(TYPES[fid] === "Old Spot" ? ["Prism"] : [])];
+let broken: "zoom" | "" | "nothing" | "bystander" | "wrong";
 const row = (fid: number, attribute: string, value: number, mode = "selective"): Row => ({ fixture: String(fid), attribute, mode, value, fixtureType: TYPES[fid] });
 
 function clone(cmd: string) {
@@ -34,6 +36,7 @@ function clone(cmd: string) {
       p.rows.push({ ...row(holder, r.attribute, r.value! + (broken === "wrong" ? 5 : 0), r.mode) });
     }
   });
+  if (broken === "zoom") p.rows = p.rows.filter((r) => r.attribute !== "Zoom");
   if (broken === "bystander") p.rows.find((r) => r.fixture === "900")!.value = 1;
   return "OK";
 }
@@ -59,6 +62,10 @@ beforeEach(() => {
     return { ref: a.ref, name: p.name, lock: p.lock ?? "", rows: p.rows.map((r) => ({ ...r })), dependencies: p.deps ?? [], ...(p.truncated ? { truncated: true } : {}) };
   });
   h.fake.on("cmd", (a) => ({ command: a.command, feedback: clone(String(a.command)) }));
+  h.fake.on("fixtureAttributes", (a) => {
+    const list = attributes(Number(String(a.ref).split(" ")[1]));
+    return { total: list.length, count: list.length, attributes: list.map((attribute) => ({ attribute })) };
+  });
 });
 
 const call = (args: Record<string, unknown>) => h.callJson("gma3_clone_fixtures", args);
@@ -92,7 +99,7 @@ test("an attribute the destination does not have is a warning, not a failure", a
   const { result } = await call({ from: [301], to: [101], presets: ["3.1"] });
   assert.equal(result.verification.status, "matched");
   assert.deepEqual(result.presets[0].notCopied, ["Prism"]);
-  assert.match(result.warnings.join(" "), /Prism did not arrive/);
+  assert.match(result.warnings.join(" "), /Prism is not an attribute of every destination/);
 });
 
 test("other values at the destination need replace: true; preview lists them and sends nothing", async () => {
@@ -158,4 +165,25 @@ test("rowsFor: a fixture's own row wins over its type's global one; the patch li
   assert.equal(rowsFor(rows, 301, "3 Old Spot").get("|Dimmer")!.value, 50);
   assert.equal(rowsFor(rows, 302, "Old Spot").get("|Dimmer")!.value, 80);
   assert.equal(rowsFor(rows, 101, "New Spot").size, 0);
+});
+
+test("a value the destination had before does not count as copied, and a lost one is a mismatch", async () => {
+  presets["2.1"].rows.push(row(101, "Pan", 10), row(101, "Zoom", 7));
+  broken = "nothing";
+  let r = await call({ from: [301], to: [101], presets: ["2.1"] });
+  assert.equal(r.result.verification.status, "mismatched");
+  assert.match(r.result.verification.detail, /FID 101 got nothing for Tilt/);
+  assert.equal(r.result.presets[0].copied, 0);
+  // The clone works but takes the destination's own Zoom value with it.
+  broken = "zoom";
+  r = await call({ from: [301], to: [101], presets: ["2.1"] });
+  assert.equal(r.result.verification.status, "mismatched");
+  assert.match(r.result.verification.detail, /other values changed: 101 Zoom/);
+});
+
+test("an attribute that did not arrive is a mismatch when the destination's attributes cannot be read", async () => {
+  h.fake.on("fixtureAttributes", () => { throw new Error("raised"); });
+  const { result } = await call({ from: [301], to: [101], presets: ["3.1"] });
+  assert.equal(result.verification.status, "mismatched");
+  assert.match(result.verification.detail, /got nothing for Prism/);
 });

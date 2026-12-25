@@ -36,7 +36,7 @@
  *     is case-sensitive is not established, so names compare case-insensitively (a refusal rather than a rename).
  */
 import { z } from "zod";
-import { mapAhead } from "../ahead.js";
+import { aheadTimeout, mapAhead } from "../ahead.js";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { ON_NAME_TAKEN, nameHolder, nameOrSuffixed, readPoolNames as readNames, recordLeftName, type OnNameTaken, type PoolName, type PoolNameCache } from "./poolnames.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
@@ -605,7 +605,7 @@ export async function presetInfo(ctx: ToolContext, raw: PresetInfoArgs): Promise
       const ids = [...new Map(raw.presets.map((x, i) => presetId(`presets[${i}]`, x)).map((id) => [`${id.pool}.${id.number}`, id])).entries()];
       const items = await mapAhead(ids, async ([preset, id]) => {
         try {
-          const info = await readPresetInfo(ctx, id, raw.summary !== false);
+          const info = await readPresetInfo({ ...ctx, requestTimeoutMs: aheadTimeout(ctx.requestTimeoutMs) }, id, raw.summary !== false);
           return info ? { preset, exists: true, ...info } : { preset, exists: false };
         } catch (err) {
           if (unknownOp(err)) throw err;

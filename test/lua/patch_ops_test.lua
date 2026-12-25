@@ -781,6 +781,34 @@ end)())
 request("patch.commit", X); frame()
 check("the combined session is committed once", liveFids():find("401@1.009:New", 1, true) and liveFids():find("402@1.001:Par 2", 1, true), liveFids())
 
+-- What the add would refuse is refused by the check, before anything is removed (review of 0.61.0).
+reset()
+r = batch({ remove = { 401 }, add = { { type = 6, mode = 3, fid = 401, address = "1.001" } } })
+check("patch.check batch: the console's own collision is set aside for a freed holder", r.ok and r.result.add[1].refused == nil and #r.result.conflicts == 0, J(r))
+do
+  local fidCheck, dmxCheck = CheckFIDCollision, CheckDMXCollision
+  CheckFIDCollision = function() return false end
+  r = batch({ remove = { 401 }, add = { { type = 6, mode = 3, fid = 930, address = "2.001" } } })
+  check("patch.check batch: an FID only the console calls taken is reported", r.ok and r.result.add[1].refused == "FID 930..930 is not free", J(r))
+  CheckFIDCollision = fidCheck
+  CheckDMXCollision = function() return false end
+  r = batch({ remove = { 401 }, add = { { type = 6, mode = 3, fid = 930, address = "2.001" } } })
+  check("patch.check batch: a range only the console calls taken is reported", r.ok and r.result.add[1].refused == "2.001 x1 is not free", J(r))
+  CheckDMXCollision = dmxCheck
+end
+r = batch({ edits = { { fid = 4, address = "2.001" } } })
+check("patch.check batch: an address for a fixture without a DMX footprint shows no footprint", r.ok and (r.result.edits[1].footprint or 0) == 0, J(r))
+do
+  local function fx(side, fid) for _, f in ipairs(allFixtures(console[side])) do if f.FID == fid then return f end end end
+  fx("live", 401).ModeDirect = nil
+  r = batch({ remove = { 401, 402 }, add = { { type = 6, mode = 3, fid = 402, address = "1.009" } } })
+  check("patch.check batch: a removed fixture with an unreadable range does not count", r.ok and #r.result.occupancyUnknown == 0 and #r.result.conflicts == 0 and r.result.add[1].refused == nil, J(r))
+  enter()
+  request("patch.remove", with({ fids = { 401, 402 } }))
+  r = request("patch.add", with({ stage = "Stage 1", type = 6, mode = 3, fid = 402, address = "1.009", freed = { 401, 402 } }))
+  check("patch.add agrees: a freed fixture with an unreadable range does not block the address", r.ok and r.result.created[1].patch == "1.009", J(r))
+end
+
 -- Unreadable occupancy is never free space (PR #34 review): a patched fixture whose mode or break cannot be
 -- read makes every range check incomplete, and add / readdress refuse.
 reset()

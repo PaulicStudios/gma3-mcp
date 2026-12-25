@@ -16,7 +16,7 @@
  * Only presets: a clone without If reaches the whole show, and cues are normally recipes or references to presets.
  */
 import { z } from "zod";
-import { mapAhead } from "../ahead.js";
+import { aheadTimeout, mapAhead } from "../ahead.js";
 import { asRead, buildResult, commandStep, notRequested, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator } from "../validate.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
@@ -140,7 +140,7 @@ export async function cloneFixtures(ctx0: ToolContext, raw: CloneArgs): Promise<
     const plans: Plan[] = [];
     const skipped: Array<{ preset: string; reason: string }> = [];
     try {
-      const reads = await mapAhead(presets, (p) => readPreset(bridge, `Preset ${p}`, t));
+      const reads = await mapAhead(presets, (p) => readPreset(bridge, `Preset ${p}`, aheadTimeout(t)));
       for (const [i, read] of reads.entries()) {
         const preset = presets[i];
         if (!read) return stop("read_presets", `Preset ${preset} does not exist`);
@@ -210,10 +210,20 @@ export async function cloneFixtures(ctx0: ToolContext, raw: CloneArgs): Promise<
     // Read back every preset a command was sent for, also after a failure: the answer does not say what was copied.
     const problems: string[] = [];
     const items: Array<Record<string, unknown>> = [];
-    const checked = "what each preset stores for each destination against its source, and that no other fixture's values changed";
+    const checked = "what each preset stores for each destination against its source, and that nothing else in it changed";
+    /** Whether a fixture (or cell) has the attribute, by its own attribute list; null when that cannot be read. */
+    const lists = new Map<string, Set<string> | null>();
+    const has = async (fixture: string, attribute: string): Promise<boolean | null> => {
+      if (!lists.has(fixture)) {
+        const fa = (await bridge.request("fixtureAttributes", { ref: `Fixture ${fixture}`, limit: 500 }, t).catch(() => null)) as { total?: number; attributes?: Array<{ attribute?: string }> } | null;
+        const names = fa?.attributes?.map((a) => String(a.attribute));
+        lists.set(fixture, names?.length && (fa?.total ?? 0) <= names.length ? new Set(names) : null);
+      }
+      return lists.get(fixture)?.has(attribute) ?? null;
+    };
     try {
       const touched = plans.filter((p) => sent.has(p.preset));
-      const afters = await mapAhead(touched, (p) => readPreset(bridge, `Preset ${p.preset}`, t));
+      const afters = await mapAhead(touched, (p) => readPreset(bridge, `Preset ${p.preset}`, aheadTimeout(t)));
       for (const [i, plan] of touched.entries()) {
         const after = afters[i];
         const say = (what: string) => problems.push(`Preset ${plan.preset}: ${what}`);
@@ -222,30 +232,47 @@ export async function cloneFixtures(ctx0: ToolContext, raw: CloneArgs): Promise<
           continue;
         }
         const notCopied = new Set<string>();
+        /** What a clone may change: these attributes of the destinations, or of their fixture types (global values). */
+        const own = new Set<string>();
+        const wide = new Set<string>();
         let copied = 0;
         for (const p of plan.pairs) {
           const want = rowsFor(plan.before.rows, p.from, typeOf(p.from));
+          const had = rowsFor(plan.before.rows, p.to, typeOf(p.to));
           const got = rowsFor(after.rows, p.to, typeOf(p.to));
-          let arrived = 0;
+          let there = 0;
           const wrong: string[] = [];
+          const lost: string[] = [];
           for (const [k, r] of want) {
+            own.add(`${p.to}${k}`);
+            if (r.mode === "global") wide.add(`${typeOf(p.to)}|${k}`);
             const g = got.get(k);
-            if (!g) notCopied.add(attributeOf(k));
-            else if (content(g) !== content(r)) wrong.push(attributeOf(k));
-            else arrived++;
+            if (g && content(g) === content(r)) {
+              there++;
+              const h = had.get(k);
+              if (!h || content(h) !== content(r)) copied++;
+            } else if (g) wrong.push(attributeOf(k));
+            else {
+              // The console says OK either way: only a type without the attribute explains a value that did not arrive.
+              const [cell, attribute] = k.split("|");
+              if ((await has(`${p.to}${cell}`, attribute)) === false) notCopied.add(attributeOf(k));
+              else lost.push(attributeOf(k));
+            }
           }
-          copied += arrived;
           if (wrong.length) say(`FID ${p.to} does not have FID ${p.from}'s value for ${wrong.join(", ")}`);
-          else if (!arrived) say(`nothing was copied from FID ${p.from} to FID ${p.to}`);
+          if (!there && !wrong.length) say(`nothing was copied from FID ${p.from} to FID ${p.to}`);
+          else if (lost.length) say(`FID ${p.to} got nothing for ${lost.join(", ")}`);
         }
-        // The destinations' own rows and their types' global rows may change; nothing else.
-        const mayChange = (r: PresetRow) => (r.mode === "global" ? to.some((f) => sameType(typeOf(f), r.fixtureType)) : to.includes(splitFid(r.fixture).fid));
+        const mayChange = (r: PresetRow) => {
+          const { fid, cell } = splitFid(r.fixture);
+          return own.has(`${fid}${cell}|${r.attribute}`) || (r.mode === "global" && [...wide].some((w) => w.endsWith(`|${cell}|${r.attribute}`) && sameType(w.slice(0, -`|${cell}|${r.attribute}`.length), r.fixtureType)));
+        };
         const others = (rows: PresetRow[]) => new Map(rows.filter((r) => !mayChange(r)).map((r) => [`${r.fixture} ${r.attribute}`, `${r.mode}|${content(r)}`]));
         const was = others(plan.before.rows);
         const is = others(after.rows);
         const changed = [...new Set([...was.keys(), ...is.keys()])].filter((k) => was.get(k) !== is.get(k));
         if (changed.length) say(`other values changed: ${changed.slice(0, 8).join(", ")}${changed.length > 8 ? ` and ${changed.length - 8} more` : ""}`);
-        if (notCopied.size) warnings.push(`Preset ${plan.preset}: ${[...notCopied].join(", ")} did not arrive on every destination (its fixture type may not have it)`);
+        if (notCopied.size) warnings.push(`Preset ${plan.preset}: ${[...notCopied].join(", ")} is not an attribute of every destination, so it was not copied there`);
         items.push({ preset: plan.preset, name: plan.before.name ?? null, copied, ...(notCopied.size ? { notCopied: [...notCopied] } : {}), ...(plan.replaced.length ? { replaced: plan.replaced } : {}) });
       }
       steps.push(asRead({ name: "read_back", status: "succeeded", op: "preset.read", detail: { presets: touched.length } }));

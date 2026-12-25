@@ -12,6 +12,12 @@
 export const READ_AHEAD = 4;
 
 /**
+ * The reply timeout for a read sent ahead: its timer starts when it is sent, but the bridge answers one request after the
+ * other, so it also waits for the ones in front of it.
+ */
+export const aheadTimeout = (t: number, window: number = READ_AHEAD): number => t * window;
+
+/**
  * Run `run` for the items of `source`, at most `window` at a time, and yield {item, result} in the order of `source`.
  * An item is only taken from `source` when there is room for it, so a source that checks a budget before it yields
  * stops the scan at an exact item. When the consumer stops early, or a run or the source fails, the reads already

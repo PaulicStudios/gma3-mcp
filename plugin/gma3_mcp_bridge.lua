@@ -4165,6 +4165,33 @@ ops["patch.list"] = function(args)
   return { side = args.side or "live", total = page.total, offset = page.offset, count = page.count, fixtures = page.items }
 end
 
+-- Scoped in a do block, up to the end of patch.add: the main chunk is at Lua's limit of 200 locals.
+do
+-- What the console says about a new block's FIDs and range, judged against the fixtures the session freed (0.61.0):
+-- CheckFIDCollision and CheckDMXCollision answer from the committed patch. nil when free, or when every committed fixture
+-- that holds them is in `freed`; otherwise the refusal text. patch.check's batch and patch.add share it, so a plan the
+-- check passes is not refused by the add for this reason.
+local function heldFid(lp, fid, count, freed)
+  if CheckFIDCollision(fid, count) == true then return nil end
+  local live, holders, explained = fixturesByFid(lp), 0, true
+  for i = 0, count - 1 do
+    if live[fid + i] then holders = holders + 1; if not freed[fid + i] then explained = false end end
+  end
+  if holders > 0 and explained then return nil end
+  return "FID " .. fid .. ".." .. (fid + count - 1) .. " is not free"
+end
+
+local function heldDmx(lp, mode, info, fid, count, start, freed)
+  if CheckDMXCollision(mode, formatDmx(start.abs), count) == true then return nil end
+  local conflicts, unknown = rangeConflicts(lp, addRanges(info, start, count, fid), {})
+  local by, explained = 0, true
+  for _, c in ipairs(conflicts) do if freed[c.with] then by = by + 1 else explained = false end end
+  -- A fixture whose range cannot be read may be the holder: a freed one is gone, any other leaves it open.
+  for _, u in ipairs(unknown) do if freed[u.fid] then by = by + 1 else explained = false end end
+  if by > 0 and explained then return nil end
+  return formatDmx(start.abs) .. " x" .. count .. " is not free"
+end
+
 -- Read-only pre-flight against the live patch. One of:
 --   add    = { type, mode, fid, count, address?, findFreeFrom? }
 --   edits  = [ { fid, address? ("U.AAA", "" = unpatch), name? } ]
@@ -4256,20 +4283,23 @@ ops["patch.check"] = function(args)
     local removed = {}
     for _, row in ipairs(res.remove) do removed[row.fid] = true; ignore[row.fid] = true end
     res.edits = editRows(by, args.batch.edits or {}, ignore, proposed)
+    -- `ignore` now holds what the session frees: the removed and the readdressed fixtures.
     for _, a in ipairs(args.batch.add or {}) do
-      local ft, _, info = modeArgs(lp, a)
+      local ft, mode, info = modeArgs(lp, a)
       local count = integerArg(a.count or 1, "add[].count", 1, PATCH_MAX_COUNT)
       local fid = integerArg(a.fid, "add[].fid", 1, PATCH_MAX_FID)
       local taken = {}
       for i = 0, count - 1 do if by[fid + i] and not removed[fid + i] then taken[#taken + 1] = fid + i end end
       adds[#adds + 1] = { fid = fid, count = count, type = { no = safeProp(ft, "no"), name = tostring(safeProp(ft, "name")) }, mode = modeOut(info), singleBreak = #info.breaks <= 1, taken = emptyArray(taken) }
+      if #taken == 0 then adds[#adds].refused = heldFid(lp, fid, count, ignore) end
       if a.address ~= nil then
         local start = parseDmx(a.address)
         if not start then raise("[bad-args] add[].address must be U.AAA (universe 1-1024, address 1-512)") end
         if (info.footprint or 0) > 0 then
           for _, pr in ipairs(addRanges(info, start, count, fid)) do proposed[#proposed + 1] = pr end
           local crossing = blockCrossing(info, start, count)
-          if crossing then crossing.fid = fid; crossings[#crossings + 1] = crossing end
+          if crossing then crossing.fid = fid; crossings[#crossings + 1] = crossing
+          elseif not adds[#adds].refused then adds[#adds].refused = heldDmx(lp, mode, info, fid, count, start, ignore) end
         end
       end
     end
@@ -4356,25 +4386,16 @@ ops["patch.add"] = function(args)
     for _, f in ipairs(args.freed) do freed[integerArg(f, "freed[]", 1, PATCH_MAX_FID)] = true end
   end
   local lp = ShowData().LivePatch
-  if CheckFIDCollision(fid, count) ~= true then
-    local live, held, explained = fixturesByFid(lp), 0, true
-    for i = 0, count - 1 do
-      if live[fid + i] then held = held + 1; if not freed[fid + i] then explained = false end end
-    end
-    if held == 0 or not explained then raise("[fid-taken] FID " .. fid .. ".." .. (fid + count - 1) .. " is not free") end
-  end
+  local fidHeld = heldFid(lp, fid, count, freed)
+  if fidHeld then raise("[fid-taken] " .. fidHeld) end
   local start
   if args.address ~= nil then
     start = parseDmx(args.address)
     if not start then raise("[bad-args] address must be U.AAA (universe 1-1024, address 1-512)") end
     local crossing = blockCrossing(info, start, count)
     if crossing then raise("[crosses-universe] " .. crossing.reason) end
-    if CheckDMXCollision(mode, formatDmx(start.abs), count) ~= true then
-      local held, liveUnknown = rangeConflicts(lp, addRanges(info, start, count, fid), {})
-      local explained = #held > 0 and #liveUnknown == 0
-      for _, c in ipairs(held) do if not freed[c.with] then explained = false end end
-      if not explained then raise("[dmx-taken] " .. formatDmx(start.abs) .. " x" .. count .. " is not free") end
-    end
+    local dmxHeld = heldDmx(lp, mode, info, fid, count, start, freed)
+    if dmxHeld then raise("[dmx-taken] " .. dmxHeld) end
     local conflicts, unknown = rangeConflicts(p, addRanges(info, start, count, fid), {})
     if #unknown > 0 then raise(occupancyUnknownError(unknown)) end
     if #conflicts > 0 then raise({ code = "dmx-taken", message = "the requested addresses overlap patched fixtures", conflicts = conflicts }) end
@@ -4437,6 +4458,7 @@ ops["patch.add"] = function(args)
     raise({ code = "add-failed", message = problem .. "; the " .. removed .. " fixture(s) it created were deleted from the copy again", created = emptyArray(created), removed = removed })
   end
   return { added = true, ret = tostring(ret), type = { no = safeProp(ft, "no"), name = tostring(safeProp(ft, "name")) }, mode = modeOut(info), created = emptyArray(created), patchedByBridge = setByBridge }
+end
 end
 
 -- Readdress, unpatch or rename fixtures in the copy (bridge 0.51.0). Each Set in the copy can be slow on a large show:
@@ -8181,9 +8203,13 @@ local function tcShow(n)
 end
 
 -- The children of h of one class, in order (a TrackGroup's MarkerTrack is not a Track).
+-- Reads of the current timecode.read that failed (0.61.0): without the count, a target or a child list that could not be
+-- read looks like one that is not there. Kept in `state`: the main chunk is at Lua's limit of 200 locals.
+
 local function tcChildren(h, class)
   local out = {}
   local okC, count = pcall(h.Count, h)
+  if not okC then state.tcReadErrors = (state.tcReadErrors or 0) + 1 end
   for i = 1, (okC and count or 0) do
     local c = h:Ptr(i)
     if isHandle(c) and (class == nil or safeCall(c, "GetClass") == class) then out[#out + 1] = c end
@@ -8200,7 +8226,8 @@ local function tcNth(h, class, index, what)
 end
 
 local function tcTarget(h)
-  local t = safeCall(h, "Get", "Target")
+  local okT, t = pcall(h.Get, h, "Target")
+  if not okT then state.tcReadErrors = (state.tcReadErrors or 0) + 1; return nil end
   if not isHandle(t) then return nil end
   local okV, valid = pcall(IsObjectValid, t)
   if okV and valid == false then return { invalid = true } end
@@ -8208,7 +8235,8 @@ local function tcTarget(h)
 end
 
 local function tcCue(e)
-  local c = safeCall(e, "Get", "CueDestination")
+  local okC, c = pcall(e.Get, e, "CueDestination")
+  if not okC then state.tcReadErrors = (state.tcReadErrors or 0) + 1; return nil end
   if not isHandle(c) then return nil end
   local okV, valid = pcall(IsObjectValid, c)
   if okV and valid == false then return { invalid = true } end
@@ -8230,6 +8258,7 @@ local TC_SHOW_FIELDS = { "Name", "Cursor", "Duration", "LoopMode", "LoopCount", 
 
 -- Flat lists (the reply encoder nests at most 6 levels): every track, range, subtrack and event names its path.
 ops["timecode.read"] = function(args)
+  state.tcReadErrors = 0
   local tc = tcShow(args.timecode)
   local maxEvents = math.min(tonumber(args.maxEvents) or TC_MAX_EVENTS, TC_MAX_EVENTS)
   local out = { no = safeProp(tc, "no"), addr = safeCall(tc, "Addr"), settings = {}, groups = {}, tracks = {}, ranges = {}, subtracks = {}, events = {}, eventCount = 0, truncated = false }
@@ -8262,6 +8291,7 @@ ops["timecode.read"] = function(args)
     end
   end
   for _, k in ipairs({ "groups", "tracks", "ranges", "subtracks", "events" }) do out[k] = emptyArray(out[k]) end
+  if state.tcReadErrors > 0 then out.readErrors = state.tcReadErrors end
   return out
 end
 

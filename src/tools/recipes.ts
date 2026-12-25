@@ -36,7 +36,7 @@
  *     (FailedCookedPart "Group", EmptyLastCooking Yes).
  */
 import { z } from "zod";
-import { readAhead } from "../ahead.js";
+import { aheadTimeout, readAhead } from "../ahead.js";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { presetId, type PresetRead, type PresetRow } from "./presets.js";
@@ -695,7 +695,7 @@ async function affectedTargets(bridge: Gma3Bridge, scope: Scope, t: number): Pro
       if (/^\d+(\.\d+)?$/.test(no) && Number(no) > 0) cues.push(String(Number(no)));
     }
   }
-  const partsOf = async (cue: string) => (await bridge.request("children", { ref: `Sequence ${scope.sequence} Cue ${cue}`, fields: ["Part"], limit: 1000 }, t)) as { total?: number; count?: number; items?: Array<{ childCount?: number; fields?: Record<string, unknown> }> };
+  const partsOf = async (cue: string) => (await bridge.request("children", { ref: `Sequence ${scope.sequence} Cue ${cue}`, fields: ["Part"], limit: 1000 }, aheadTimeout(t))) as { total?: number; count?: number; items?: Array<{ childCount?: number; fields?: Record<string, unknown> }> };
   for await (const { item: cue, result: parts } of readAhead(cues, partsOf)) {
     if (!listComplete(parts)) return { targets: out, truncated: true };
     for (const p of parts.items ?? []) {
@@ -741,12 +741,12 @@ export async function cookRecipes(ctx: ToolContext, raw: CookArgs): Promise<Oper
             const readTarget = async (tg: Target): Promise<{ lines: Line[] | null; before: PresetRead | null } | { incomplete: string }> => {
               let lines: Line[] | null;
               try {
-                lines = await readLines(bridge, tg, t);
+                lines = await readLines(bridge, tg, aheadTimeout(t));
               } catch (err) {
                 if (!(err instanceof IncompleteRead)) throw err;
                 return { incomplete: err.message };
               }
-              return { lines, before: lines?.length ? await readData(bridge, targetRef(tg), t) : null };
+              return { lines, before: lines?.length ? await readData(bridge, targetRef(tg), aheadTimeout(t)) : null };
             };
             for await (const { item: tg, result: got } of readAhead(a.targets, readTarget)) {
               if ("incomplete" in got) {
@@ -847,7 +847,7 @@ export async function cookRecipes(ctx: ToolContext, raw: CookArgs): Promise<Oper
     if (verify && steps.at(-1)!.status === "succeeded") {
       const problems: string[] = [];
       try {
-        for await (const { item: p, result: after } of readAhead(plans, (x) => readData(bridge, targetRef(x.target), t))) {
+        for await (const { item: p, result: after } of readAhead(plans, (x) => readData(bridge, targetRef(x.target), aheadTimeout(t)))) {
           if (!after) { problems.push(`${label(p.target)} could not be read after the cook`); continue; }
           if (after.truncated) problems.push(`${label(p.target)}: the read-back was truncated, so the cook cannot be confirmed`);
           const diff = verifyCoverage({ rows: after.rows, expected: p.expected, mode, before: p.before?.rows ?? [] });

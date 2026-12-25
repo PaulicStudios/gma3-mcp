@@ -66,6 +66,10 @@ class PatchWorld {
   }
   /** Multi-break fixtures: unpatched, their Patch displays "," (onPC 2.5.1); readdressing them is refused. */
   multiBreak = new Set<number>();
+  /** Fixtures whose mode has no DMX footprint. */
+  noFootprint = new Set<number>();
+  /** What the console's own collision check says about an added block. */
+  consoleRefuses?: string;
   /** A bridge before 0.61.0: patch.check does not know batch. */
   beforeBatch = false;
   /** The bridge does not answer ping (still busy with an earlier request). */
@@ -179,13 +183,14 @@ class PatchWorld {
         for (const a of b.add ?? []) if (a.address) place(a.fid, a.address, a.count);
         return {
           remove: (b.remove ?? []).map(row),
-          edits: (b.edits ?? []).map((e) => ({ ...row(e.fid), ...(e.address ? { singleBreak: !this.multiBreak.has(e.fid) } : {}) })),
+          edits: (b.edits ?? []).map((e) => ({ ...row(e.fid), ...(e.address ? { singleBreak: !this.multiBreak.has(e.fid), footprint: this.noFootprint.has(e.fid) ? 0 : FP } : {}) })),
           add: (b.add ?? []).map((a) => ({
             fid: a.fid,
             count: a.count,
             type: { no: 6, name: "Mega Hex Par" },
             mode: { no: 3, name: "Ch08", footprint: FP },
             singleBreak: a.mode !== "TwoBreak",
+            ...(this.consoleRefuses ? { refused: this.consoleRefuses } : {}),
             taken: Array.from({ length: a.count }, (_, i) => a.fid + i).filter((f) => !(b.remove ?? []).includes(f) && this.live.some((x) => x.fid === f)),
           })),
           conflicts,
@@ -1120,4 +1125,24 @@ test("gma3_patch_batch: a step without a reply is not resent, and nothing follow
 test("fidRanges: consecutive FIDs as ranges", () => {
   assert.equal(fidRanges([603, 101, 102, 103, 301]), "101-103, 301, 603");
   assert.equal(fidRanges([]), "");
+});
+
+test("gma3_patch_batch: what a later step would refuse is refused before the session opens", async () => {
+  const { h, w: con } = await setup();
+  try {
+  const long = "x".repeat(129);
+  for (const args of [{ set: [{ fid: 402, name: long }] }, { add: [{ type: 6, mode: 3, fid: 910, name: long }] }]) {
+    const r = await h.callJson("gma3_patch_batch", { exclusive: true, ...args });
+    assert.match(r.text, /longer than 128 characters/);
+  }
+  con.noFootprint.add(402);
+  let r = await h.callJson("gma3_patch_batch", { exclusive: true, remove: [401], set: [{ fid: 402, address: "2.001" }] });
+  assert.match(r.result.summary, /FID 402 has no DMX footprint/);
+  con.consoleRefuses = "2.001 x1 is not free";
+  r = await h.callJson("gma3_patch_batch", { exclusive: true, remove: [401], add: [{ type: 6, mode: 3, fid: 910, address: "2.001" }] });
+  assert.match(r.result.summary, /the console refuses it: 2\.001 x1 is not free/);
+  assert.equal(h.fake.requests.some((q) => q.op === "patch.enter"), false);
+  } finally {
+    await h.close();
+  }
 });
