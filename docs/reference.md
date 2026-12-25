@@ -17,6 +17,7 @@
 | `GMA3_NET_OUTPUT_SACN_PORT` / `GMA3_NET_OUTPUT_ARTNET_PORT` | `5568` / `6454` | Ports the listener binds (`0`: ephemeral) |
 | `GMA3_NET_OUTPUT_MULTICAST` | `1` | `0`: the listener joins no sACN multicast groups |
 | `GMA3_NET_OUTPUT_IDLE_MS` | `60000` | The listener closes after this long with no call |
+| `GMA3_FULL_ANSWERS` | off | `1`: every answer and every tool description in full, as before the short forms ([below](#short-answers-and-descriptions)) |
 | `GMA3_AFTER_SAVE_HOOK` | *(none)* | Program started after every verified `gma3_save_show`, with the saved show's name (for example to commit show files to git); see [show.md](tools/show.md) |
 | `GMA3_UNDO_GROUPS` / `GMA3_UNDO_EXCLUDE` | off / *(none)* | `1` makes each tool call's commands one console undo group, so one Oops reverts them (bridge 0.55.0). Only commands sent through the bridge's `cmd` op join; property writes, CmdIndirect sends and Lua do not, and `gma3_load_show`, `gma3_save_show` and `gma3_patch_*` are never grouped. While a call runs, an operator's Oops answers "Not possible at the moment". `GMA3_UNDO_EXCLUDE`: more tool names (or `prefix*`) to leave out. `gma3_undo` (bridge 0.56.0) undoes the latest groups after checking they are the console's latest undo steps |
 
@@ -38,7 +39,7 @@
 | `gma3_playback` | Go+, Go-, Pause, Off, Top, Flash, Load, ReSync, ... on a sequence, executor or tag; reads the playback state back a frame later (for a tag, every tagged sequence) ([docs](tools/live-reads.md), [resync](tools/tempo-sync.md#resync)) |
 | `gma3_set_fader` / `gma3_get_fader` | Fader levels via `SetFader` / `GetFader` |
 | `gma3_sequences`, `gma3_cues`, `gma3_executors`, `gma3_fixtures`, `gma3_pool` | Convenience views; sequences carry the current cue, and `gma3_cues` reads several sequences ([docs](tools/live-reads.md)) |
-| `gma3_help` | Read a page of the grandMA3 manual shipped with onPC |
+| `gma3_help` | Read a page of the grandMA3 manual shipped with onPC; with a tool name of this server as topic, that tool's full description |
 | `gma3_start_bridge` | Start the plugin over OSC when the bridge is down |
 | `gma3_tempo_sync_status`, `gma3_configure_tempo_sync` | The tempo-sync plugin (bdstark/gma3-beat-sync): whether it is imported and running, its readings, and its configuration, read back; `gma3_playback` `resync` realigns running phasers ([docs](tools/tempo-sync.md)) |
 | `gma3_show_files`, `gma3_save_show`, `gma3_load_show` | List the show files and save the show under the current or a new name; another show's file needs `overwrite: true`; SaveShow's own confirmation is answered. Load another show (unsaved changes refused, saved or discarded as asked) and restart the bridge the load unloaded ([docs](tools/show.md)) |
@@ -147,6 +148,31 @@ Object references accept command syntax (`Sequence 1 Cue 3`, `Page 1.201`), dott
 `ShowData`, `ShowSettings`, `DataPool`, `MasterPool`, `SelectedSequence`, `CurrentCue`, `Patch`, `Programmer`,
 `Selection`, `CurrentExecPage`. Property names are case-insensitive (`Name`, `TrigType`, `FID`); values come back
 as the display text the editor shows, and object references are resolved to the referenced object's name.
+
+### Short answers and descriptions
+
+An MCP client keeps every answer and every loaded tool description in the model's context. The reading tools listed in
+`SHORT_FORMS` (`src/shorten.ts`) therefore answer in a short form, which is still JSON:
+
+- A list of three or more objects is a table: `{"all": {"class": "Group"}, "cols": ["index", "name"], "rows": [[1, "Front"], [2, "Back"], [3, "Side"]]}`.
+  `all` holds the fields that are the same in every row. A cell is null where the row has a null or no such field; the
+  two never occur in the same column (such a list stays a list).
+- Rows that differ only in the fixture are one row with `fixtures` as ranges (`"101-112, 301"`); not in
+  `gma3_selection_grid`, where the order is the content.
+- Numbers have 3 decimals (5 in `gma3_fixture_positions` and `gma3_patch_type_structure`). A small value keeps 3
+  significant digits, so 0 is always a real zero.
+- Listings give the common part of the addresses once (`addrPrefix`), with `<index>` where the rest is the row's index.
+- `gma3_preset` lists the fixture types once (`fixtureTypes`), `gma3_edit_recipe` only the lines that changed plus
+  `unchangedLines`, `gma3_status` the state without counters and module versions.
+- Native addresses, fixed notes and echoes of the request are left out.
+
+`detail: true` on the call returns the full answer. An error, a partial result and an edit whose read-back did not match
+are never shortened, and neither is what a tool says about data it could not read. Scripts that parse answers should set
+`GMA3_FULL_ANSWERS=1`.
+
+Long tool descriptions have a short version (`src/descriptions.ts`) with the rules a caller needs; `gma3_help` with the
+tool's name returns the full text and the argument descriptions that were cut. Repeated parts of a schema are defined
+once (`$defs`). Validation always uses the full schema. **When a tool's behaviour changes, change both descriptions.**
 
 ### Pool usage and truncated listings
 

@@ -1,0 +1,144 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { condense, fixtureRanges, groupFixtures, presetNumber, roundNumber, shortenResult, shortForm, toTable, fullAnswers } from "../src/shorten.ts";
+
+const result = (o: unknown, isError?: boolean) => ({ content: [{ type: "text" as const, text: JSON.stringify(o) }], ...(isError ? { isError } : {}) });
+const read = (r: { content: Array<{ text: string }> }) => JSON.parse(r.content[0].text);
+/** The rows of a table as objects again. */
+const expand = (t: any) => (Array.isArray(t) ? t : t.rows.map((r: unknown[]) => ({ ...t.all, ...Object.fromEntries(t.cols.map((c: string, i: number) => [c, r[i]])) })));
+
+test("roundNumber keeps 3 decimals and never turns a small value into 0", () => {
+  assert.equal(roundNumber(24.166667461395), 24.167);
+  assert.equal(roundNumber(0.0000123456), 0.0000123);
+  assert.equal(roundNumber(-0.0004), -0.0004);
+  assert.equal(roundNumber(0), 0);
+  assert.equal(roundNumber(100), 100);
+});
+
+test("fixtureRanges: whole numbers as ranges, cells listed", () => {
+  assert.equal(fixtureRanges(["101", "102", "103", "301"]), "101-103, 301");
+  assert.equal(fixtureRanges([5, "501.2", "501.3", 6]), "5-6, 501.2, 501.3");
+});
+
+test("groupFixtures merges only rows that are equal apart from the fixture", () => {
+  const rows = [
+    { fixture: "101", attribute: "Tilt", value: 1 },
+    { fixture: "102", attribute: "Tilt", value: 1 },
+    { fixture: "103", attribute: "Tilt", value: 2 },
+  ];
+  assert.deepEqual(groupFixtures(rows), [{ fixtures: "101-102", attribute: "Tilt", value: 1 }, { fixtures: "103", attribute: "Tilt", value: 2 }]);
+  assert.equal(groupFixtures([rows[0], rows[2]]), null, "nothing to merge");
+  assert.equal(groupFixtures([rows[0], rows[0]]), null, "the same fixture twice is not merged away");
+  assert.equal(groupFixtures([rows[0], { attribute: "Pan" }]), null);
+});
+
+test("toTable: shared fields once, every row recoverable, absent and null never mixed up", () => {
+  const list = [1, 2, 3, 4].map((i) => ({ class: "Group", index: i, name: `Group ${i}`, locked: null }));
+  const t = toTable(list) as any;
+  assert.deepEqual(t.all, { class: "Group", locked: null });
+  assert.deepEqual(t.cols, ["index", "name"]);
+  assert.deepEqual(expand(t), list.map(({ class: c, locked, index, name }) => ({ class: c, locked, index, name })));
+  const mixed = [{ a: 1, some: null, long: "xxxxxxxx" }, { a: 2, long: "xxxxxxxx" }, { a: 3, some: 5, long: "xxxxxxxx" }];
+  assert.equal(toTable(mixed), mixed);
+});
+
+test("preset: grouped values, the fixture types once, the inspection only when it has something to say", () => {
+  const rows = Array.from({ length: 12 }, (_, i) => ({ fixture: String(101 + i), attribute: "Tilt", mode: "selective", value: 24.166667461395, fixtureType: "Spot" }));
+  const full = { preset: "2.1", exists: true, name: "FAN", count: 12, rows: [...rows, { fixture: "301", attribute: "Tilt", mode: "selective", value: 0, fixtureType: "Wash" }], dependencies: [], dependencyInspection: { complete: true, depthRead: 0, invalid: [], unreadable: [], tree: [] }, note: "rows are ..." };
+  const s = read(shortenResult("gma3_preset", result(full)));
+  assert.deepEqual(expand(s.rows), [{ fixtures: "101-112", attribute: "Tilt", mode: "selective", value: 24.167 }, { fixtures: "301", attribute: "Tilt", mode: "selective", value: 0 }]);
+  assert.deepEqual(s.fixtureTypes, { Spot: "101-112", Wash: "301" });
+  assert.equal(s.dependenciesComplete, true);
+  assert.equal(s.note, undefined);
+  const broken = { ...full, dependencyInspection: { complete: false, invalid: [{ preset: "4.1" }], unreadable: [], tree: [] } };
+  const b = read(shortenResult("gma3_preset", result(broken)));
+  assert.equal(b.dependencyInspection.complete, false);
+  assert.equal(b.dependenciesComplete, undefined);
+});
+
+test("listing: fields as columns, the address once, and kept where it says more than the index", () => {
+  const item = (cue: number, line: number) => ({ class: "StandardRecipe", index: line, addr: `14.14.1.7.22.${cue}.0.${line}`, addrNative: "ShowData.x", childCount: 0, name: `line ${line}`, fields: { Selection: "Spot", Values: `v${line}` } });
+  const s = shortForm("gma3_objects", { offset: 0, count: 4, total: 9, truncated: true, note: "truncated: 4 of 9", items: [item(1000, 1), item(1000, 2), item(2000, 1), item(2000, 2)] }) as any;
+  assert.equal(s.addrPrefix, "14.14.1.7.22.");
+  assert.deepEqual(expand(s.items).map((r: any) => r.addr), ["1000.0.1", "1000.0.2", "2000.0.1", "2000.0.2"]);
+  assert.equal(s.truncated, true);
+  assert.equal(s.total, 9);
+  assert.equal(s.note, "truncated: 4 of 9");
+  assert.ok(!JSON.stringify(s).includes("ShowData"));
+  const pool = shortForm("gma3_pool", { count: 3, items: [1, 2, 3].map((i) => ({ class: "Group", index: i, addr: `14.14.1.6.${i}`, addrNative: "x", childCount: 0, name: `G${i}`, fields: { No: String(i), Name: `G${i}` } })) }) as any;
+  assert.equal(pool.addrPrefix, "14.14.1.6.<index>");
+  assert.deepEqual(pool.items.cols, ["index", "name"]);
+});
+
+test("cue contents: the preset number stays, other data pools keep their address", () => {
+  const line = (i: number, addr: string) => ({ index: i, selection: "Spot", preset: "OPEN", presetRef: { addr, name: "OPEN", class: "Preset", addrNative: "x" }, presetResolved: true, values: "OPEN", matricks: null });
+  const s = shortForm("gma3_cue_contents", {
+    tool: "gma3_cue_contents", supportedMode: "recipes ...", source: "...",
+    parts: [{ part: 0, timing: { cueFade: "0.00", cueDelay: null, indivFade: "0.20" }, recipes: [line(1, "14.14.1.5.3.3"), line(2, "14.14.2.5.3.3")], storedValuesRead: { status: "incomplete", reason: "values_limit" } }],
+  }) as any;
+  const p = s.parts[0];
+  assert.equal(p.recipes[0].preset, "3.3");
+  assert.equal(p.recipes[0].presetName, "OPEN");
+  assert.equal(p.recipes[1].presetRef.addr, "14.14.2.5.3.3");
+  assert.deepEqual(p.timing, { cueDelay: null, indivFade: "0.20" }, "a value that could not be read stays");
+  assert.match(s.timingNote, /0\.00/);
+  assert.equal(p.storedValuesRead.status, "incomplete");
+  assert.equal(presetNumber("14.14.1.7.4.12"), null);
+});
+
+test("edit_recipe: a verified edit lists the changed lines; anything else comes back whole", () => {
+  const line = (n: number, name: string) => ({ line: n, name, selection: { group: 1, name: "Spot" }, values: { addr: `14.14.1.5.2.${n}`, name }, status: { failedCookedPart: "None", emptyLastCooking: false } });
+  const full = { operation: "edit_recipe", outcome: "succeeded", summary: "ok", verification: { status: "matched" }, linesBefore: [line(1, "a"), line(2, "b"), line(3, "c")], linesAfter: [line(1, "a"), { ...line(2, "b"), name: "new" }, line(3, "c")], steps: [{ name: "read_lines", status: "succeeded" }] };
+  const s = read(shortenResult("gma3_edit_recipe", result(full)));
+  assert.equal(s.unchangedLines, 2);
+  assert.deepEqual(s.linesAfter.map((l: any) => l.name), ["new"]);
+  assert.equal(s.linesBefore[0].values.preset, "2.2");
+  assert.equal(s.steps, undefined);
+  const failed = result({ ...full, outcome: "partial" }, true);
+  assert.equal(shortenResult("gma3_edit_recipe", failed), failed);
+  const unverified = read(shortenResult("gma3_edit_recipe", result({ ...full, verification: { status: "unavailable", detail: "no reply" } })));
+  assert.ok(unverified.steps, "without a matched read-back the steps stay");
+  assert.equal(expand(unverified.linesAfter).length, 3);
+});
+
+test("status: short while all is well, whole when the build is stale, the bridge is away or input is held", () => {
+  const input = { enabled: false, moduleInputEnabled: false, holds: 0, unresolved: 0, note: "long" };
+  const full = { server: { version: "0.1.0", build: { state: "current", stamp: { commit: "abcdef0123" } } }, bridge: { connected: true, bridgeVersion: "0.61.0", showfile: "MY SHOW", show: { saveNeeded: true, fileStatus: "ShowLoaded" }, lua: { enabled: false, bounded: false, note: "long" }, input }, help: { dir: "/x" } };
+  const s = shortForm("gma3_status", full) as any;
+  assert.equal(s.bridge.showfile, "MY SHOW");
+  assert.deepEqual(s.bridge.show, { saveNeeded: true, fileStatus: "ShowLoaded" });
+  assert.equal(s.server.build.commit, "abcdef0");
+  assert.equal(s.bridge.input, "off, nothing held");
+  assert.deepEqual((shortForm("gma3_status", { ...full, bridge: { ...full.bridge, input: { ...input, holds: 1 } } }) as any).bridge.input.holds, 1);
+  const stale = { ...full, server: { build: { state: "stale", reason: "old", action: "npm run build" } } };
+  assert.equal((shortForm("gma3_status", stale) as any).server.build.action, "npm run build");
+  const away = { ...full, bridge: { connected: false, error: "refused", hint: "start it" } };
+  assert.deepEqual(shortForm("gma3_status", away), away);
+});
+
+test("the selection grid keeps every fixture in its own row: the order is the content", () => {
+  const items = [1, 2, 3].map((i) => ({ order: i, fixture: String(100 + i), x: 0, y: 0, z: 0 }));
+  const s = shortForm("gma3_selection_grid", { group: 1, count: 3, items, note: "x" }) as any;
+  assert.deepEqual(expand(s.items).map((r: any) => r.fixture), ["101", "102", "103"]);
+});
+
+test("not shortened: errors, plain text, tools without a short form, answers that would not get shorter", () => {
+  for (const [tool, r] of [
+    ["gma3_preset", result({ preset: "1.1", note: "x" }, true)],
+    ["gma3_preset", { content: [{ type: "text" as const, text: "plain" }] }],
+    ["gma3_preset", { content: [{ type: "text" as const, text: "{broken" }] }],
+    ["gma3_save_show", result({ note: "x", value: 1.23456 })],
+    ["gma3_patch_list", result({ total: 0, fixtures: [] })],
+  ] as const) assert.equal(shortenResult(tool, r), r);
+  assert.deepEqual(condense({ a: [1.23456, "x", null] }), { a: [1.235, "x", null] });
+  assert.equal(fullAnswers({ GMA3_FULL_ANSWERS: "1" }), true);
+  assert.equal(fullAnswers({}), false);
+});
+
+test("cues of several sequences: one short listing each, a missing sequence keeps its error", () => {
+  const items = [1, 2, 3].map((i) => ({ class: "Cue", index: i, name: `C${i}`, addr: `14.14.1.7.1.${i}000`, addrNative: "x", childCount: 1, fields: { No: String(i), TrigType: "Go" } }));
+  const s = shortForm("gma3_cues", { count: 3, sequences: [{ sequence: 1, count: 3, playback: { active: true }, items }, { sequence: 2, count: 0, items: [] }, { sequence: 404, error: "no object found" }] }) as any;
+  assert.deepEqual(expand(s.sequences[0].items).map((r: any) => [r.name, r.TrigType]), [["C1", "Go"], ["C2", "Go"], ["C3", "Go"]]);
+  assert.deepEqual(s.sequences[0].playback, { active: true });
+  assert.equal(s.sequences[2].error, "no object found");
+});

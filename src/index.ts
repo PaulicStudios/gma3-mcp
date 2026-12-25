@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ListToolsRequestSchema, type ListToolsResult } from "@modelcontextprotocol/sdk/types.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { Gma3Bridge, BridgeError, BridgeUnreachableError } from "./bridge.js";
@@ -57,6 +58,8 @@ import { registerWorldFilterTools } from "./tools/worldsfilters.js";
 import { registerMvrTools } from "./tools/mvr.js";
 import { UndoGroups, inToolScope } from "./undo.js";
 import { withProgress } from "./progress.js";
+import { DETAIL_ARG, SHORT_FORMS, fullAnswers, shortenResult } from "./shorten.js";
+import { clientDescription, clientSchema, fullToolText } from "./descriptions.js";
 
 const env = process.env;
 const bridge = new Gma3Bridge({
@@ -89,14 +92,49 @@ const server = new McpServer(
   },
 );
 
+// Short answers and descriptions (src/shorten.ts, src/descriptions.ts), unless GMA3_FULL_ANSWERS=1.
+const shortText = !fullAnswers();
+/** Each tool's own description, for gma3_help; the client gets the short one. */
+const fullDescriptions = new Map<string, string>();
+/** The tool list with every schema as the tools register it. */
+let listFullTools: () => Promise<ListToolsResult> = async () => ({ tools: [] });
+
 // Every tool handler runs in a scope that names its tool, so an undo group (GMA3_UNDO_GROUPS, src/undo.ts) can be
 // named after the tool call it covers and excluded tools can be recognised, and in the call's progress scope.
 {
-  const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
-  (server as unknown as { registerTool: (...a: unknown[]) => unknown }).registerTool = (name: unknown, config: unknown, handler: unknown) =>
-    register(name, config, (...args: unknown[]) =>
+  type Config = { description?: string; inputSchema?: Record<string, unknown> };
+  type Handler = (...a: unknown[]) => unknown;
+  // The SDK installs its tools/list handler with the first registered tool; the list is shortened on its way out.
+  const setHandler = server.server.setRequestHandler.bind(server.server) as Handler;
+  (server.server as unknown as { setRequestHandler: Handler }).setRequestHandler = (schema: unknown, handler: unknown) => {
+    if (schema !== ListToolsRequestSchema) return setHandler(schema, handler);
+    listFullTools = async () => (await (handler as Handler)({ method: "tools/list" }, {})) as ListToolsResult;
+    return setHandler(schema, async (...args: unknown[]) => {
+      const list = (await (handler as Handler)(...args)) as ListToolsResult;
+      return shortText ? { ...list, tools: list.tools.map((t) => ({ ...t, inputSchema: clientSchema(t.inputSchema) })) } : list;
+    });
+  };
+  const register = server.registerTool.bind(server) as Handler;
+  (server as unknown as { registerTool: Handler }).registerTool = (tool: unknown, def: unknown, handler: unknown) => {
+    const name = String(tool);
+    const config = def as Config;
+    const shortens = shortText && name in SHORT_FORMS;
+    // A tool with a detail argument of its own keeps it (detail: true then also means the unshortened answer).
+    const ownDetail = config.inputSchema !== undefined && "detail" in config.inputSchema;
+    fullDescriptions.set(name, config.description ?? "");
+    const shown = {
+      ...config,
+      ...(shortText ? { description: clientDescription(name, config.description) } : {}),
+      ...(shortens && !ownDetail ? { inputSchema: { ...config.inputSchema, detail: z.boolean().optional().describe(DETAIL_ARG) } } : {}),
+    };
+    return register(name, shown, async (...args: unknown[]) => {
+      const { detail, ...rest } = shortens ? (args[0] as { detail?: unknown }) : { detail: undefined };
+      const passed = shortens && !ownDetail ? [rest, ...args.slice(1)] : args;
       // The SDK passes the request's `extra` last: its progressToken turns on progress notifications (src/progress.ts).
-      inToolScope(String(name), () => withProgress(args[args.length - 1], () => (handler as (...a: unknown[]) => unknown)(...args))));
+      const result = await inToolScope(name, () => withProgress(args[args.length - 1], () => (handler as Handler)(...passed)));
+      return shortens && detail !== true ? shortenResult(name, result as ToolResult) : result;
+    });
+  };
 }
 
 // Arbitrary Lua execution is a separately gated capability. The console-side switch (the plugin's
@@ -682,7 +720,8 @@ server.registerTool(
     title: "grandMA3 manual lookup",
     description:
       "Look up a topic in the grandMA3 user manual shipped with onPC. Pass a command keyword (e.g. 'Go', 'Store', 'Assign', 'SendOSC', 'Lua', 'At', 'Fade') " +
-      "or a topic phrase (e.g. 'osc', 'cue timing', 'phaser'). Returns the page text, or a list of matching pages to choose from.",
+      "or a topic phrase (e.g. 'osc', 'cue timing', 'phaser'). Returns the page text, or a list of matching pages to choose from. " +
+      "A tool name of this server as topic (e.g. 'gma3_store_group') returns that tool's full description.",
     inputSchema: {
       topic: z.string(),
       max_chars: z.number().int().positive().optional(),
@@ -690,6 +729,11 @@ server.registerTool(
   },
   async ({ topic, max_chars }) =>
     run(async () => {
+      const tool = topic.trim();
+      if (fullDescriptions.has(tool)) {
+        const schema = (await listFullTools()).tools.find((t) => t.name === tool)?.inputSchema;
+        return fullToolText(tool, fullDescriptions.get(tool)!, schema);
+      }
       const res = lookupHelp(topic, max_chars);
       if (res.error) throw new Error(res.error);
       if (res.text) return `# ${res.page} (grandMA3 ${helpVersion() ?? ""})\n\n${res.text}`;

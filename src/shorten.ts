@@ -1,0 +1,379 @@
+/**
+ * Short answers: the reading tools' results without the repetition, so they use less of the client's context.
+ *
+ * Applied in one place (src/index.ts wraps every registered tool), after the tool has built its full result. The tools
+ * themselves and their result model are unchanged. The short form is still JSON:
+ *   - a list of objects becomes a table {all?, cols, rows}: `all` holds the fields that are the same in every row;
+ *   - rows that differ only in their fixture are one row, with `fixtures` as ranges ("101-112");
+ *   - numbers have 3 decimals (a value that would round to 0 keeps its first digits, so 0 is always a real zero);
+ *   - internal native addresses, fixed notes and echoes of the request are left out.
+ *
+ * Never shortened: an error (outcome other than succeeded, a mismatched read-back), text that is not a JSON object, and
+ * any call with detail: true. A null is never dropped; in a table a cell is null also where a row has no such field.
+ * If shortening fails for any reason the full answer is returned. GMA3_FULL_ANSWERS=1 turns it off for every call.
+ */
+import type { ToolResult } from "./results.js";
+import { compressRanges } from "./tools/poolusage.js";
+
+type Json = Record<string, unknown>;
+const isObject = (v: unknown): v is Json => v !== null && typeof v === "object" && !Array.isArray(v);
+const text = (v: unknown) => JSON.stringify(v);
+
+/** The description of the `detail` argument the shortened tools get. */
+export const DETAIL_ARG = "true: the full, unshortened answer. Default: lists as {all (same in every row), cols, rows}, equal fixtures grouped, 3 decimals.";
+
+// ---------------------------------------------------------------------------
+// Building blocks
+// ---------------------------------------------------------------------------
+
+/** 3 decimals (or `decimals`); a small value keeps 3 significant digits instead of turning into 0. */
+export function roundNumber(n: number, decimals = 3): number {
+  if (!Number.isFinite(n) || Number.isInteger(n)) return n;
+  const f = 10 ** decimals;
+  const r = Math.round(n * f) / f;
+  return r === 0 ? Number(n.toPrecision(3)) : r;
+}
+
+/** Fixture ids as ranges: whole numbers "101-112, 301", anything else (cells such as 501.3) listed after them. */
+export function fixtureRanges(ids: readonly unknown[]): string {
+  const whole: number[] = [];
+  const other: string[] = [];
+  for (const id of ids) {
+    const s = String(id);
+    if (/^\d+$/.test(s)) whole.push(Number(s));
+    else if (!other.includes(s)) other.push(s);
+  }
+  return [compressRanges(whole), ...other].filter((x) => x !== "").join(", ");
+}
+
+/** Rows that are equal apart from `fixture` become one row with `fixtures`; the first occurrence keeps its place. */
+export function groupFixtures(rows: readonly unknown[]): unknown[] | null {
+  if (rows.length < 2 || !rows.every((r) => isObject(r) && (typeof r.fixture === "string" || typeof r.fixture === "number") && !("fixtures" in r))) return null;
+  const groups = new Map<string, { rest: Json; ids: unknown[] }>();
+  for (const r of rows as Json[]) {
+    const { fixture, ...rest } = r;
+    const key = text(rest);
+    const g = groups.get(key);
+    if (g) g.ids.push(fixture);
+    else groups.set(key, { rest, ids: [fixture] });
+  }
+  // The same fixture twice with equal content is not a set of fixtures: leave such a list alone.
+  if ([...groups.values()].some((g) => new Set(g.ids.map(String)).size !== g.ids.length)) return null;
+  if (groups.size === rows.length) return null;
+  return [...groups.values()].map((g) => ({ fixtures: fixtureRanges(g.ids), ...g.rest }));
+}
+
+/** A list of objects as {all, cols, rows}. A field some rows lack is null there only if no row has a real null in it. */
+export function toTable(list: readonly Json[]): unknown {
+  if (list.length < 3) return list;
+  // A list of lists (one listing per sequence) reads better with its field names; the inner lists are tables already.
+  if (list.some((o) => Object.values(o).some((v) => isObject(v) && Array.isArray(v.rows) && Array.isArray(v.cols)))) return list;
+  const cols: string[] = [];
+  for (const o of list) for (const k of Object.keys(o)) if (!cols.includes(k)) cols.push(k);
+  const first = list[0];
+  const all: Json = {};
+  const rest: string[] = [];
+  for (const k of cols) {
+    const inAll = list.every((o) => k in o);
+    if (inAll && list.every((o) => text(o[k]) === text(first[k]))) all[k] = first[k];
+    // Absent and null would look alike in a cell; such a list stays as it is.
+    else if (!inAll && list.some((o) => k in o && o[k] === null)) return list;
+    else rest.push(k);
+  }
+  const table = { ...(Object.keys(all).length ? { all } : {}), cols: rest, rows: list.map((o) => rest.map((k) => (k in o ? o[k] : null))) };
+  return text(table).length < text(list).length ? table : list;
+}
+
+/** Numbers rounded, equal fixtures grouped, lists as tables; at every depth. */
+export function condense(value: unknown, opts: { group: boolean; decimals?: number } = { group: true }): unknown {
+  if (typeof value === "number") return roundNumber(value, opts.decimals);
+  if (Array.isArray(value)) {
+    const items = value.map((v) => (isObject(v) ? mapValues(v, (x) => (Array.isArray(x) || isObject(x) ? x : condense(x, opts))) : v));
+    const grouped = (opts.group && groupFixtures(items)) || items;
+    const inner = grouped.map((v) => condense(v, opts));
+    return inner.length > 0 && inner.every(isObject) ? toTable(inner as Json[]) : inner;
+  }
+  if (isObject(value)) return mapValues(value, (v) => condense(v, opts));
+  return value;
+}
+
+function mapValues(o: Json, f: (v: unknown, k: string) => unknown): Json {
+  const out: Json = {};
+  for (const [k, v] of Object.entries(o)) out[k] = f(v, k);
+  return out;
+}
+
+const without = (o: Json, ...keys: string[]): Json => {
+  const out = { ...o };
+  for (const k of keys) delete out[k];
+  return out;
+};
+
+/**
+ * The preset number of a preset's numeric address in the first data pool: "14.14.1.5.4.12" -> "4.12". Another address
+ * (another data pool, not a preset) gives null and is then kept as it is.
+ */
+export function presetNumber(addr: unknown): string | null {
+  const m = typeof addr === "string" ? addr.match(/^14\.14\.1\.5\.(\d+)\.(\d+)$/) : null;
+  return m ? `${m[1]}.${m[2]}` : null;
+}
+
+/** {addr, name, class?, addrNative?, preset?} of a preset as {preset, name}; anything else only loses addrNative. */
+function presetRef(ref: unknown): unknown {
+  if (!isObject(ref)) return ref;
+  const no = typeof ref.preset === "string" ? ref.preset : presetNumber(ref.addr);
+  if (no === null) return without(ref, "addrNative");
+  return { preset: no, ...without(ref, "addr", "addrNative", "class", "preset") };
+}
+
+// ---------------------------------------------------------------------------
+// Listings (gma3_objects, gma3_list_children, gma3_cues, gma3_sequences, gma3_pool, gma3_executors)
+// ---------------------------------------------------------------------------
+
+/** One listed object: fields as columns of their own, no native address, a Name field equal to the name left out. */
+function listItem(it: unknown): unknown {
+  if (!isObject(it)) return it;
+  const { fields, addrNative: _n, ...rest } = it;
+  if (!isObject(fields)) return rest;
+  // A field that shares its key with the listing's own data stays nested, so neither hides the other.
+  if (Object.keys(fields).some((k) => k in rest)) return { ...rest, fields };
+  return { ...rest, ...fields };
+}
+
+/** Name and No repeat name and (for a pool) index; dropped only when they do so in every row. */
+function dropEchoes(items: unknown[]): unknown[] {
+  if (!items.every(isObject)) return items;
+  let rows = items as Json[];
+  if (rows.length && rows.every((r) => "Name" in r && r.Name === r.name)) rows = rows.map((r) => without(r, "Name"));
+  if (rows.length && rows.every((r) => "No" in r && String(r.No) === String(r.index))) rows = rows.map((r) => without(r, "No"));
+  return rows;
+}
+
+/** The common start of the addresses once; when what is left is just the index it is left out too. */
+function commonAddress(items: unknown[]): { prefix?: string; items: unknown[] } {
+  if (items.length < 2 || !items.every((r) => isObject(r) && typeof r.addr === "string")) return { items };
+  const rows = items as Array<Json & { addr: string }>;
+  const parts = rows.map((r) => r.addr.split("."));
+  let n = 0;
+  while (parts.every((p) => p.length > n + 1 && p[n] === parts[0][n])) n++;
+  if (n === 0) return { items };
+  const prefix = `${parts[0].slice(0, n).join(".")}.`;
+  const tails = parts.map((p) => p.slice(n).join("."));
+  if (rows.every((r, i) => String(r.index) === tails[i])) return { prefix: `${prefix}<index>`, items: rows.map((r) => without(r, "addr")) };
+  return { prefix, items: rows.map((r, i) => ({ ...r, addr: tails[i] })) };
+}
+
+function listing(r: Json): Json {
+  // gma3_cues with several sequences: one listing each.
+  if (Array.isArray(r.sequences)) return { ...r, sequences: r.sequences.map((x) => (isObject(x) ? listing(x) : x)) };
+  if (!Array.isArray(r.items)) return r;
+  const { prefix, items } = commonAddress(dropEchoes(r.items.map(listItem)));
+  const { items: _i, ...head } = r;
+  if (head.offset === 0) delete head.offset;
+  if (head.total === head.count) delete head.total;
+  return { ...head, ...(prefix ? { addrPrefix: prefix } : {}), items };
+}
+
+function executors(r: Json): Json {
+  if (!Array.isArray(r.executors)) return r;
+  const rows = r.executors.map((e) => {
+    if (!isObject(e)) return e;
+    const { assigned, addr: _a, ...rest } = e;
+    if (!isObject(assigned)) return { ...rest, assigned };
+    return { ...rest, assigned: without(assigned, "addr", "addrNative", "childCount") };
+  });
+  return { ...r, ...(isObject(r.page) ? { page: without(r.page, "addr", "addrNative", "childCount") } : {}), executors: rows };
+}
+
+// ---------------------------------------------------------------------------
+// Presets, cues, recipes
+// ---------------------------------------------------------------------------
+
+function preset(r: Json): Json {
+  if (Array.isArray(r.presets)) return { ...without(r, "note"), presets: r.presets.map((p) => (isObject(p) ? preset(p) : p)) };
+  let out = without(r, "note");
+  if (Array.isArray(r.rows)) {
+    // The fixture type belongs to the fixture, not to each of its values: listed once per type.
+    const types = new Map<string, unknown[]>();
+    for (const row of r.rows) if (isObject(row) && typeof row.fixtureType === "string") types.set(row.fixtureType, [...(types.get(row.fixtureType) ?? []), row.fixture]);
+    out = {
+      ...out,
+      ...(types.size ? { fixtureTypes: Object.fromEntries([...types].map(([k, ids]) => [k, fixtureRanges(ids)])) } : {}),
+      rows: r.rows.map((row) => (isObject(row) ? without(row, "fixtureType") : row)),
+    };
+  }
+  const content = out.content;
+  if (isObject(content) && Array.isArray(content.fixtures) && !content.fixtures.some((x) => /more$/.test(String(x)))) out.content = { ...content, fixtures: fixtureRanges(content.fixtures) };
+  const d = out.dependencyInspection;
+  // The inspection is only news when it found or missed something.
+  if (isObject(d) && d.complete === true && Array.isArray(d.invalid) && d.invalid.length === 0 && Array.isArray(d.unreadable) && d.unreadable.length === 0) {
+    delete out.dependencyInspection;
+    out.dependenciesComplete = true;
+  }
+  return out;
+}
+
+const TIMING_DEFAULTS = new Set<unknown>(["0.00", "CueTiming"]);
+
+function cueContents(r: Json): Json {
+  if (!Array.isArray(r.parts)) return r;
+  let defaults = false;
+  const parts = r.parts.map((p) => {
+    if (!isObject(p)) return p;
+    const out = { ...p };
+    if (isObject(p.timing)) {
+      const kept = Object.fromEntries(Object.entries(p.timing).filter(([, v]) => !TIMING_DEFAULTS.has(v)));
+      if (Object.keys(kept).length < Object.keys(p.timing).length) defaults = true;
+      out.timing = kept;
+    }
+    if (Array.isArray(p.recipes)) {
+      out.recipes = p.recipes.map((x) => {
+        if (!isObject(x) || !isObject(x.presetRef)) return x;
+        const ref = x.presetRef;
+        const no = presetNumber(ref.addr);
+        const { presetRef: _p, ...line } = x;
+        if (no === null) return { ...line, presetRef: without(ref, "addrNative") };
+        // The preset's text and the values text repeat the name the reference resolves to.
+        const { preset: label, values, ...others } = line;
+        return { ...others, preset: no, presetName: ref.name, ...(label !== ref.name ? { presetText: label } : {}), ...(values !== label ? { values } : {}) };
+      });
+    }
+    return out;
+  });
+  return { ...without(r, "tool", "supportedMode", "source"), ...(defaults ? { timingNote: "timing: fields left out read 0.00 or CueTiming" } : {}), parts };
+}
+
+function recipeLine(l: unknown): unknown {
+  if (!isObject(l)) return l;
+  const out: Json = { ...l };
+  if ("values" in l) out.values = presetRef(l.values);
+  if (Array.isArray(l.members)) out.members = fixtureRanges(l.members);
+  const s = l.status;
+  if (isObject(s) && s.failedCookedPart === "None" && s.emptyLastCooking === false && Object.keys(s).length === 2) out.status = "cooked";
+  return out;
+}
+
+function recipes(r: Json): Json {
+  return Array.isArray(r.lines) ? { ...r, lines: r.lines.map(recipeLine) } : r;
+}
+
+/** A clean edit: the lines that differ, before and after, and how many are the same; plus how the coverage changed. */
+function editRecipe(r: Json): Json {
+  const before = r.linesBefore;
+  const after = r.linesAfter;
+  const verified = isObject(r.verification) && r.verification.status === "matched";
+  if (r.outcome !== "succeeded" || !verified || !Array.isArray(before) || !Array.isArray(after)) return r;
+  const inBefore = new Set(before.map(text));
+  const inAfter = new Set(after.map(text));
+  const changedAfter = after.filter((l) => !inBefore.has(text(l)));
+  const out: Json = {
+    ...without(r, "steps"),
+    linesBefore: before.filter((l) => !inAfter.has(text(l))).map(recipeLine),
+    linesAfter: changedAfter.map(recipeLine),
+    unchangedLines: after.length - changedAfter.length,
+  };
+  const c = r.coverage;
+  if (isObject(c) && isObject(c.before) && isObject(c.after) && text(c.before) === text(c.after)) out.coverage = { unchanged: true, ...c.after };
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+/** Whether any counter of an input or control block is not zero (a held key, an unresolved release, ...). */
+function active(block: unknown): boolean {
+  if (!isObject(block)) return false;
+  return Object.entries(block).some(([k, v]) => (typeof v === "number" ? v !== 0 : isObject(v) ? active(v) : k === "enabled" || k === "moduleInputEnabled" || k === "busy" ? v === true : false));
+}
+
+function status(r: Json): Json {
+  const b = r.bridge;
+  const build = isObject(r.server) ? r.server.build : undefined;
+  if (!isObject(b) || b.connected !== true) return r;
+  const lua = isObject(b.lua) ? b.lua : undefined;
+  const console = isObject(b.build) ? b.build : undefined;
+  const current = isObject(build) && build.state === "current";
+  // Fields the short form has no place for are named, so a new one is noticed and can be asked for.
+  return {
+    server: current ? { build: { state: "current", ...(isObject(build.stamp) ? { commit: String(build.stamp.commit ?? "").slice(0, 7) } : {}) } } : r.server,
+    bridge: {
+      connected: true,
+      ...(b.bridgeVersion !== undefined ? { bridgeVersion: b.bridgeVersion } : {}),
+      ...(console ? { console: [console.version, console.hostType].filter(Boolean).join(" ") } : {}),
+      ...(b.showfile !== undefined ? { showfile: b.showfile } : {}),
+      ...(b.show !== undefined ? { show: b.show } : {}),
+      ...(b.user !== undefined ? { user: b.user } : {}),
+      ...(b.instance !== undefined ? { instance: b.instance } : {}),
+      ...(b.busy !== undefined ? { busy: b.busy } : {}),
+      ...(b.error !== undefined ? { error: b.error } : {}),
+      ...(lua ? { lua: { enabled: lua.enabled, bounded: lua.bounded } } : {}),
+      ...(isObject(b.input) ? { input: active(b.input) ? b.input : "off, nothing held" } : {}),
+      ...(isObject(b.control) ? { control: active(b.control) ? b.control : "off" } : {}),
+    },
+    more: "detail: true for addresses, module versions, counters and the manual's folder",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Which tool gets which form
+// ---------------------------------------------------------------------------
+
+interface Shape {
+  /** Tool-specific step before the shared one. */
+  first?: (r: Json) => Json;
+  /** Merge rows that differ only in the fixture (default true; off where the order of the fixtures is the content). */
+  group?: boolean;
+  /** Decimals kept (default 3). */
+  decimals?: number;
+}
+
+export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
+  gma3_status: { first: status },
+  gma3_objects: { first: listing },
+  gma3_list_children: { first: listing },
+  gma3_cues: { first: listing },
+  gma3_sequences: { first: listing },
+  gma3_pool: { first: listing },
+  gma3_executors: { first: executors },
+  gma3_preset: { first: preset },
+  gma3_cue_contents: { first: cueContents },
+  gma3_recipes: { first: recipes },
+  gma3_edit_recipe: { first: editRecipe },
+  gma3_selection_grid: { first: (r) => without(r, "note"), group: false },
+  gma3_macros: { first: (r) => without(r, "about") },
+  gma3_patch_list: {},
+  gma3_patch_types: {},
+  gma3_patch_library: {},
+  gma3_patch_type_structure: { decimals: 5 },
+  gma3_fixture_attributes: { first: (r) => without(r, "tool") },
+  // Metres: 5 decimals keep a pose exact enough to write it back (the console's own read-back check is 0.1 mm).
+  gma3_fixture_positions: { first: (r) => without(r, "axes"), decimals: 5 },
+  gma3_programmer: { first: (r) => without(r, "tool", "note") },
+  gma3_preset_usage: { first: (r) => without(r, "tool") },
+};
+
+/** The short form of a tool's result object, or the object itself for a tool without one. */
+export function shortForm(tool: string, result: Json): unknown {
+  const shape = SHORT_FORMS[tool];
+  if (!shape) return result;
+  return condense(shape.first ? shape.first(result) : result, { group: shape.group !== false, decimals: shape.decimals });
+}
+
+/** A tool result in its short form. Errors, plain text and whatever does not get shorter are returned unchanged. */
+export function shortenResult(tool: string, result: ToolResult): ToolResult {
+  if (!SHORT_FORMS[tool] || result?.isError || !Array.isArray(result?.content) || result.content.length !== 1) return result;
+  const full = result.content[0]?.text;
+  if (typeof full !== "string" || !full.startsWith("{")) return result;
+  try {
+    const parsed: unknown = JSON.parse(full);
+    if (!isObject(parsed)) return result;
+    const short = text(shortForm(tool, parsed));
+    return short.length < full.length ? { ...result, content: [{ type: "text", text: short }] } : result;
+  } catch {
+    return result;
+  }
+}
+
+/** GMA3_FULL_ANSWERS=1: every answer and every description as the tools write them. */
+export const fullAnswers = (env: Record<string, string | undefined> = process.env): boolean => /^(1|true|yes|on)$/i.test((env.GMA3_FULL_ANSWERS ?? "").trim());

@@ -269,7 +269,7 @@ let playing: Record<number, { hasActivePlayback: boolean; currentCue?: { no: num
 
 before(async () => {
   const port = await fake.listen();
-  client = await startMcpServer({ GMA3_BRIDGE_HOST: "127.0.0.1", GMA3_BRIDGE_PORT: String(port), GMA3_BRIDGE_TIMEOUT_MS: "2000", GMA3_OSC_PORT: "1" });
+  client = await startMcpServer({ GMA3_FULL_ANSWERS: "1", GMA3_BRIDGE_HOST: "127.0.0.1", GMA3_BRIDGE_PORT: String(port), GMA3_BRIDGE_TIMEOUT_MS: "2000", GMA3_OSC_PORT: "1" });
 });
 after(async () => {
   await client.close().catch(() => {});

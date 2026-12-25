@@ -480,7 +480,7 @@ test("gma3_objects and gma3_list_children say truncated when more items follow; 
   const port = await fake.listen();
   let client: Client | undefined;
   try {
-    client = await startMcpServer({ GMA3_BRIDGE_PORT: String(port), GMA3_BRIDGE_TIMEOUT_MS: "2000", GMA3_OSC_PORT: "1" });
+    client = await startMcpServer({ GMA3_FULL_ANSWERS: "1", GMA3_BRIDGE_PORT: String(port), GMA3_BRIDGE_TIMEOUT_MS: "2000", GMA3_OSC_PORT: "1" });
     const all = range(1, 770).map((n) => ({ name: `M${n}`, class: "Macro", addr: `1.3.${n}`, addrNative: `ShowData.Macros.M${n}`, index: n, childCount: 1, fields: { No: n, Name: `M${n}` } }));
     const listing = (args: Record<string, unknown>, def: number) => {
       const offset = Number(args.offset ?? 0);
