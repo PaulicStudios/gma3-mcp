@@ -65,6 +65,7 @@ Workflow tools (shared result model, see [below](#workflow-tools); details in [`
 | `gma3_set_appearance` | Create or change an appearance (background colour, alpha, image, image mode) and assign it to pool objects (`Assign Appearance <n> At <object>`), read back by handle; a dialog that opens stops the rest ([docs](tools/worlds-filters.md)) |
 | `gma3_store_agenda` | Agenda entries (a list per call): a time of day or a twilight time (dawn, sunrise, sunset, dusk with an offset) that runs a sequence, macro or plugin with an action, or a command, with an end date or time, a minute interval and repeat every year; a taken number refused unless `overwrite`, the target checked, the property names read from an entry's schema, the entry disabled while configured and enabled last, every property read back and the Object by address; warns while the console's location is the factory one ([docs](tools/agenda.md)) |
 | `gma3_recipes`, `gma3_edit_recipe`, `gma3_cook_recipes` | Read, add, change, move or remove one recipe line of a preset or cue part (references checked, every line read back); cook a preset, part, cue or sequence with an explicit option, verified ([docs](tools/recipes.md)) |
+| `gma3_clone_fixtures` | Copy what presets store for some fixtures to others (new lamps taking over old ones' values): one `Clone` per preset, other values at the destination only replaced with `replace: true`, read back ([docs](tools/presets.md#gma3_clone_fixtures)) |
 | `gma3_edit_phaser_recipe` | Build one phaser recipe line (group, shape, 2 step presets, MAtricks, speed, phase) in a free preset slot through the Edit Recipe mode: checked first, "Update last object?" prevented (Cancel if it opens), programmer cleared, read back ([docs](tools/recipes.md#gma3_edit_phaser_recipe)) |
 | `gma3_store_recipe_cues` | The recipe lines of up to 100 cue parts of one sequence in one call (replace or append; group, preset, MAtricks, the per-line MAtricks and fade columns), with the cue's name and note; references checked once up front, a compact read-back per cue (line count and mismatches), an optional cook of every part ([docs](tools/recipes.md#gma3_store_recipe_cues)) |
 | `gma3_assign_to_executor`, `gma3_label_executor` | Inspect, then `Assign Sequence n At Page p.e` (replacing only with `replace`), label, read back ([docs](tools/executors.md)) |
@@ -107,6 +108,7 @@ require `exclusive: true` and have no undo; details in [`tools/patch.md`](tools/
 | `gma3_patch_add` | Add fixtures of one type/mode at consecutive FIDs, patched from an address or the first free block; pre-checked, committed, read back; a stage with a Name (any session on one) needs bridge 0.45.0 |
 | `gma3_patch_set` | Readdress (swaps and moves across a fixture's own range work), unpatch (a multi-break fixture break by break, bridge 0.51.0) or rename fixtures |
 | `gma3_patch_remove` | Delete fixtures (not ones with sub-fixtures) |
+| `gma3_patch_batch` | Remove, change and add fixtures in one patch session, so the isolation check runs once; new fixtures can take the FIDs and addresses the same call frees; one commit or none (bridge 0.61.0, [docs](tools/patch.md)) |
 | `gma3_patch_move` | Move fixtures under a top-level grouping fixture (the MA Show Start's FID 1-8) or back to the top level: Cut, ChangeDestination, Paste and the console's Move Fixtures dialog (absolute or relative 3D placement) answered by the bridge; read back against the state before: parent, address, groups, 3D pose (bridge 0.42.0) |
 | `gma3_patch_stages` | List the stages (position, name, fixtures, spaces), or create, rename or remove (only empty ones after the first) stages in one patch session; names unique ignoring case, also after a removal; read back from the live patch (bridge 0.48.0; 0.49.0 for the bridge-side removal checks) |
 | `gma3_patch_retype` | Move fixtures to another fixture type with the same DMX mode, e.g. from an old GDTF import to a fixed one (the session of `gma3_assign_cell_layout`; bridge 0.29.0) |
@@ -206,7 +208,11 @@ holds a negative cue index and does not resolve). No range is ever sent. The sto
 covers hard values too; `gma3_cue_contents` returns them per part (`storedValues`) through the same read
 (`src/tools/storedvalues.ts`).
 
-- **`gma3_preset_usage`** `{preset: "4.12"}` lists one row per cue part that references the preset:
+- **`gma3_preset_usage`** `{presets: ["4.12", "21.3", ...]}` (up to 500) answers for a whole list from one scan, so use
+  it instead of one call per preset. Per preset: `consoleReferenceCount`, `usageCount` and, per sequence, the number of
+  parts and the cues (`detail: true` also lists the rows). `unused` names the presets no cue part references, only when
+  the scan is complete; `missingPresets` and `unreadablePresets` name the rest. A stopped scan is resumed with the same list.
+  `{preset: "4.12"}` lists one row per cue part that references the preset:
   `{sequence, cue, part, cueName, channels, fixtures, attributes, via}`, `via` being `absolute`, `relative`,
   `phaser step`, `cooked` or `recipe line n`, and per sequence the executors that play it (`executors: false` skips
   that). `preset.consoleReferenceCount` is the console's own reference count (its `References` property), for
@@ -245,7 +251,9 @@ covers hard values too; `gma3_cue_contents` returns them per part (`storedValues
 
 Each cue costs one `cueContents` and one `preset.read` per part with data, so scans are bounded: `max_cues` (300 for
 usages, 500 for leaks), `max_seconds` (90) and `max_results` (100 rows; the counts stay complete for what was
-scanned). The budget is checked before each sequence listing as well as before each cue. A stopped usage scan returns
+scanned). The budget is checked before each sequence listing as well as before each cue. Up to
+four requests are sent ahead (`src/ahead.ts`), so the console always has the next one waiting; the answers are used in
+order, and a scan that stops may have read up to four cues more than it reports. A stopped usage scan returns
 `next.resume` to pass back as `resume` (`cue: "0.001"` for a sequence not listed yet: from its first cue). A leak scan is narrowed with `from`/`to`.
 Values stored before `from` are unknown. `complete: false` with `reasons` covers a budget stop, a failed
 `cueContents` or `preset.read`, a part with more than 5000 values (`truncated`), a part without a per-fixture table,
@@ -460,6 +468,15 @@ not isolated; `Cue 2 + 21 + ... Part 0.Thru` answers normally. The same ops ther
 any console call, every range or list that uses a `part.line` number (`Part 0.1 Thru 0.9`, `Part 0.1 + 0.2`). Use
 `Part 0.Thru` for all lines, a single `Part 0.3`, or `gma3_list_children` on `Sequence S Cue C Part 0`. `gma3_command` and
 `gma3_lua` are not covered.
+
+### Combined patch checks (plugin v0.61.0)
+
+`CheckFIDCollision` and `CheckDMXCollision` answer from the committed patch, also inside the edit patch, so a session that
+removes a fixture and adds another at its FID or address was refused. `patch.check` therefore accepts
+`batch: {remove: [fid], edits: [...], add: [{fid, count, patch?, type, mode}]}` and judges each step against the patch as the
+earlier ones leave it, and `patch.add` accepts `freed: [fid]`, the fixtures the session removed or readdressed. A
+collision the console reports is set aside only when the committed fixtures that hold the FID or range are all in `freed`; the
+copy itself is always checked. Used by `gma3_patch_batch`; without `freed`, `patch.add` behaves as before.
 
 ### Preset ranges (plugin v0.46.0)
 

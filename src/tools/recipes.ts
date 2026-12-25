@@ -36,6 +36,7 @@
  *     (FailedCookedPart "Group", EmptyLastCooking Yes).
  */
 import { z } from "zod";
+import { readAhead } from "../ahead.js";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { presetId, type PresetRead, type PresetRow } from "./presets.js";
@@ -662,7 +663,14 @@ export async function editRecipe(ctx: ToolContext, raw: EditArgs): Promise<Opera
 
 export type CookMode = "merge_low_priority" | "merge" | "overwrite" | "remove";
 const COOK_OPTION: Record<CookMode, string> = { merge_low_priority: "/MergeLowPriority", merge: "/Merge", overwrite: "/Overwrite", remove: "/Remove" };
-const MAX_TARGETS = 200;
+/** Cue parts with recipes one cook may reach; every one is inspected before the command and read back after it. */
+export const MAX_COOK_TARGETS = 2000;
+/** From this many targets on, the result lists each one in short (detail: true for everything). */
+const COOK_COMPACT_FROM = 20;
+/** Warnings listed in the short form. */
+const COOK_WARNINGS = 40;
+/** Reply budget of the Cook command per target it reaches, on top of the request timeout. */
+const COOK_MS_PER_TARGET = 50;
 
 interface CookArgs {
   target: unknown;
@@ -670,6 +678,7 @@ interface CookArgs {
   replace_uncooked?: boolean;
   preview?: boolean;
   verify?: boolean;
+  detail?: boolean;
 }
 
 /** The presets / cue parts a cook scope reaches that hold recipe lines. */
@@ -686,14 +695,14 @@ async function affectedTargets(bridge: Gma3Bridge, scope: Scope, t: number): Pro
       if (/^\d+(\.\d+)?$/.test(no) && Number(no) > 0) cues.push(String(Number(no)));
     }
   }
-  for (const cue of cues) {
-    const parts = (await bridge.request("children", { ref: `Sequence ${scope.sequence} Cue ${cue}`, fields: ["Part"], limit: 1000 }, t)) as { total?: number; count?: number; items?: Array<{ childCount?: number; fields?: Record<string, unknown> }> };
+  const partsOf = async (cue: string) => (await bridge.request("children", { ref: `Sequence ${scope.sequence} Cue ${cue}`, fields: ["Part"], limit: 1000 }, t)) as { total?: number; count?: number; items?: Array<{ childCount?: number; fields?: Record<string, unknown> }> };
+  for await (const { item: cue, result: parts } of readAhead(cues, partsOf)) {
     if (!listComplete(parts)) return { targets: out, truncated: true };
     for (const p of parts.items ?? []) {
       const part = Number(String(p.fields?.Part ?? "").trim());
       if (!Number.isInteger(part) || (p.childCount ?? 0) === 0) continue;
       out.push({ kind: "part", sequence: scope.sequence, cue, part });
-      if (out.length >= MAX_TARGETS) return { targets: out, truncated: true };
+      if (out.length > MAX_COOK_TARGETS) return { targets: out.slice(0, MAX_COOK_TARGETS), truncated: true };
     }
   }
   return { targets: out, truncated: false };
@@ -728,28 +737,29 @@ export async function cookRecipes(ctx: ToolContext, raw: CookArgs): Promise<Oper
           try {
             const a = await affectedTargets(bridge, scope, t);
             truncated = a.truncated;
-            for (const tg of a.targets) {
+            // Lines and data are read a few targets at a time; the groups and presets they name are read once each, in order.
+            const readTarget = async (tg: Target): Promise<{ lines: Line[] | null; before: PresetRead | null } | { incomplete: string }> => {
               let lines: Line[] | null;
               try {
                 lines = await readLines(bridge, tg, t);
               } catch (err) {
                 if (!(err instanceof IncompleteRead)) throw err;
-                incomplete.push(err.message);
+                return { incomplete: err.message };
+              }
+              return { lines, before: lines?.length ? await readData(bridge, targetRef(tg), t) : null };
+            };
+            for await (const { item: tg, result: got } of readAhead(a.targets, readTarget)) {
+              if ("incomplete" in got) {
+                incomplete.push(got.incomplete);
                 continue;
               }
+              const { lines, before } = got;
               if (!lines) {
                 if (tg === scope) return asRead({ name: "find_targets", status: "failed", error: `${label(tg)} does not exist` });
                 continue;
               }
               if (!lines.length) continue;
               const an = await analyzeLines(bridge, lines, t, groups, presets);
-              let before: PresetRead | null;
-              try {
-                before = await readData(bridge, targetRef(tg), t);
-              } catch (err) {
-                if (err instanceof BridgeError && /not-preset|not a preset/.test(err.message)) return asRead({ name: "find_targets", status: "failed", error: NEEDS_BRIDGE });
-                throw err;
-              }
               if (before?.truncated) incomplete.push(`the data of ${label(tg)} was not read completely`);
               const rows = before?.rows ?? [];
               // Merge replaces uncooked values on the recipes' pairs; what unpredicted lines reach is a possible conflict.
@@ -760,9 +770,10 @@ export async function cookRecipes(ctx: ToolContext, raw: CookArgs): Promise<Oper
               plans.push({ target: tg, lines: an.reports, expected: an.expected, before, conflicts, losses, notes: an.dependencyNotes });
             }
           } catch (err) {
+            if (err instanceof BridgeError && /not-preset|not a preset/.test(err.message)) return asRead({ name: "find_targets", status: "failed", error: NEEDS_BRIDGE });
             return asRead(stepFromError("find_targets", err, { op: "children" }));
           }
-          if (truncated) incomplete.unshift(`${label(scope)} holds more cue parts with recipes than the ${MAX_TARGETS} inspected (or more cues and parts than could be listed)`);
+          if (truncated) incomplete.unshift(`${label(scope)} holds more cue parts with recipes than the ${MAX_COOK_TARGETS} inspected (or more cues and parts than could be listed)`);
           if (!plans.length && !incomplete.length) return asRead({ name: "find_targets", status: "failed", error: `no recipe lines in ${label(scope)}; nothing to cook` });
           return asRead({ name: "find_targets", status: "succeeded", detail: { targets: plans.length, truncated, incomplete: incomplete.length } });
         },
@@ -777,15 +788,39 @@ export async function cookRecipes(ctx: ToolContext, raw: CookArgs): Promise<Oper
       ...(mode === "overwrite" && p.losses.length ? { deletedUncooked: p.losses } : {}),
       ...(p.notes.length ? { dependencyNotes: p.notes } : {}),
     });
+    // A whole sequence listed in full was 336 KB (one show's main cue list): many targets get a line each.
+    const compact = plans.length >= COOK_COMPACT_FROM && raw.detail !== true;
+    const few = (xs: string[]) => (xs.length > 5 ? [...xs.slice(0, 5), `+${xs.length - 5} more`] : xs);
+    const describeShort = (p: Plan) => ({
+      target: label(p.target),
+      lines: p.lines.length,
+      cookedBefore: (p.before?.rows ?? []).filter((r) => (r as { cooked?: boolean }).cooked).length,
+      uncookedBefore: p.losses.length,
+      expectedCooked: p.expected.pairs.size,
+      ...(mode === "merge" && p.conflicts.length ? { replacedUncooked: few(p.conflicts) } : {}),
+      ...(mode === "overwrite" && p.losses.length ? { deletedUncooked: few(p.losses) } : {}),
+    });
+    /** The short form: warnings that differ only in their target are listed once, then cut. */
+    const warningList = (all: string[]): string[] => {
+      if (!compact) return all;
+      const byText = new Map<string, string[]>();
+      for (const w of all) {
+        const m = w.match(/^(Sequence \d+ Cue [\d.]+ Part \d+(?: line \d+)?:?) (.*)$/s);
+        byText.set(m ? m[2] : w, [...(byText.get(m ? m[2] : w) ?? []), m ? m[1].replace(/:$/, "") : ""]);
+      }
+      const out = [...byText].map(([text, at]) => (at[0] === "" ? text : at.length === 1 ? `${at[0]}: ${text}` : `${at[0]} and ${at.length - 1} more: ${text}`));
+      return out.length > COOK_WARNINGS ? [...out.slice(0, COOK_WARNINGS), `${out.length - COOK_WARNINGS} more kinds of warning; detail: true lists them all`] : out;
+    };
     const extra: Record<string, unknown> = {
-      affected: plans.map(describePlan),
+      affected: compact ? plans.map(describeShort) : plans.map(describePlan),
+      ...(compact ? { affectedNote: `${plans.length} targets, listed in short; detail: true lists every line, member and attribute` } : {}),
       behaviour: {
         merge_low_priority: "replaces cooked data with the recipes' output and keeps every uncooked value",
         merge: "replaces cooked data and uncooked values on the recipes' own fixtures and attributes",
         overwrite: "deletes all data of the target, uncooked included, and cooks the recipes",
         remove: "removes the cooked data and keeps uncooked values",
       }[mode],
-      ...(truncated ? { truncated: `only the first ${MAX_TARGETS} cue parts were inspected` } : {}),
+      ...(truncated ? { truncated: `only the first ${MAX_COOK_TARGETS} cue parts were inspected` } : {}),
       ...(incomplete.length ? { incomplete } : {}),
     };
     if (inspect.outcome !== "succeeded") return buildResult({ operation: op, target, steps: inspect.steps, summary: `${op} was not performed; nothing was sent: ${inspect.steps.find((s) => s.status !== "succeeded")?.error ?? "inspection failed"}`, extra });
@@ -801,24 +836,24 @@ export async function cookRecipes(ctx: ToolContext, raw: CookArgs): Promise<Oper
     const needsAck = plans.filter((p) => (mode === "merge" && p.conflicts.length) || (mode === "overwrite" && p.losses.length));
     if (needsAck.length && raw.replace_uncooked !== true) {
       const s: StepResult = asRead({ name: "check_uncooked", status: "failed", error: `${mode} would ${mode === "merge" ? "replace" : "delete"} uncooked values in ${needsAck.map((p) => `${label(p.target)} (${(mode === "merge" ? p.conflicts : p.losses).slice(0, 4).join(", ")}${(mode === "merge" ? p.conflicts : p.losses).length > 4 ? ", ..." : ""})`).join("; ")}; pass replace_uncooked: true to accept, or cook with merge_low_priority` });
-      return buildResult({ operation: op, target, steps: [...inspect.steps, s], summary: `${op} refused, nothing was sent: ${s.error}`, warnings, extra });
+      return buildResult({ operation: op, target, steps: [...inspect.steps, s], summary: `${op} refused, nothing was sent: ${s.error}`, warnings: warningList(warnings), extra });
     }
-    if (preview) return buildResult({ operation: op, target, steps: inspect.steps, summary: `Preview only; nothing was sent. Cook ${label(scope)} ${COOK_OPTION[mode]} would reach ${plans.length} target(s).`, warnings, extra: { ...extra, preview: true } });
+    if (preview) return buildResult({ operation: op, target, steps: inspect.steps, summary: `Preview only; nothing was sent. Cook ${label(scope)} ${COOK_OPTION[mode]} would reach ${plans.length} target(s).`, warnings: warningList(warnings), extra: { ...extra, preview: true } });
 
     const command = `Cook ${targetRef(scope)} ${COOK_OPTION[mode]}`;
-    const steps = [...inspect.steps, await commandStep(bridge, "cook", command, t)];
+    const steps = [...inspect.steps, await commandStep(bridge, "cook", command, t + COOK_MS_PER_TARGET * plans.length)];
     let verification: Verification = notRequested();
     const results: unknown[] = [];
     if (verify && steps.at(-1)!.status === "succeeded") {
       const problems: string[] = [];
       try {
-        for (const p of plans) {
-          const after = await readData(bridge, targetRef(p.target), t);
+        for await (const { item: p, result: after } of readAhead(plans, (x) => readData(bridge, targetRef(x.target), t))) {
           if (!after) { problems.push(`${label(p.target)} could not be read after the cook`); continue; }
           if (after.truncated) problems.push(`${label(p.target)}: the read-back was truncated, so the cook cannot be confirmed`);
           const diff = verifyCoverage({ rows: after.rows, expected: p.expected, mode, before: p.before?.rows ?? [] });
           problems.push(...diff.map((d) => `${label(p.target)}: ${d}`));
-          results.push({ target: label(p.target), coverage: coverageOf(after.rows) });
+          if (!compact) results.push({ target: label(p.target), coverage: coverageOf(after.rows) });
+          else if (diff.length) results.push({ target: label(p.target), problems: few(diff) });
         }
         steps.push(asRead({ name: "read_back", status: "succeeded", op: "preset.read" }));
         const unpredicted = plans.reduce((n, p) => n + p.expected.unpredicted, 0);
@@ -828,7 +863,7 @@ export async function cookRecipes(ctx: ToolContext, raw: CookArgs): Promise<Oper
         steps.push(asRead(stepFromError("read_back", err, { op: "preset.read" })));
       }
     }
-    return buildResult({ operation: op, target, steps, verification, warnings, extra: { ...extra, command, results } });
+    return buildResult({ operation: op, target, steps, verification, warnings: warningList(warnings), extra: { ...extra, command, results } });
   };
   return preview ? body() : ctx.mutations.run(body);
 }
@@ -1546,6 +1581,7 @@ export const registerRecipeTools: RegisterTools = (server, ctx) => {
         replace_uncooked: z.boolean().optional().describe("Allow merge/overwrite to replace or delete uncooked values (default false: refuse)."),
         preview: z.boolean().optional(),
         verify: z.boolean().optional(),
+        detail: z.boolean().optional().describe(`With ${COOK_COMPACT_FROM} or more targets each one is listed in short; true lists every line, member and attribute (a large sequence: hundreds of KB).`),
       },
     },
     async (args) => operation(() => cookRecipes(ctx, args as CookArgs)),

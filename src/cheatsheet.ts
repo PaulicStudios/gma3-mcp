@@ -50,6 +50,7 @@ Executors are addressed by page: "Page 1.201" or "Executor 201" (current page). 
 
 ## Show analysis (structured, read-only tools: no command line or Lua needed)
 - Where is Preset 4.12 used, and by which executors?   gma3_preset_usage {preset: "4.12"}
+- The same for many presets, in one scan               gma3_preset_usage {presets: ["4.12", "4.13", ...]}
 - Invalid preset references in cue data               gma3_preset_usage {dangling: true}
 - What differs between two cues (stored data)          gma3_cue_diff {a: {sequence, cue}, b: {sequence, cue}}
 - Values that keep tracking unintentionally            gma3_tracking_leaks {sequence}

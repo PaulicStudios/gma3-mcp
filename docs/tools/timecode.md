@@ -48,7 +48,7 @@ Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
 
 ## `gma3_timecodes`
 
-`{timecode?, fps?, slots?}`.
+`{timecode?, fps?, slots?, summary?}`.
 
 - Without `timecode`: the pool (`timecode`, `name`, `groups`).
 - With `timecode`:
@@ -59,6 +59,9 @@ Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
   - `groups`, and `tracks` with `target`, `sequence` and `events`. Each event has `seconds`, `time`, `raw`, `action`
     (go, goto, off, flash_press, ...), `token`, `status`, `cue` and the storage position (`subtrack`, `index`);
   - `problems`: tracks without a target, Goto events without a cue, tokens these tools do not model, truncated reads.
+- `summary: true` (with `timecode`): per track the target, the number of `events`, how many per action (`actions`) and the
+  `first` and `last` time, without the events, groups and recording settings. Start with it: a show of 762 events is
+  139 KB in full and 4 KB in short.
 - `slots: true` adds the 16 timecode slots with their time.
 
 ## `gma3_build_timecode`

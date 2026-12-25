@@ -11,6 +11,8 @@ grouping fixture) and `gma3_patch_retype` (fixtures to another type of the same 
 `gma3_patch_stages` (list, create, rename and remove stages, #97): bridge 0.48.0; 0.49.0 for the bridge's own
 re-check of a removal (unreadable lists, a name clash: review of #112).
 
+`gma3_patch_batch` (remove, change and add in one session): bridge 0.61.0, [below](#gma3_patch_batch).
+
 ## Common behaviour
 
 **No dialogs.** Patching on grandMA3 happens in the patch edit copy (`ShowData.Patch`). The Patch menu opens the copy
@@ -581,3 +583,23 @@ mcp-test-disposable, `SHEHDS@180W_Beam@2026-10-20.gdtf`), about 53 s each.
 ```bash
 GMA3_LIVE=1 GMA3_LIVE_EXCLUSIVE=1 GMA3_LIVE_IMPORT_GDTF='SHEHDS@180W_Beam@2026-10-20.gdtf' node --import tsx --test test/live/patch-import.live.ts
 ```
+
+## `gma3_patch_batch`
+
+`{remove?: [fid], set?: [{fid, address? | unpatch?, name?}], add?: [{type, mode, fid, count?, address?, name?}], stage?,
+exclusive, verify?, detail?}`. Use it when a rig change needs more than one of remove, set and add: every session runs the
+isolation check over the whole patch, which takes most of its time, and here it runs once.
+
+1. `pre_check` (`patch.check` with `batch`): the whole plan against the live patch, each step as the earlier ones leave
+   it. An add can take the FID of a removed fixture and any address the removals and edits free.
+2. One session: enter, `remove`, `set`, one `patch.add` per block, the isolation check, one commit.
+3. Read-back of every touched fixture (`verify`, default true).
+
+All or nothing: nothing is committed unless every step succeeded. When a step fails after an earlier one changed the
+copy, the copy is left open with that change in it (`copyLeftOpen: true`), as after a failed isolation check.
+
+A removed fixture's cue, group and preset values go with it, also when its FID is used again. To keep them, patch the
+new fixtures beside the old ones, copy the values with [`gma3_clone_fixtures`](presets.md#gma3_clone_fixtures), then
+remove the old ones.
+
+Not verified on a console yet: the tests run against the Lua harness and a fake bridge.

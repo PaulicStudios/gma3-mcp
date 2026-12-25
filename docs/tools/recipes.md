@@ -169,10 +169,14 @@ or Preview. Phaser recipe lines (`PhaserRecipe`, e.g. in the Show Start's phaser
 
 ## `gma3_cook_recipes`
 
-`{target: {preset} | {sequence, cue?, part?}, mode, replace_uncooked?, preview?, verify?}`.
+`{target: {preset} | {sequence, cue?, part?}, mode, replace_uncooked?, preview?, verify?, detail?}`.
+
+With 20 or more targets each one is listed in short (counts, and the uncooked values it would replace or delete), and
+warnings that differ only in their target are listed once; `detail: true` returns everything. The `Cook` command's reply
+timeout is the request timeout plus 50 ms per target.
 
 1. `find_targets`: the presets or cue parts the scope reaches that hold recipe lines (a sequence: every cue part with
-   lines, at most 200). For each target:
+   lines, at most 2000). For each target:
    - the lines with their members and problems;
    - the coverage before;
    - the predicted cooked coverage: each enabled standard line with a group and a preset gives the group's fixtures
@@ -187,7 +191,7 @@ or Preview. Phaser recipe lines (`PhaserRecipe`, e.g. in the Show Start's phaser
      fixture type could not be read, a values preset read only in part (its group's fixtures), and a group with
      unreadable or unread members (every uncooked value of the target). These are named in `warnings`.
 2. `check_complete`: the cook is refused, whatever `replace_uncooked` says, when the inspection did not see everything
-   the command reaches: more than 200 cue parts with recipes, a sequence or cue whose cues or parts could not all be
+   the command reaches: more than 2000 cue parts with recipes, a sequence or cue whose cues or parts could not all be
    listed, a target whose lines or data were read only in part. The reasons are listed in `incomplete`; cook a smaller
    scope. A preview still returns the plan.
 3. `check_uncooked`: merge and overwrite are refused while they would replace or delete uncooked values, unless

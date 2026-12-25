@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.js";
 import { BridgeReplyError, SILENT } from "./helpers/fake-bridge.js";
+import { fidRanges, registerPatchBatchTool } from "../src/tools/patchbatch.js";
 import { registerPatchTools, blockAddress, copyArrival, dmxAddress, patchText, type PatchState } from "../src/tools/patch.js";
 
 /**
@@ -65,6 +66,8 @@ class PatchWorld {
   }
   /** Multi-break fixtures: unpatched, their Patch displays "," (onPC 2.5.1); readdressing them is refused. */
   multiBreak = new Set<number>();
+  /** A bridge before 0.61.0: patch.check does not know batch. */
+  beforeBatch = false;
   /** The bridge does not answer ping (still busy with an earlier request). */
   pingSilent = false;
   /** Collections whose fingerprint is answered in two parts per side (bridge 0.51.0 resume). */
@@ -155,6 +158,40 @@ class PatchWorld {
         }
         return { edits: rows, conflicts, occupancyUnknown: this.occupancyUnknown };
       }
+      if (args.batch) {
+        if (this.beforeBatch) throw new BridgeReplyError("[bad-args] patch.check needs add, edits, fids or ranges", "bad-args");
+        const b = args.batch as { remove?: number[]; edits?: Array<{ fid: number; address?: string }>; add?: Array<{ fid: number; count: number; address?: string; mode: unknown }> };
+        const row = (fid: number) => {
+          const cur = this.live.find((x) => x.fid === fid);
+          return cur ? { fid, exists: true, current: { ...cur, subfixtures: cur.subfixtures ?? 0 } } : { fid, exists: false };
+        };
+        const ignore = new Set([...(b.remove ?? []), ...(b.edits ?? []).filter((e) => e.address !== undefined).map((e) => e.fid)]);
+        const taken = this.occupied(this.live, ignore);
+        const conflicts: unknown[] = [];
+        const place = (fid: number, address: string, count: number) => {
+          for (let i = 0; i < count; i++) {
+            const s = abs(address) + i * FP;
+            for (const [x, y, other] of taken) if (s <= y && x <= s + FP - 1) conflicts.push({ fid: fid + i, with: other });
+            taken.push([s, s + FP - 1, fid + i]);
+          }
+        };
+        for (const e of b.edits ?? []) if (e.address) place(e.fid, e.address, 1);
+        for (const a of b.add ?? []) if (a.address) place(a.fid, a.address, a.count);
+        return {
+          remove: (b.remove ?? []).map(row),
+          edits: (b.edits ?? []).map((e) => ({ ...row(e.fid), ...(e.address ? { singleBreak: !this.multiBreak.has(e.fid) } : {}) })),
+          add: (b.add ?? []).map((a) => ({
+            fid: a.fid,
+            count: a.count,
+            type: { no: 6, name: "Mega Hex Par" },
+            mode: { no: 3, name: "Ch08", footprint: FP },
+            singleBreak: a.mode !== "TwoBreak",
+            taken: Array.from({ length: a.count }, (_, i) => a.fid + i).filter((f) => !(b.remove ?? []).includes(f) && this.live.some((x) => x.fid === f)),
+          })),
+          conflicts,
+          occupancyUnknown: this.occupancyUnknown,
+        };
+      }
       const fids = args.fids as number[];
       return { fixtures: fids.map((fid) => { const cur = this.live.find((x) => x.fid === fid); return cur ? { fid, exists: true, current: { ...cur, subfixtures: cur.subfixtures ?? 0 } } : { fid, exists: false }; }) };
     });
@@ -234,7 +271,10 @@ class PatchWorld {
 }
 
 async function setup() {
-  const h = await startHarness(registerPatchTools);
+  const h = await startHarness((server, ctx) => {
+    registerPatchTools(server, ctx);
+    registerPatchBatchTool(server, ctx);
+  });
   const w = new PatchWorld();
   w.install(h);
   return { h, w, ops: () => h.fake.requests.map((r) => r.op) };
@@ -940,4 +980,144 @@ test("an isolation check without a reply waits for the bridge, then reports the 
   } finally {
     await h.close();
   }
+});
+
+// ---------------------------------------------------------------------------
+// gma3_patch_batch (bridge 0.61.0)
+// ---------------------------------------------------------------------------
+
+/** 401 goes, 402 moves onto 401's address, new fixtures take FID 401 and 402's old address, and a free block. */
+const BATCH = {
+  remove: [401],
+  set: [{ fid: 402, address: "1.1", name: "Moved" }],
+  add: [
+    { type: 6, mode: 3, fid: 401, address: "1.009", name: "New" },
+    { type: "Mega Hex Par", mode: "Ch08", fid: 901, count: 2, address: "2.001" },
+  ],
+  exclusive: true,
+};
+
+test("gma3_patch_batch: remove, set and add in one session with one isolation check and one commit", async () => {
+  const { h, w, ops } = await setup();
+  try {
+    const { result, isError } = await h.callJson("gma3_patch_batch", BATCH);
+    assert.equal(isError, false, JSON.stringify(result, null, 2));
+    assert.equal(result.verification.status, "matched");
+    assert.equal(result.committed, true);
+    assert.deepEqual(stepNames(result), ["check_state", "check_batch", "enter", "wait_copy", "remove", "set", "add_401", "add_901", "isolation_check", "commit", "wait_commit", "read_back"].map((n) => `${n}:succeeded`));
+    assert.deepEqual(ops().filter((o) => /remove|set|add|commit|enter/.test(o)), ["patch.enter", "patch.remove", "patch.set", "patch.add", "patch.add", "patch.commit"]);
+    const adds = h.fake.requests.filter((r) => r.op === "patch.add");
+    assert.deepEqual(adds.map((r) => r.args.freed), [[401, 402], [401, 402]], "what the session freed is named to the bridge");
+    assert.deepEqual(adds[0].args, { exclusive: true, stage: "Stage 1", type: 6, mode: 3, fid: 401, count: 1, address: "1.009", name: "New", freed: [401, 402] });
+    const fp = h.fake.requests.filter((r) => r.op === "patch.fingerprint");
+    assert.equal(fp.length, 4, "one isolation check: two collections, both sides");
+    assert.ok(fp.every((r) => JSON.stringify(r.args.excludeFids) === "[401,402,901,902]"));
+    assert.deepEqual(w.live.map((x) => `${x.fid}@${x.patch}:${x.name}`), ["4@:Group 4", "402@1.001:Moved", "401@1.009:New", "901@2.001:MHPar06 1", "902@2.009:MHPar06 2"]);
+    assert.deepEqual(result.items, [
+      { change: "removed", fid: 401, name: "Par 1", address: "1.001" },
+      { change: "set", fid: 402, address: ["1.009", "1.001"], name: ["Par 2", "Moved"] },
+      { change: "added", fid: 401, name: "New", address: "1.009" },
+      { change: "added", fid: 901, name: "MHPar06 1", address: "2.001" },
+      { change: "added", fid: 902, name: "MHPar06 2", address: "2.009" },
+    ]);
+    assert.deepEqual([result.removed, result.changed, result.added], [1, 1, 3]);
+    assert.equal(result.before, undefined);
+  } finally {
+    await h.close();
+  }
+});
+
+test("gma3_patch_batch: a list the call cannot carry out is refused before anything is sent", async () => {
+  const { h, w, ops } = await setup();
+  try {
+    const refused = async (args: Record<string, unknown>, why: RegExp) => {
+      const { result } = await h.callJson("gma3_patch_batch", { exclusive: true, ...args });
+      assert.equal(result.outcome, "failed");
+      assert.match([...(result.validationErrors ?? []), result.summary].join(" "), why);
+    };
+    await refused({ ...BATCH, exclusive: false }, /exclusive must be true/);
+    await refused({}, /at least one of remove, set and add/);
+    await refused({ remove: [] }, /remove must be a non-empty list/);
+    await refused({ remove: [401, 401] }, /FID 401 appears twice in remove/);
+    await refused({ remove: [401], set: [{ fid: 401, name: "X" }] }, /FID 401 is in remove and in set/);
+    await refused({ set: [{ fid: 401 }] }, /set\[0\] changes nothing/);
+    await refused({ set: [{ fid: 402, name: "X" }], add: [{ type: 6, mode: 3, fid: 402 }] }, /add\[0\]: FID 402 is also in set/);
+    await refused({ add: [{ type: 6, mode: 3, fid: 901, count: 3 }, { type: 6, mode: 3, fid: 903 }] }, /add\[1\]: FID 903 is already used by an earlier add/);
+    assert.equal(ops().length, 0, "no validation error reaches the bridge");
+
+    await refused({ remove: [777], set: [{ fid: 778, name: "X" }] }, /remove: no fixture with FID 777; set: no fixture with FID 778/);
+    await refused({ remove: [4] }, /FID 4 has 2 sub-fixture/);
+    await refused({ add: [{ type: 6, mode: 3, fid: 401, count: 2 }] }, /FID 401-402 is not free, and this call does not remove it/);
+    await refused({ add: [{ type: 6, mode: "TwoBreak", fid: 901 }] }, /more than one DMX break/);
+    await refused({ remove: [401], add: [{ type: 6, mode: 3, fid: 901, address: "1.005" }] }, /not free once this call's changes are made.*402/);
+    await refused({ set: [{ fid: 401, address: "3.001" }], add: [{ type: 6, mode: 3, fid: 901, address: "3.004" }] }, /not free once/);
+    w.occupancyUnknown = [{ fid: 402, reason: "its mode is unavailable" }];
+    await refused({ add: [{ type: 6, mode: 3, fid: 901, address: "2.001" }] }, /occupancy of 1 patched fixture\(s\) cannot be established/);
+    w.occupancyUnknown = [];
+    w.beforeBatch = true;
+    await refused(BATCH, /needs bridge 0\.61\.0/);
+    assert.ok(!ops().includes("patch.enter"), "no session was started for any refusal");
+  } finally {
+    await h.close();
+  }
+});
+
+test("gma3_patch_batch: a later step that fails commits nothing and leaves the changed copy open", async () => {
+  const { h, w, ops } = await setup();
+  try {
+    w.addError = new BridgeReplyError("[add-failed] AddFixtures did not report success", "add-failed", { removed: 0 });
+    const { result, isError } = await h.callJson("gma3_patch_batch", BATCH);
+    assert.equal(isError, true);
+    assert.equal(result.outcome, "failed");
+    assert.equal(result.committed, false);
+    assert.equal(result.copyLeftOpen, true);
+    assert.match(result.summary, /the add_401 step was refused.*THE PATCH COPY WAS LEFT OPEN/);
+    assert.ok(stepNames(result).includes("add_901:skipped"));
+    assert.ok(!ops().includes("patch.commit"));
+    assert.deepEqual(w.live.map((x) => x.fid), [4, 401, 402], "the live patch is untouched");
+  } finally {
+    await h.close();
+  }
+});
+
+test("gma3_patch_batch: a first step that changed nothing closes the copy again; a change by someone else is not committed", async () => {
+  const { h, w, ops } = await setup();
+  try {
+    w.addError = new BridgeReplyError("[add-failed] AddFixtures did not report success", "add-failed");
+    const only = await h.callJson("gma3_patch_batch", { add: [{ type: 6, mode: 3, fid: 901 }], exclusive: true });
+    assert.equal(only.result.copyLeftOpen, false);
+    assert.match(only.result.summary, /the show is unchanged/);
+    w.addError = null;
+    w.foreignInCopy = true;
+    const foreign = await h.callJson("gma3_patch_batch", BATCH);
+    assert.equal(foreign.result.outcome, "failed");
+    assert.match(foreign.result.summary, /not committed.*someone else changed the show/);
+    assert.equal(foreign.result.copyLeftOpen, true);
+    assert.equal(ops().filter((o) => o === "patch.commit").length, 1, "only the unchanged copy was closed");
+  } finally {
+    await h.close();
+  }
+});
+
+test("gma3_patch_batch: a step without a reply is not resent, and nothing follows while the bridge is silent", async () => {
+  const { h, w, ops } = await setup();
+  try {
+    h.fake.on("patch.remove", () => SILENT);
+    w.pingSilent = true;
+    const { result } = await h.callJson("gma3_patch_batch", { ...BATCH, set: undefined, add: undefined });
+    assert.equal(result.outcome, "unknown");
+    assert.equal(result.committed, false);
+    assert.equal(result.copyLeftOpen, true);
+    assert.match(result.summary, /the remove step got no reply and the bridge has not answered since/);
+    assert.equal(ops().filter((o) => o === "patch.remove").length, 1);
+    const last = ops().lastIndexOf("patch.remove");
+    assert.ok(ops().slice(last + 1).every((o) => o === "ping"), "only pings after it");
+  } finally {
+    await h.close();
+  }
+});
+
+test("fidRanges: consecutive FIDs as ranges", () => {
+  assert.equal(fidRanges([603, 101, 102, 103, 301]), "101-103, 301, 603");
+  assert.equal(fidRanges([]), "");
 });

@@ -208,6 +208,15 @@ export function visibility(v: unknown): boolean | null {
   return null;
 }
 
+/**
+ * A layout position as read. PosX and PosY are signed 16-bit numbers, but a raw read (onPC 2.5.1.1, 2026-12-25) returns a
+ * negative one unsigned: -530 as 65006, -40 as 65496. The tools write -32000 to 32000, so 32768 and above is negative.
+ */
+export function signedPosition(v: unknown): unknown {
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v) : NaN;
+  return n >= 0x8000 && n <= 0xffff ? n - 0x10000 : v;
+}
+
 /** Whether a read-back value is the one asked for. */
 export function propMatches(spec: PropSpec, want: unknown, got: unknown): boolean {
   if (got === undefined || got === null) return false;
@@ -259,7 +268,7 @@ export async function readElements(ctx: ToolContext, layout: number, from = 0, t
       const t2 = ti[i];
       const obj = item.fields?.Object as { class?: string; name?: string; addr?: string } | undefined;
       const props: Record<string, unknown> = {};
-      for (const k of RAW_FIELDS.slice(1)) if (item.fields?.[k] !== undefined) props[k] = item.fields[k];
+      for (const k of RAW_FIELDS.slice(1)) if (item.fields?.[k] !== undefined) props[k] = k === "PosX" || k === "PosY" ? signedPosition(item.fields[k]) : item.fields[k];
       for (const k of TEXT_FIELDS) if (t2?.fields?.[k] !== undefined) props[k] = t2.fields[k];
       const errs = { ...(item.fieldErrors ?? {}), ...(t2?.fieldErrors ?? {}) };
       elements.push({

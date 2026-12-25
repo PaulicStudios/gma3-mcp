@@ -36,6 +36,7 @@
  *     is case-sensitive is not established, so names compare case-insensitively (a refusal rather than a rename).
  */
 import { z } from "zod";
+import { mapAhead } from "../ahead.js";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { ON_NAME_TAKEN, nameHolder, nameOrSuffixed, readPoolNames as readNames, recordLeftName, type OnNameTaken, type PoolName, type PoolNameCache } from "./poolnames.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
@@ -444,7 +445,7 @@ function readFailure(name: string, op: string, err: unknown): StepResult {
   return s;
 }
 
-async function readPreset(bridge: Gma3Bridge, ref: string, t: number, typesFor?: number[]): Promise<PresetRead | null> {
+export async function readPreset(bridge: Gma3Bridge, ref: string, t: number, typesFor?: number[]): Promise<PresetRead | null> {
   try {
     return (await bridge.request("preset.read", { ref, ...(typesFor ? { typesFor } : {}) }, t)) as PresetRead;
   } catch (err) {
@@ -514,7 +515,7 @@ export function readPoolNames(bridge: Gma3Bridge, pool: number, t: number, cache
 const presetLabel = (p: PresetRead) => (p.pool?.no !== undefined && p.no !== undefined ? `Preset ${p.pool.no}.${p.no}` : p.addr ?? p.ref);
 const depLabel = (d: ObjectRefInfo) => (d.pool !== undefined && d.no !== undefined ? `Preset ${d.pool}.${d.no}${d.name ? ` "${d.name}"` : ""}` : d.addr ?? "?");
 
-function presentRows(rows: PresetRow[]) {
+export function presentRows(rows: PresetRow[]) {
   return rows.map((r) => ({
     fixture: r.fixture,
     attribute: r.attribute,
@@ -539,36 +540,90 @@ function presentRows(rows: PresetRow[]) {
 // gma3_preset (read-only)
 // ---------------------------------------------------------------------------
 
-export async function presetInfo(ctx: ToolContext, raw: { preset?: string; pool?: number }): Promise<unknown> {
+/** Presets per call of the list form: each is a read of its own, and its dependencies are read too. */
+export const MAX_PRESETS_READ = 100;
+
+interface PresetInfoArgs {
+  preset?: string;
+  presets?: string[];
+  pool?: number;
+  summary?: boolean;
+}
+
+/** A preset's content in short: how many rows, which attributes, fixtures and modes, without the rows themselves. */
+function summarizeRows(rows: PresetRow[]) {
+  const attributes: Record<string, number> = {};
+  const modes: Record<string, number> = {};
+  const fixtures = new Set<string>();
+  let phasers = 0;
+  for (const r of rows) {
+    attributes[r.attribute] = (attributes[r.attribute] ?? 0) + 1;
+    const mode = r.mode ?? "unknown";
+    modes[mode] = (modes[mode] ?? 0) + 1;
+    fixtures.add(r.fixture);
+    if ((r.steps?.length ?? 0) > 1) phasers++;
+  }
+  const list = [...fixtures];
+  return { attributes, modes, fixtureCount: list.length, fixtures: list.length > 40 ? [...list.slice(0, 40), `+${list.length - 40} more`] : list, ...(phasers ? { phaserRows: phasers } : {}) };
+}
+
+/** What gma3_preset reports of one preset; null when it does not exist. */
+async function readPresetInfo(ctx: ToolContext, id: { pool: number; number: number }, summary: boolean) {
   const t = ctx.requestTimeoutMs;
-  if ((raw.preset === undefined) === (raw.pool === undefined)) throw new ValidationError("give exactly one of preset (\"4.12\") or pool (4)");
+  const p = await readPreset(ctx.bridge, `Preset ${id.pool}.${id.number}`, t);
+  if (!p) return null;
+  const deps = await inspectDependencies(ctx.bridge, p, t);
+  return {
+    name: p.name,
+    pool: p.pool,
+    featureGroup: p.featureGroup || null,
+    presetMode: p.presetMode,
+    storedData: p.storedData || "",
+    locked: p.lock === null || p.lock === undefined ? null : String(p.lock).trim() !== "" && String(p.lock).trim().toLowerCase() !== "no",
+    hasMAtricks: p.hasMAtricks,
+    referencedBy: p.referencedBy ?? null,
+    count: p.count ?? p.rows.length,
+    ...(p.truncated ? { truncated: true } : {}),
+    ...(summary ? { content: summarizeRows(p.rows) } : { rows: presentRows(p.rows) }),
+    dependencies: p.dependencies.map((d) => ({ ...(d.valid ? { preset: depLabel(d) } : { preset: null }), valid: d.valid })),
+    ...(summary ? { dependenciesComplete: deps.complete, ...(deps.invalid.length ? { invalidDependencies: deps.invalid } : {}) } : { dependencyInspection: deps }),
+  };
+}
+
+export async function presetInfo(ctx: ToolContext, raw: PresetInfoArgs): Promise<unknown> {
+  const t = ctx.requestTimeoutMs;
+  if ([raw.preset, raw.presets, raw.pool].filter((x) => x !== undefined).length !== 1) throw new ValidationError("give exactly one of preset (\"4.12\"), presets ([\"4.12\", \"4.13\"]) or pool (4)");
   try {
     if (raw.pool !== undefined) {
       const pool = finiteNumber("pool", raw.pool, { integer: true, min: 1, max: 999 })!;
       const c = (await ctx.bridge.request("preset.context", { pool }, t)) as PresetContext;
       return { pool: c.pool, allPool: ALL_POOLS.includes(pool), storePreferences: c.preferencesReadable ? c.preferences : null, note: "storePreferences are the operator's defaults; gma3_store_preset overrides the ones that decide content with explicit options for each store and never changes them" };
     }
+    if (raw.presets !== undefined) {
+      if (!Array.isArray(raw.presets) || raw.presets.length === 0 || raw.presets.length > MAX_PRESETS_READ) throw new ValidationError(`presets must list 1-${MAX_PRESETS_READ} presets ("4.12")`, "presets");
+      // Every number is checked before the first read; the same preset is read once.
+      const ids = [...new Map(raw.presets.map((x, i) => presetId(`presets[${i}]`, x)).map((id) => [`${id.pool}.${id.number}`, id])).entries()];
+      const items = await mapAhead(ids, async ([preset, id]) => {
+        try {
+          const info = await readPresetInfo(ctx, id, raw.summary !== false);
+          return info ? { preset, exists: true, ...info } : { preset, exists: false };
+        } catch (err) {
+          if (unknownOp(err)) throw err;
+          return { preset, exists: null, error: err instanceof Error ? err.message : String(err) };
+        }
+      });
+      const failed = items.filter((x) => x.exists === null).length;
+      const absent = items.filter((x) => x.exists === false).length;
+      return { count: items.length, ...(absent ? { missing: absent } : {}), ...(failed ? { unread: failed } : {}), presets: items, ...(raw.summary !== false ? { note: "content is a summary of what each preset stores; summary: false (or preset) lists the rows" } : {}) };
+    }
     const id = presetId("preset", raw.preset);
-    const p = await readPreset(ctx.bridge, `Preset ${id.pool}.${id.number}`, t);
-    if (!p) return { preset: raw.preset, exists: false };
-    const deps = await inspectDependencies(ctx.bridge, p, t);
+    const info = await readPresetInfo(ctx, id, raw.summary === true);
+    if (!info) return { preset: raw.preset, exists: false };
     return {
       preset: `${id.pool}.${id.number}`,
       exists: true,
-      name: p.name,
-      pool: p.pool,
-      featureGroup: p.featureGroup || null,
-      presetMode: p.presetMode,
-      storedData: p.storedData || "",
-      locked: p.lock === null || p.lock === undefined ? null : String(p.lock).trim() !== "" && String(p.lock).trim().toLowerCase() !== "no",
-      hasMAtricks: p.hasMAtricks,
-      referencedBy: p.referencedBy ?? null,
-      count: p.count ?? p.rows.length,
-      ...(p.truncated ? { truncated: true } : {}),
-      rows: presentRows(p.rows),
-      dependencies: p.dependencies.map((d) => ({ ...(d.valid ? { preset: depLabel(d) } : { preset: null }), valid: d.valid })),
-      dependencyInspection: deps,
-      note: "rows are what the preset stores (mode per row: selective, global on the lowest FID of a fixture type, universal on one holder), read with GetPresetData; values are percent. dependencyInspection follows embedded sources recursively and says when that was incomplete.",
+      ...info,
+      ...(raw.summary === true ? {} : { note: "rows are what the preset stores (mode per row: selective, global on the lowest FID of a fixture type, universal on one holder), read with GetPresetData; values are percent. dependencyInspection follows embedded sources recursively and says when that was incomplete." }),
     };
   } catch (err) {
     if (unknownOp(err)) throw new Error(NEEDS_BRIDGE);
@@ -954,16 +1009,18 @@ export const registerPresetTools: RegisterTools = (server, ctx) => {
       title: "Read a preset's stored content and references, or a pool's storage defaults",
       description:
         "Read-only. preset: \"<pool>.<number>\" returns what the preset actually stores: per fixture and attribute the mode the value was stored in (selective; global, held by the lowest FID of a fixture type; universal, one holder), value (percent) or steps (each with absolute/relative, width, trans, accel, decel and the preset it integrates; absent layers are the console defaults width/trans 100, accel/decel 0), the phaser layers speedBpm, phase (degrees), measure (beats) and speedMaster (absent: 60 BPM, phase 0), fade/delay, and the source preset of an embedded value; plus PresetMode, StoredData, lock, how many objects reference it, " +
-        "and its dependencies (embedded sources) followed recursively with validity (a deleted source is an invalid dependency) and whether that inspection was complete. pool: <n> returns the pool's default mode and input filter and the operator's store preferences (the defaults a store would otherwise use). Needs bridge 0.22.0.",
+        "and its dependencies (embedded sources) followed recursively with validity (a deleted source is an invalid dependency) and whether that inspection was complete. pool: <n> returns the pool's default mode and input filter and the operator's store preferences (the defaults a store would otherwise use). presets: [...] reads several presets in one call, in short (summary); summary: true does it for one. Needs bridge 0.22.0.",
       inputSchema: {
         ...dataPoolShape,
         preset: z.string().optional().describe('Preset as "<pool>.<number>", e.g. "4.12".'),
+        presets: z.array(z.string()).optional().describe(`Instead of preset: up to ${MAX_PRESETS_READ} presets in one call, one entry each (summarised unless summary: false).`),
+        summary: z.boolean().optional().describe("Counts per attribute and mode and the fixtures instead of every value row (default: true with presets, false with preset)."),
         pool: z.number().optional().describe("Preset pool number (1-9 feature groups, 21-25 All pools)."),
       },
     },
     async (args) => {
       try {
-        return json(await presetInfo(inDataPool(ctx, args), args as { preset?: string; pool?: number }));
+        return json(await presetInfo(inDataPool(ctx, args), args as PresetInfoArgs));
       } catch (err) {
         return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
       }

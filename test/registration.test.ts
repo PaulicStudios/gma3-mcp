@@ -78,6 +78,7 @@ const WORKFLOW_TOOLS = [
   "gma3_patch_add",
   "gma3_patch_set",
   "gma3_patch_remove",
+  "gma3_patch_batch",
   // Grouping fixtures, retype and dialogs (bridge 0.42.0)
   "gma3_patch_move",
   "gma3_patch_retype",
@@ -126,6 +127,7 @@ const WORKFLOW_TOOLS = [
   // SB-03 presets
   "gma3_preset",
   "gma3_store_preset",
+  "gma3_clone_fixtures",
   // SB-04 phasers
   "gma3_build_phaser",
   "gma3_phaser_release",

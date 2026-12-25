@@ -303,6 +303,20 @@ test("read lists the pool and one show; a deleted target is a problem", async ()
   assert.match(one.result.problems.join(), /group 1 track 2 has no target .*its 2 event\(s\) do nothing/);
   assert.deepEqual(one.result.source.tcSlot, { source: "internal" });
   assert.match(one.result.recording.armed, /never record/);
+  // summary: the tracks with counts and times, no events.
+  const short = await h.callJson("gma3_timecodes", { timecode: 901, summary: true });
+  assert.equal(short.result.name, "Opening");
+  assert.equal(short.result.eventCount, one.result.eventCount);
+  for (const [i, tr] of short.result.tracks.entries()) {
+    const full = one.result.tracks[i].events;
+    assert.equal(tr.events, full.length);
+    assert.equal((Object.values(tr.actions) as number[]).reduce((a, b) => a + b, 0), full.length);
+    assert.equal(tr.first.seconds, full[0].seconds);
+    assert.equal(tr.last.seconds, full.at(-1).seconds);
+  }
+  assert.equal(short.result.tracks[0].actions.goto, 1);
+  assert.match(short.result.problems.join(), /has no target/);
+  assert.equal((await h.callJson("gma3_timecodes", { summary: true })).isError, true);
 });
 
 test("play checks the crossed events against the observed cue changes in order; stop, rewind and seek are verified", async () => {

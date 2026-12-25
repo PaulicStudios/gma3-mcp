@@ -41,11 +41,16 @@ an object of that pool. Move, delete and rename refuse a locked object (or one w
     enumerate, a listing that stops before its total, a page without an address or number, an invalid executor, or
     an executor whose No or Object read failed (`fieldErrors`) makes it incomplete, and an incomplete scan refuses;
   - referenced by other objects: the object's `References` property (a preset's is text `"<handle>:<count>,..."`,
-    sb-03), counted; a property that cannot be read refuses, because a use by cues, recipes or MAtricks cannot be
-    ruled out then;
+    sb-03), counted. Not every class has a readable one (a sequence's is not returned, onPC 2.5.1.1, 2026-12-25). Then
+    the places that can name the object are searched instead (`src/tools/usagescan.ts`, result `usage.search`), once per
+    call (about 5 s for 628 cues): cue part commands and macro lines (by number, list, range or quoted name), timecode
+    tracks and Goto events, layout elements, and for groups and MAtricks the recipe lines of cue parts and presets. A use
+    found refuses, and so does a command that may mean the object (a variable, `*`), a place that could not be read, any
+    agenda entry (they are counted, not read), and always a preset (cue values are not searched; `gma3_preset_usage` does).
+    Never searched, and named in a warning: remotes, views, quickeys, plugin code and other data pools;
   - a sequence that is running (`object` op, `hasActivePlayback`).
 
-  `force: true` deletes anyway; each use is a warning. Deleting a preset that cue data references turns those
+  `force: true` deletes anyway, without that search; each known use is a warning. Deleting a preset that cue data references turns those
   values into plain values and leaves no reference (docs/probes/cue-part-data-macos-2.5.1.md), so a forced delete
   loses that link for good.
 
@@ -76,8 +81,9 @@ says so.
 
 ## Not verified on a console yet
 
-- Whether groups, sequences, macros, MAtricks, timecodes and layouts have a readable `References` property (only
-  presets are probed). Where they do not, every delete of them needs `force: true`.
+- Whether groups, macros, MAtricks, timecodes and layouts have a readable `References` property (a preset does, a
+  sequence does not). Where they do not, the search above decides.
+- A delete that rests on the search (only its preview has run on a console).
 - The classes `Timecode` and `Layout` that a timecode or layout reads (`GetClass`); a different class refuses.
 - `Copy ... At <Keyword> <n>` with the keyword repeated after `At` (the manual's example is `Copy Group 1 At 5`).
 

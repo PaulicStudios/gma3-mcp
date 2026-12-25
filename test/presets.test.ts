@@ -511,6 +511,27 @@ test("gma3_preset reads content and follows dependencies, reporting invalid and 
   assert.equal((await h.callJson("gma3_preset", { preset: "4.77" })).result.exists, false);
   assert.equal((await h.callJson("gma3_preset", {})).isError, true);
   assert.equal(sent(), 0);
+
+  // summary, and several presets in one call.
+  const short = await h.callJson("gma3_preset", { preset: "23.1", summary: true });
+  assert.equal(short.result.rows, undefined);
+  assert.equal(short.result.content.attributes.ColorRGB_R, 1);
+  assert.equal(short.result.content.modes.selective, short.result.count);
+  assert.equal(short.result.dependenciesComplete, false);
+  const read = h.fake.handlerFor("preset.read")!;
+  h.fake.on("preset.read", (args, req) => {
+    if (args.ref === "Preset 4.6") throw new Error("raised");
+    return read(args, req);
+  });
+  const many = await h.callJson("gma3_preset", { presets: ["23.1", "4.77", "4.6", "4.1", "23.1"] });
+  assert.equal(many.isError, false, many.text);
+  assert.deepEqual(many.result.presets.map((p: { preset: string; exists: boolean | null; error?: string }) => [p.preset, p.exists, p.error]), [["23.1", true, undefined], ["4.77", false, undefined], ["4.6", null, "raised"], ["4.1", true, undefined]]);
+  assert.deepEqual([many.result.missing, many.result.unread], [1, 1]);
+  const { preset: _a, exists: _b, ...one } = short.result;
+  const { preset: _c, exists: _d, ...inList } = many.result.presets[0];
+  assert.deepEqual(inList, one, "an entry of the list is what the single form's summary gives");
+  assert.equal((await h.callJson("gma3_preset", { presets: ["23.1"], summary: false })).result.presets[0].rows[0].embeddedFrom, 'Preset 4.1 "Src"');
+  for (const args of [{ presets: [] }, { presets: ["23.1", "x"] }, { preset: "23.1", presets: ["4.1"] }]) assert.equal((await h.callJson("gma3_preset", args)).isError, true);
 });
 
 // ---------------------------------------------------------------------------

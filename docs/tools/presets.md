@@ -166,8 +166,32 @@ is a separate change.
   - **Dependencies:** the direct dependencies with validity, and `dependencyInspection`. The inspection follows embedded
     sources recursively (four levels) by address. `complete: false` says why (a source not found, dependencies not
     readable, beyond depth), and `invalid` lists deleted sources.
+- `{ presets: ["4.12", "21.3", ...] }` (up to 100): each preset in short; a missing one has `exists: false`, one that
+  could not be read `exists: null` and its `error`.
+- `summary` (default true for a list, false for one preset): instead of the rows, `content` with the number of values
+  per attribute and per mode and the fixtures. The dependencies are the direct ones only.
 - `{ pool: 4 }`: the pool's name, default preset mode and input filter, whether it is an All pool, and the operator's
   store preferences.
+
+## `gma3_clone_fixtures`
+
+`{from: [fid], to: [fid], presets: ["P.N"], replace?, preview?, verify?}`: copies what the presets store for the fixtures
+in `from` to those in `to`, in order (`from` is repeated when `to` is a multiple of it).
+
+1. The fixtures (`patch.list`) and presets (`preset.read`) must exist; a locked or incompletely read preset is refused. A
+   preset that holds nothing for the sources, or already the same for the destinations, is in `skipped`.
+2. Refused while a destination already has another value for the same attribute, unless `replace: true`; `preview: true`
+   lists them (`plan[].replaces`) and the commands.
+3. Per preset and block: `Clone Fixture 301 Thru 306 At Fixture 101 Thru 106 If Preset 21.112 /NoConfirmation /Merge`.
+4. Read-back: every destination has its source's values and nothing else in the preset changed. An attribute that did not
+   arrive is a warning (`notCopied`: the type may not have it); nothing at all for a fixture is a mismatch.
+
+Console facts (onPC 2.5.1.1, 17 clones on a show copy, 2026-12-25): the values are copied in percent, also between fixture
+types, so a position or gobo can look different; the console answers OK whether or not anything was copied; `If Preset
+5.2 + 5.3 + 5.5` copied nothing to 5.3 and 5.5, hence one preset per command. A global value is held once per fixture type,
+so cloning one sets it for the whole destination type (warned). The console also clones the presets a preset refers to
+(manual, Clone); they are named in a warning and not checked. The commands were run by hand; the tool itself has not run
+on a console yet.
 
 ## What is and is not verified
 

@@ -2,7 +2,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
 import { SILENT } from "./helpers/fake-bridge.ts";
-import { expandRange, gridElements, parseObject, propMatches, registerLayoutTools, visibility } from "../src/tools/layouts.ts";
+import { signedPosition, expandRange, gridElements, parseObject, propMatches, registerLayoutTools, visibility } from "../src/tools/layouts.ts";
 
 interface El {
   object: string;
@@ -350,4 +350,24 @@ test("gma3_layouts: the pool, one layout's elements with their objects and prope
   assert.equal(r.result.elements[0].props.Width, 50);
   r = await h.callJson("gma3_layouts", { layout: 77 });
   assert.deepEqual(r.result, { layout: 77, found: false });
+});
+
+test("negative positions: the console reads them back as unsigned 16-bit numbers", () => {
+  assert.equal(signedPosition(65006), -530);
+  assert.equal(signedPosition("65496"), -40);
+  assert.equal(signedPosition(33536), -32000);
+  for (const v of [0, 530, 32000, 32767, -530, 65536, undefined, "x"]) assert.equal(signedPosition(v), v);
+});
+
+test("gma3_layouts and the read-back of a store give negative positions their sign", async () => {
+  const children = h.fake.handlerFor("children")!;
+  h.fake.on("children", async (a, req) => {
+    const res = (await children(a, req)) as { items: Array<{ fields?: Record<string, unknown> }> };
+    for (const it of res.items) for (const k of ["PosX", "PosY"]) if (typeof it.fields?.[k] === "number" && (it.fields[k] as number) < 0) it.fields = { ...it.fields, [k]: (it.fields[k] as number) + 65536 };
+    return res;
+  });
+  const { result, text } = await h.callJson("gma3_store_layout", { layout: 6, elements: [{ object: "Group 1", x: -530, y: -40 }] });
+  assert.equal(result.verification.status, "matched", text);
+  const r = await h.callJson("gma3_layouts", { layout: 6 });
+  assert.deepEqual([r.result.elements[0].props.PosX, r.result.elements[0].props.PosY], [-530, -40]);
 });

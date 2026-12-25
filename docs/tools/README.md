@@ -15,7 +15,7 @@ the live test procedure on a disposable show.
 | Structured inspection (FR-07 .. FR-10) | `gma3_fixture_attributes`, `gma3_programmer`, `gma3_fixture_output`, `gma3_dmx`, `gma3_cue_contents` | [inspection.md](inspection.md) |
 | Console input (KB-05, opt-in on the console) | `gma3_input_interaction`, `gma3_hardkey`, `gma3_keyboard`, `gma3_type`, `gma3_input_sequence`, `gma3_hardkeys_status`, `gma3_hardkeys_release_all` | [input.md](input.md) |
 | Console feedback (KB-06, read-only) | `gma3_feedback` | [feedback.md](feedback.md) |
-| Patch (KB-26, bridge 0.19.0; changes need `exclusive: true`) | `gma3_patch_types`, `gma3_patch_list`, `gma3_patch_add`, `gma3_patch_set`, `gma3_patch_remove` | [patch.md](patch.md) |
+| Patch (KB-26, bridge 0.19.0; changes need `exclusive: true`) | `gma3_patch_types`, `gma3_patch_list`, `gma3_patch_add`, `gma3_patch_set`, `gma3_patch_remove`, `gma3_patch_batch` (bridge 0.61.0) | [patch.md](patch.md) |
 | Fixture-type library (SU-03, bridge 0.26.0; changes need `exclusive: true`) | `gma3_patch_library`, `gma3_patch_import`, `gma3_patch_remove_type` | [patch.md](patch.md) |
 | Fixture-type files into the user library (SU-22, bridge 0.38.0) | `gma3_patch_library_add` | [patch.md](patch.md#gma3_patch_library_add) |
 | Fixtures under a grouping fixture, retyping (bridge 0.42.0 / 0.29.0; need `exclusive: true`) | `gma3_patch_move`, `gma3_patch_retype` | [patch.md](patch.md#gma3_patch_move) |
@@ -31,7 +31,7 @@ the live test procedure on a disposable show.
 | Network DMX output on the wire (sACN / Art-Net listener; read-only, no bridge needed) | `gma3_network_output` | [network-output.md](network-output.md) |
 | Executor and sequence playback configuration (SB-01) | `gma3_executor_settings`, `gma3_configure_executor`, `gma3_configure_sequence` | [playback.md](playback.md) |
 | Groups with selection grids and MAtricks (SB-02, bridge 0.21.0; storing a group needs `exclusive: true`) | `gma3_selection_grid`, `gma3_store_group`, `gma3_matricks`, `gma3_configure_matricks` | [groups.md](groups.md) |
-| Presets with explicit storage rules (SB-03, bridge 0.22.0; storing needs `exclusive: true`) | `gma3_preset`, `gma3_store_preset` | [presets.md](presets.md) |
+| Presets with explicit storage rules (SB-03, bridge 0.22.0; storing needs `exclusive: true`) | `gma3_preset`, `gma3_store_preset`, `gma3_clone_fixtures` | [presets.md](presets.md) |
 | Phasers and effect distributions (SB-04, bridge 0.23.0; building needs `exclusive: true`) | `gma3_build_phaser`, `gma3_phaser_release` | [phasers.md](phasers.md) |
 | Recipes and cooking (SB-05, bridge 0.24.0; phaser recipes 0.52.1) | `gma3_recipes`, `gma3_edit_recipe`, `gma3_store_recipe_cues`, `gma3_cook_recipes`, `gma3_edit_phaser_recipe` | [recipes.md](recipes.md) |
 | Shared speed and synchronisation (SB-06; sequence links through `gma3_configure_sequence`) | `gma3_speed_masters`, `gma3_configure_speed_master`, `gma3_speed_master_action`, `gma3_observe_tempo` | [speed.md](speed.md) |

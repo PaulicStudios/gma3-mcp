@@ -157,7 +157,7 @@ local my_handle     = select(4, ...)
 local socket = require("socket")
 local json   = require("json")
 
-local VERSION      = "0.60.0"
+local VERSION      = "0.61.0"
 local DEFAULT_PORT = 9800
 -- Execution policy defaults for the "lua" op (see header). Changed per start with the
 -- "luatime=<ms>" / "luasteps=<n>" tokens, or at runtime with "lua on|off".
@@ -4169,9 +4169,46 @@ end
 --   add    = { type, mode, fid, count, address?, findFreeFrom? }
 --   edits  = [ { fid, address? ("U.AAA", "" = unpatch), name? } ]
 --   fids   = [ fid, ... ]  (removal)
+--   batch  = { remove? = fids, edits? = edits, add? = [ { type, mode, fid, count?, address? } ] }  (0.61.0) one session
+--            that removes, then edits, then adds: the FIDs and ranges the removals and edits free count as free, and
+--            every new range is checked against the rest of the patch and against the other new ranges
 ops["patch.check"] = function(args)
   local lp = ShowData().LivePatch
   local res = {}
+  -- The rows of `edits`; adds the readdressed FIDs to `moving` and their new ranges to `proposed`.
+  local function editRows(by, edits, moving, proposed)
+    local rows = {}
+    for _, e in ipairs(edits) do
+      local fid = integerArg(e.fid, "edits[].fid", 1, PATCH_MAX_FID)
+      local entry = by[fid]
+      local row = { fid = fid, exists = entry ~= nil }
+      if entry then
+        row.current = fixtureRow(entry)
+        if e.address ~= nil then
+          moving[fid] = true
+          if e.address ~= "" then
+            local start = parseDmx(e.address)
+            if not start then raise("[bad-args] edits[].address must be U.AAA or \"\" (unpatch)") end
+            local info = fixtureMode(entry.fixture) and modeInfo(fixtureMode(entry.fixture)) or { breaks = {} }
+            row.singleBreak = #info.breaks <= 1
+            row.footprint = info.footprint
+            if info.footprint and info.footprint > 0 then proposed[#proposed + 1] = { fid = fid, first = start.abs, last = start.abs + info.footprint - 1 } end
+          end
+        end
+      end
+      rows[#rows + 1] = row
+    end
+    return emptyArray(rows)
+  end
+  local function fidRows(by, fids)
+    local rows = {}
+    for _, f in ipairs(fids) do
+      local fid = integerArg(f, "fids[]", 1, PATCH_MAX_FID)
+      local entry = by[fid]
+      rows[#rows + 1] = entry and { fid = fid, exists = true, current = fixtureRow(entry) } or { fid = fid, exists = false }
+    end
+    return emptyArray(rows)
+  end
   if type(args.add) == "table" then
     local a = args.add
     local ft, mode, info = modeArgs(lp, a)
@@ -4207,39 +4244,38 @@ ops["patch.check"] = function(args)
       end
     end
   elseif type(args.edits) == "table" then
-    local by = fixturesByFid(lp)
-    local moving, proposed, rows = {}, {}, {}
-    for _, e in ipairs(args.edits) do
-      local fid = integerArg(e.fid, "edits[].fid", 1, PATCH_MAX_FID)
-      local entry = by[fid]
-      local row = { fid = fid, exists = entry ~= nil }
-      if entry then
-        row.current = fixtureRow(entry)
-        if e.address ~= nil then
-          moving[fid] = true
-          if e.address ~= "" then
-            local start = parseDmx(e.address)
-            if not start then raise("[bad-args] edits[].address must be U.AAA or \"\" (unpatch)") end
-            local info = fixtureMode(entry.fixture) and modeInfo(fixtureMode(entry.fixture)) or { breaks = {} }
-            row.singleBreak = #info.breaks <= 1
-            row.footprint = info.footprint
-            if info.footprint and info.footprint > 0 then proposed[#proposed + 1] = { fid = fid, first = start.abs, last = start.abs + info.footprint - 1 } end
-          end
-        end
-      end
-      rows[#rows + 1] = row
-    end
-    res.edits = emptyArray(rows)
+    local moving, proposed = {}, {}
+    res.edits = editRows(fixturesByFid(lp), args.edits, moving, proposed)
     res.conflicts, res.occupancyUnknown = rangeConflicts(lp, proposed, moving)
   elseif type(args.fids) == "table" then
+    res.fixtures = fidRows(fixturesByFid(lp), args.fids)
+  elseif type(args.batch) == "table" then
     local by = fixturesByFid(lp)
-    local rows = {}
-    for _, f in ipairs(args.fids) do
-      local fid = integerArg(f, "fids[]", 1, PATCH_MAX_FID)
-      local entry = by[fid]
-      rows[#rows + 1] = entry and { fid = fid, exists = true, current = fixtureRow(entry) } or { fid = fid, exists = false }
+    local ignore, proposed, crossings, adds = {}, {}, {}, {}
+    res.remove = fidRows(by, args.batch.remove or {})
+    local removed = {}
+    for _, row in ipairs(res.remove) do removed[row.fid] = true; ignore[row.fid] = true end
+    res.edits = editRows(by, args.batch.edits or {}, ignore, proposed)
+    for _, a in ipairs(args.batch.add or {}) do
+      local ft, _, info = modeArgs(lp, a)
+      local count = integerArg(a.count or 1, "add[].count", 1, PATCH_MAX_COUNT)
+      local fid = integerArg(a.fid, "add[].fid", 1, PATCH_MAX_FID)
+      local taken = {}
+      for i = 0, count - 1 do if by[fid + i] and not removed[fid + i] then taken[#taken + 1] = fid + i end end
+      adds[#adds + 1] = { fid = fid, count = count, type = { no = safeProp(ft, "no"), name = tostring(safeProp(ft, "name")) }, mode = modeOut(info), singleBreak = #info.breaks <= 1, taken = emptyArray(taken) }
+      if a.address ~= nil then
+        local start = parseDmx(a.address)
+        if not start then raise("[bad-args] add[].address must be U.AAA (universe 1-1024, address 1-512)") end
+        if (info.footprint or 0) > 0 then
+          for _, pr in ipairs(addRanges(info, start, count, fid)) do proposed[#proposed + 1] = pr end
+          local crossing = blockCrossing(info, start, count)
+          if crossing then crossing.fid = fid; crossings[#crossings + 1] = crossing end
+        end
+      end
     end
-    res.fixtures = emptyArray(rows)
+    res.add = emptyArray(adds)
+    res.conflicts, res.occupancyUnknown = rangeConflicts(lp, proposed, ignore)
+    for i, c in ipairs(crossings) do table.insert(res.conflicts, i, c) end
   elseif type(args.ranges) == "table" then
     -- #149 (bridge 0.58.0): fixtures that are not in the show yet (an MVR import), each { fid, address?, footprint? }:
     -- per FID whether it is free, and every DMX range against the live patch and the other requested ranges.
@@ -4257,7 +4293,7 @@ ops["patch.check"] = function(args)
     res.fids = emptyArray(rows)
     res.conflicts, res.occupancyUnknown = rangeConflicts(lp, proposed, {})
   else
-    raise("[bad-args] patch.check needs add, edits, fids or ranges")
+    raise("[bad-args] patch.check needs add, edits, fids, batch or ranges")
   end
   return res
 end
@@ -4296,6 +4332,11 @@ end
 -- (unpatched without it). Refuses multi-break modes, a taken FID range and any DMX conflict; after
 -- AddFixtures the created fixtures are checked against every other range of the copy, and deleted
 -- again (the op then fails) when they conflict or are not exactly the requested ones.
+--
+-- args.freed (0.61.0): the FIDs earlier edits of this session removed or readdressed. CheckFIDCollision and
+-- CheckDMXCollision answer from the committed patch, not from the copy (KB-25), so they still call an FID or address
+-- taken that such an edit freed. Their "taken" is set aside only when every fixture that holds it in the live patch is
+-- one of these; the copy itself is always checked in full, before and after AddFixtures.
 ops["patch.add"] = function(args)
   requireExclusive(args, "patch.add")
   local stageName = nameArg(args.stage, "stage")
@@ -4309,14 +4350,31 @@ ops["patch.add"] = function(args)
   local name = nameArg(args.name, "name")
   local by = fixturesByFid(p)
   for i = 0, count - 1 do if by[fid + i] then raise("[fid-taken] FID " .. (fid + i) .. " is taken in the copy") end end
-  if CheckFIDCollision(fid, count) ~= true then raise("[fid-taken] FID " .. fid .. ".." .. (fid + count - 1) .. " is not free") end
+  local freed = {}
+  if args.freed ~= nil then
+    if type(args.freed) ~= "table" then raise("[bad-args] freed must be a list of FIDs") end
+    for _, f in ipairs(args.freed) do freed[integerArg(f, "freed[]", 1, PATCH_MAX_FID)] = true end
+  end
+  local lp = ShowData().LivePatch
+  if CheckFIDCollision(fid, count) ~= true then
+    local live, held, explained = fixturesByFid(lp), 0, true
+    for i = 0, count - 1 do
+      if live[fid + i] then held = held + 1; if not freed[fid + i] then explained = false end end
+    end
+    if held == 0 or not explained then raise("[fid-taken] FID " .. fid .. ".." .. (fid + count - 1) .. " is not free") end
+  end
   local start
   if args.address ~= nil then
     start = parseDmx(args.address)
     if not start then raise("[bad-args] address must be U.AAA (universe 1-1024, address 1-512)") end
     local crossing = blockCrossing(info, start, count)
     if crossing then raise("[crosses-universe] " .. crossing.reason) end
-    if CheckDMXCollision(mode, formatDmx(start.abs), count) ~= true then raise("[dmx-taken] " .. formatDmx(start.abs) .. " x" .. count .. " is not free") end
+    if CheckDMXCollision(mode, formatDmx(start.abs), count) ~= true then
+      local held, liveUnknown = rangeConflicts(lp, addRanges(info, start, count, fid), {})
+      local explained = #held > 0 and #liveUnknown == 0
+      for _, c in ipairs(held) do if not freed[c.with] then explained = false end end
+      if not explained then raise("[dmx-taken] " .. formatDmx(start.abs) .. " x" .. count .. " is not free") end
+    end
     local conflicts, unknown = rangeConflicts(p, addRanges(info, start, count, fid), {})
     if #unknown > 0 then raise(occupancyUnknownError(unknown)) end
     if #conflicts > 0 then raise({ code = "dmx-taken", message = "the requested addresses overlap patched fixtures", conflicts = conflicts }) end

@@ -562,7 +562,7 @@ end
 -------------------------------------------------------------------------------
 
 local r = request("ping")
-check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.60.0", J(r))
+check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.61.0", J(r))
 
 r = request("patch.state")
 check("patch.state at Root: copy closed, stages listed", r.ok and r.result.destination == "Root" and r.result.copyOpen == false and r.result.atRoot == true and r.result.stages[1] == "Stage 1" and r.result.modal == false, J(r))
@@ -741,6 +741,45 @@ check("a foreign change in the copy (CID of an untouched fixture) changes the fi
 for _, f in ipairs(allFixtures(console.copy)) do if f.FID == 4 then f:Set("CID", "None") end end
 request("patch.commit", X); frame()
 check("the second commit leaves 401/402 swapped, 403 unpatched and renamed, 501/901/902 removed", liveFids() == "4@:Group 4,401@1.009:Par 1,402@1.001:Par 2,403@:Renamed", liveFids())
+
+-- One session that removes, edits and adds (bridge 0.61.0). The console's own collision checks answer from the
+-- committed patch (KB-25; the mocks do too), so what an earlier edit of the session freed still reads as taken there.
+reset()
+local function batch(b) return request("patch.check", { batch = b }) end
+r = batch({ remove = { 401 }, edits = { { fid = 402, address = "1.001" } }, add = { { type = 6, mode = 3, fid = 401, count = 2, address = "2.001" }, { type = 6, mode = 3, fid = 910, address = "1.009" } } })
+check("patch.check batch: a freed FID and freed addresses count as free, but FID 402 stays taken", r.ok and r.result.remove[1].exists and r.result.edits[1].exists and #r.result.conflicts == 0 and J(r.result.add[1].taken) == "[402]" and #r.result.add[2].taken == 0 and r.result.add[2].mode.footprint == 8, J(r))
+r = batch({ remove = { 401 }, add = { { type = 6, mode = 3, fid = 910, address = "1.005" } } })
+check("patch.check batch: a range half over a fixture that stays is a conflict", r.ok and #r.result.conflicts == 1 and r.result.conflicts[1].with == 402, J(r))
+r = batch({ edits = { { fid = 402, address = "2.001" } }, add = { { type = 6, mode = 3, fid = 910, address = "2.004" } } })
+check("patch.check batch: an edit and an add on one range are a conflict", r.ok and #r.result.conflicts == 1 and r.result.conflicts[1].reason:find("overlap"), J(r))
+r = batch({ add = { { type = 6, mode = 3, fid = 910, count = 2, address = "1.500" }, { type = 8, mode = 1, fid = 920 } } })
+check("patch.check batch: a block crossing a universe and a multi-break mode are reported", r.ok and r.result.conflicts[1].reason:find("crosses the end of universe") and r.result.add[2].singleBreak == false, J(r))
+r = batch({ remove = { 777 }, edits = { { fid = 778, name = "X" } } })
+check("patch.check batch: missing fixtures are reported", r.ok and r.result.remove[1].exists == false and r.result.edits[1].exists == false, J(r))
+r = batch({ add = { { type = 99, mode = 1, fid = 910 } } })
+check("patch.check batch: an unknown type is refused", r.ok == false and r.code == "no-type", J(r))
+enter()
+r = request("patch.remove", with({ fids = { 401 } }))
+r = request("patch.set", with({ edits = { { fid = 402, address = "1.001" } } }))
+check("session: 402 moves onto the address the removal freed", r.ok and r.result.edits[1].after.patch == "1.001", J(r))
+r = request("patch.add", with({ stage = "Stage 1", type = 6, mode = 3, fid = 401, address = "1.009" }))
+check("patch.add without freed: the committed patch still holds FID 401, so it is refused", r.ok == false and r.code == "fid-taken", J(r))
+r = request("patch.add", with({ stage = "Stage 1", type = 6, mode = 3, fid = 401, address = "1.009", freed = { 401 } }))
+check("patch.add: the address is still 402's in the committed patch, and 402 is not named as freed", r.ok == false and r.code == "dmx-taken", J(r))
+r = request("patch.add", with({ stage = "Stage 1", type = 6, mode = 3, fid = 402, address = "1.200", freed = { 401, 402 } }))
+check("patch.add: freed never overrides the copy (402 is still in it)", r.ok == false and r.code == "fid-taken", J(r))
+r = request("patch.add", with({ stage = "Stage 1", type = 6, mode = 3, fid = 911, address = "1.001", freed = { 401, 402 } }))
+check("patch.add: freed never overrides an address the copy holds", r.ok == false and r.code == "dmx-taken", J(r))
+r = request("patch.add", with({ stage = "Stage 1", type = 6, mode = 3, fid = 401, address = "1.009", name = "New", freed = { 401, 402 } }))
+check("patch.add reuses the FID and address the session freed", r.ok and r.result.created[1].fid == 401 and r.result.created[1].patch == "1.009", J(r))
+r = request("patch.add", with({ stage = "Stage 1", type = 6, mode = 3, fid = 912, freed = "401" }))
+check("patch.add refuses a freed that is not a list", r.ok == false and r.code == "bad-args", J(r))
+check("the combined session differs only in the fixtures it names", (function()
+  local function hashes(side) local out = {} for _, c in ipairs(request("patch.collections", {}).result[side]) do local f = request("patch.fingerprint", { side = side, collection = c, excludeFids = { 401, 402 } }).result; out[#out + 1] = c .. f.objects .. ":" .. tostring(f.hash) end return table.concat(out, ",") end
+  return hashes("live") == hashes("copy")
+end)())
+request("patch.commit", X); frame()
+check("the combined session is committed once", liveFids():find("401@1.009:New", 1, true) and liveFids():find("402@1.001:Par 2", 1, true), liveFids())
 
 -- Unreadable occupancy is never free space (PR #34 review): a patched fixture whose mode or break cannot be
 -- read makes every range check incomplete, and add / readdress refuse.

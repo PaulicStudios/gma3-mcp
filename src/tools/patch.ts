@@ -104,7 +104,7 @@ export function patchText(row: { patch?: string } | undefined): string {
 // Validation helpers
 // ---------------------------------------------------------------------------
 
-const MAX_COUNT = 256;
+export const MAX_COUNT = 256;
 const MAX_FID = 99_999_999;
 
 /** "U.AAA" (universe 1-1024, address 1-512), normalised to "U.AAA" with three address digits. */
@@ -125,14 +125,14 @@ export function fidNumber(field: string, value: unknown): number | undefined {
 }
 
 /** A fixture type or mode given by number or by name. */
-function numberOrName(field: string, value: unknown): number | string | undefined {
+export function numberOrName(field: string, value: unknown): number | string | undefined {
   if (typeof value === "number") return finiteNumber(field, value, { integer: true, min: 1 });
   if (typeof value === "string" && value.trim() !== "" && !/["\u0000-\u001f]/.test(value)) return value.trim();
   throw new ValidationError(`${field} must be a number or a name without quotes (got ${describe(value)})`, field);
 }
 
 /** A pre-flight refusal for occupancy that could not be established (never treated as free space). */
-function occupancyMessage(unknown: Array<{ fid: number | string; reason: string }>): string {
+export function occupancyMessage(unknown: Array<{ fid: number | string; reason: string }>): string {
   const first = unknown[0];
   return `the DMX occupancy of ${unknown.length} patched fixture(s) cannot be established (FID ${first.fid}: ${first.reason}), so free addresses cannot be proven`;
 }
@@ -470,7 +470,7 @@ const sessionSteps = (editName: string, settleName: string | undefined, from: nu
     .filter((n) => n !== "<settle>" || settleName !== undefined)
     .map((n) => (n === "<edit>" ? editName : n === "<settle>" ? (settleName as string) : n));
 
-function skippedSteps(names: string[], because: string): StepResult[] {
+export function skippedSteps(names: string[], because: string): StepResult[] {
   return names.map((name) => ({ name, status: "skipped" as const, error: `not attempted: ${because}` }));
 }
 

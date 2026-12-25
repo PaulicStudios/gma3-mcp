@@ -69,6 +69,8 @@ everything back and reports a mismatch rather than assuming.
 Read-only. Without `layout`: the pool (number, name, element count). With `layout`: its elements in order, each with
 the object it shows (`{class, name, addr}`), PosX/PosY/Width/Height and the text and visibility properties as
 display text; `complete: false` with an error when the listing could not be read whole.
+The console returns a negative PosX or PosY as an unsigned 16-bit number (-530 reads 65006, onPC 2.5.1.1, 2026-12-25); reads and
+the read-back of a store give it back its sign.
 
 ## Live test (throwaway show)
 

@@ -2,6 +2,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
 import { BridgeReplyError } from "./helpers/fake-bridge.ts";
+import { READ_AHEAD } from "../src/ahead.ts";
 import { foldLeaks, isSet, parsePresetRef, registerAnalysisTools, renderLines, type CueRead } from "../src/tools/analysis.ts";
 
 /**
@@ -296,28 +297,101 @@ test("preset usage: the cue budget stops the scan with a resume point, and resum
   assert.equal(second.result.usages[0].sequence, 3);
 });
 
-test("preset usage: max_seconds is checked before each sequence listing; the next sequence is not listed and resumes from its first cue", async (t) => {
-  show.sequences = [1, 2].map((s) => ({ no: s, name: `S${s}`, cues: [1, 2].map((c) => ({ no: c, parts: [{ part: 0, rows: [row("101", "Dimmer", 1, s === 2 && c === 2 ? { absPreset: RED } : {})] }] })) }));
-  // The clock jumps past the budget while the last cue of Sequence 1 is read.
+test("preset usage: max_seconds is checked before each listing and cue; the rest is not listed and resumes exactly there", async (t) => {
+  const total = 10 * 8;
+  show.sequences = Array.from({ length: 10 }, (_, s) => ({ no: s + 1, name: `S${s + 1}`, cues: Array.from({ length: 8 }, (_, c) => ({ no: c + 1, parts: [{ part: 0, rows: [row("101", "Dimmer", 1, { absPreset: RED })] }] })) }));
+  // The clock jumps past the budget while Sequence 1 Cue 3 is read.
   let offset = 0;
   const realNow = Date.now.bind(Date);
   t.mock.method(Date, "now", () => realNow() + offset);
   const contents = h.fake.handlerFor("cueContents")!;
   h.fake.on("cueContents", async (args, req) => {
-    if (String(args.ref).endsWith("Sequence 1 Cue 2")) offset += 3_600_000;
+    if (String(args.ref).endsWith("Sequence 1 Cue 3")) offset += 3_600_000;
     return contents(args, req);
   });
   const first = await h.callJson("gma3_preset_usage", { preset: "4.12", max_seconds: 5 });
   assert.equal(first.result.complete, false);
-  assert.deepEqual(first.result.next, { resume: { sequence: 2, cue: "0.001" } });
   assert.match(first.result.reasons.join(" "), /time budget \(max_seconds\) was reached/);
-  assert.equal(h.fake.requests.filter((r) => r.op === "children" && r.args.ref === "Sequence 2").length, 0, "Sequence 2 was not listed");
+  const scanned = first.result.coverage.cues.scanned;
+  assert.ok(scanned >= 3 && scanned <= 3 + READ_AHEAD, `only the reads already on their way are finished (${scanned})`);
+  assert.deepEqual(first.result.next, { resume: { sequence: 1, cue: String(scanned + 1) } });
+  const listed = h.fake.requests.filter((r) => r.op === "children" && /^Sequence /.test(String(r.args.ref))).length;
+  assert.ok(listed <= READ_AHEAD + 1, `at most a few sequences are listed ahead (${listed})`);
   t.mock.restoreAll();
   h.fake.on("cueContents", contents);
   const second = await h.callJson("gma3_preset_usage", { preset: "4.12", resume: first.result.next.resume });
   assert.equal(second.result.complete, true);
-  assert.equal(second.result.coverage.cues.scanned, 2);
-  assert.deepEqual(second.result.usages.map((u: Row) => [u.sequence, u.cue]), [[2, "2"]]);
+  assert.equal(scanned + second.result.coverage.cues.scanned, total, "every cue is read once over the two calls");
+});
+
+test("preset usage: a time budget used up before a sequence's first cue resumes from its start", async (t) => {
+  show.sequences = [1, 2].map((s) => ({ no: s, name: `S${s}`, cues: [{ no: 1, parts: [{ part: 0, rows: [] }] }] }));
+  let offset = 0;
+  const realNow = Date.now.bind(Date);
+  t.mock.method(Date, "now", () => realNow() + offset);
+  const children = h.fake.handlerFor("children")!;
+  h.fake.on("children", (args, req) => {
+    if (args.ref === "Sequence 1") offset += 3_600_000;
+    return children(args, req);
+  });
+  const { result } = await h.callJson("gma3_preset_usage", { preset: "4.12", max_seconds: 5 });
+  assert.deepEqual(result.next, { resume: { sequence: 1, cue: "0.001" } });
+  assert.equal(result.coverage.cues.scanned, 0);
+});
+
+test("preset usage: a list of presets is answered by one scan, one line per preset", async () => {
+  usageShow();
+  show.presets.set("4.14", { addr: "14.14.1.4.4.14", addrNative: "ShowData.DataPools.Default.PresetPools.4.14", name: "Green" });
+  const { result, isError } = await h.callJson("gma3_preset_usage", { presets: ["4.12", "Preset 4.13", "4.14", "4.99", "4.12"] });
+  assert.equal(isError, false);
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.presets.map((p: Row) => [p.preset, p.name, p.usageCount, p.sequences]), [
+    ["Preset 4.12", "Red", 4, [{ sequence: 1, parts: 3, cues: ["1", "2", "2.5"] }, { sequence: 2, parts: 1, cues: ["1"] }]],
+    ["Preset 4.13", "Blue", 2, [{ sequence: 1, parts: 1, cues: ["2.5"] }, { sequence: 3, parts: 1, cues: ["1"] }]],
+    ["Preset 4.14", "Green", 0, []],
+  ]);
+  assert.deepEqual(result.unused, ["Preset 4.14"]);
+  assert.deepEqual(result.missingPresets, ["Preset 4.99"]);
+  assert.equal(result.usageCount, 6);
+  assert.equal(result.usages, undefined, "rows only with detail");
+  assert.match(result.summary, /^2 of 3 preset\(s\) are referenced .*; 1 do not exist\.$/);
+  assert.equal(h.fake.requests.filter((r) => r.op === "cueContents").length, 5, "each cue is read once, whatever the number of presets");
+  assert.deepEqual(result.executors.map((e: Row) => e.sequence), [1, 2, 3]);
+  onlyReads();
+
+  // The list finds exactly what one call per preset finds.
+  const detail = await h.callJson("gma3_preset_usage", { presets: ["4.12", "4.13"], detail: true });
+  for (const p of ["4.12", "4.13"]) {
+    const one = await h.callJson("gma3_preset_usage", { preset: p });
+    assert.deepEqual(detail.result.usages.filter((u: Row) => u.preset === `Preset ${p}`).map(({ preset: _p, ...u }: Row) => u), one.result.usages);
+  }
+});
+
+test("preset usage: an incomplete list scan names no preset unused; unreadable presets and bad lists are reported", async () => {
+  usageShow();
+  const stopped = await h.callJson("gma3_preset_usage", { presets: ["4.12", "4.13"], max_cues: 1 });
+  assert.equal(stopped.result.complete, false);
+  assert.equal(stopped.result.unused, undefined);
+  assert.match(stopped.result.summary, /INCOMPLETE, so this does not show that the others are unused/);
+  const read = h.fake.handlerFor("preset.read")!;
+  h.fake.on("preset.read", (args, req) => {
+    if (args.ref === "Preset 4.13") throw new Error("raised");
+    return read(args, req);
+  });
+  const partly = await h.callJson("gma3_preset_usage", { presets: ["4.12", "4.13"] });
+  assert.equal(partly.result.complete, false);
+  assert.deepEqual(partly.result.unreadablePresets, [{ preset: "Preset 4.13", reason: "raised" }]);
+  assert.deepEqual(partly.result.presets.map((p: Row) => p.preset), ["Preset 4.12"]);
+  assert.equal((await h.callJson("gma3_preset_usage", { presets: ["4.98", "4.99"] })).isError, true);
+  for (const [args, why] of [
+    [{ presets: [] }, /presets must list 1-500/],
+    [{ preset: "4.12", presets: ["4.13"] }, /not both/],
+    [{ presets: ["4.12", "4.1 Thru 5"] }, /presets\[1\] must be a preset/],
+  ] as const) {
+    const bad = await h.callJson("gma3_preset_usage", args as Row);
+    assert.equal(bad.isError, true);
+    assert.match(JSON.stringify(bad.result.validationErrors), why);
+  }
 });
 
 test("preset usage: a large show stays bounded (counts complete, rows capped)", async () => {
@@ -367,7 +441,7 @@ test("data_pool: cue and part reads are scoped to DataPool n", async () => {
   const { result } = await h.callJson("gma3_cue_diff", { data_pool: 2, a: { sequence: 1, cue: 1 }, b: { cue: 2 } });
   assert.equal(result.dataPool, 2);
   const refs = h.fake.requests.filter((r) => r.op === "cueContents" || r.op === "preset.read").map((r) => String(r.args.ref));
-  assert.deepEqual(refs, ["DataPool 2 Sequence 1 Cue 1", "DataPool 2 Sequence 1 Cue 1 Part 0", "DataPool 2 Sequence 1 Cue 2", "DataPool 2 Sequence 1 Cue 2 Part 0"]);
+  assert.deepEqual(refs.sort(), ["DataPool 2 Sequence 1 Cue 1", "DataPool 2 Sequence 1 Cue 1 Part 0", "DataPool 2 Sequence 1 Cue 2", "DataPool 2 Sequence 1 Cue 2 Part 0"]);
 });
 
 test("preset usage: an unreadable sequence pool is an error, never 'no usages'", async () => {

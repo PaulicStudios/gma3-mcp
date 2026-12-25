@@ -2,7 +2,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
 import { SILENT } from "./helpers/fake-bridge.ts";
-import { registerRecipeTools, axisSelection, parseTarget, parseScope, targetRef, lineRef, coverageOf, verifyCoverage, setReplyMatches } from "../src/tools/recipes.ts";
+import { MAX_COOK_TARGETS, registerRecipeTools, axisSelection, parseTarget, parseScope, targetRef, lineRef, coverageOf, verifyCoverage, setReplyMatches } from "../src/tools/recipes.ts";
 import { ValidationError } from "../src/validate.ts";
 import { withProgress } from "../src/progress.ts";
 
@@ -502,16 +502,43 @@ test("ignored edits are mismatches: a SelectionMode set the console keeps, an ad
   assert.match(add.result.verification.detail, /line 2 MAtricks reads none/);
 });
 
+const cookLine = () => ({ cls: "StandardRecipe", group: 908, preset: "14.14.1.5.4.4", matricks: null, enabled: true, name: "", mode: "Strict" });
+
 test("a cook scope with more targets than are inspected is refused", async () => {
-  for (let c = 1; c <= 201; c++) con.part(9061, c).lines = [{ cls: "StandardRecipe", group: 908, preset: "14.14.1.5.4.4", matricks: null, enabled: true, name: "", mode: "Strict" }];
-  con.part(9061, 201).rows = [{ fixture: "404", sfIndex: 66, attribute: "Dimmer", value: 70, cooked: false }];
+  for (let c = 1; c <= MAX_COOK_TARGETS + 1; c++) con.part(9061, c).lines = [cookLine()];
+  con.part(9061, MAX_COOK_TARGETS + 1).rows = [{ fixture: "404", sfIndex: 66, attribute: "Dimmer", value: 70, cooked: false }];
   const { result, isError } = await h.callJson("gma3_cook_recipes", { target: { sequence: 9061 }, mode: "overwrite", replace_uncooked: true });
   assert.equal(isError, true);
-  assert.match(stepError(result, "check_complete"), /inspection is incomplete.*more cue parts with recipes than the 200 inspected/);
+  assert.match(stepError(result, "check_complete"), /inspection is incomplete.*more cue parts with recipes than the 2000 inspected/);
+  assert.match(result.truncated, /only the first 2000/);
   assert.equal(con.commands.length, 0);
-  assert.ok(con.part(9061, 201).rows.length === 1);
+  assert.ok(con.part(9061, MAX_COOK_TARGETS + 1).rows.length === 1);
+});
+
+test("a sequence with more than 200 cue parts is cooked, verified, and listed in short", async () => {
+  for (let c = 1; c <= 260; c++) con.part(9061, c).lines = [cookLine()];
+  con.part(9061, 7).rows = [{ fixture: "404", sfIndex: 66, attribute: "Dimmer", value: 70, cooked: false }];
+  // A line without values cooks nothing: the same warning at two cues is one line.
+  for (const c of [250, 251]) con.part(9061, c).lines.push({ ...cookLine(), preset: null } as never);
   const pv = await h.callJson("gma3_cook_recipes", { target: { sequence: 9061 }, mode: "merge_low_priority", preview: true });
-  assert.match(pv.result.truncated, /only the first 200/);
+  assert.equal(pv.isError, false, pv.text.slice(0, 500));
+  assert.equal(con.commands.length, 0);
+  assert.equal(pv.result.affected.length, 260);
+  assert.deepEqual(Object.keys(pv.result.affected[0]), ["target", "lines", "cookedBefore", "uncookedBefore", "expectedCooked"]);
+  assert.equal(pv.result.affected[6].uncookedBefore, 1);
+  assert.equal(pv.result.warnings.length, 1, JSON.stringify(pv.result.warnings));
+  assert.match(pv.result.warnings[0], /Cue 250.* and 1 more: /);
+  const full = await h.callJson("gma3_cook_recipes", { target: { sequence: 9061 }, mode: "merge_low_priority", preview: true, detail: true });
+  assert.ok(Array.isArray(full.result.affected[0].lines));
+  assert.equal(full.result.warnings.length, 2);
+  assert.ok(pv.text.length * 2 < full.text.length, `${pv.text.length} against ${full.text.length} characters`);
+
+  const { result, isError } = await h.callJson("gma3_cook_recipes", { target: { sequence: 9061 }, mode: "merge_low_priority" });
+  assert.equal(isError, false, JSON.stringify(result).slice(0, 500));
+  assert.equal(result.verification.status, "matched");
+  assert.match(result.verification.checked, /260 target\(s\)/);
+  assert.deepEqual(result.results, [], "only targets with a problem are listed");
+  assert.equal(con.commands.length, 1);
 });
 
 test("lines with unpredicted coverage make what they reach a possible merge conflict", async () => {

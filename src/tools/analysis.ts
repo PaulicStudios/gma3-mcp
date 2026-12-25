@@ -37,14 +37,16 @@
  *     world (not evaluated here); a TrackingDistance on a cue part limits how far that cue's values track
  *     (grandMA3 manual: cue_tracking*.html).
  *
- * Every per-cue read is a request (one cueContents plus one preset.read per part with data), so scans are bounded by
- * a cue count and a time budget, and a stopped scan returns where to resume. Anything not read (a failed request,
+ * Every per-cue read is a request (one cueContents plus one preset.read per part with data). Scans read a few cues at
+ * a time (ahead.ts; the results are still handled in cue order), one scan answers for a list of presets, and scans are
+ * bounded by a cue count and a time budget, and a stopped scan returns where to resume. Anything not read (a failed request,
  * 5000-row truncation, a listing that failed or changed, a budget stop, a bridge too old for preset.read on a Part)
  * makes the result `complete: false` with the reason; such a result never claims that something is unused or that
  * there are no leaks.
  */
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
+import { mapAhead, readAhead } from "../ahead.js";
 import type { ToolResult } from "../results.js";
 import { parseConsoleBoolean } from "../results.js";
 import { Validator, ValidationError, cueNumber, describe, finiteNumber, objectNumber } from "../validate.js";
@@ -203,7 +205,7 @@ interface SequenceEntry {
 }
 
 /** Every sequence of the data pool, in number order. Never throws. */
-async function listSequences(bridge: Gma3Bridge, t: number): Promise<{ sequences: SequenceEntry[]; complete: boolean; reason?: string; answered: boolean }> {
+export async function listSequences(bridge: Gma3Bridge, t: number): Promise<{ sequences: SequenceEntry[]; complete: boolean; reason?: string; answered: boolean }> {
   const read = await readAllChildren(bridge, "DataPool.Sequences", {}, t);
   const out = new Map<number, SequenceEntry>();
   let unnumbered = 0;
@@ -223,7 +225,7 @@ async function listSequences(bridge: Gma3Bridge, t: number): Promise<{ sequences
  * Child listings are only confirmed complete from bridge 0.47.0 (an older one answers a failed enumeration with an
  * empty listing; poolusage.ts). One ping per call: undefined when confirmed, else why not.
  */
-async function unconfirmedListings(bridge: Gma3Bridge, t: number): Promise<string | undefined> {
+export async function unconfirmedListings(bridge: Gma3Bridge, t: number): Promise<string | undefined> {
   let version: unknown;
   try {
     version = ((await bridge.request("ping", {}, t)) as { bridgeVersion?: unknown } | null)?.bridgeVersion;
@@ -276,10 +278,25 @@ interface TargetPreset {
   addrNative?: string;
 }
 
-function sameObject(r: { valid?: boolean; addr?: unknown; addrNative?: unknown } | null | undefined, t: TargetPreset): boolean {
-  if (!r || r.valid === false) return false;
-  if (t.addrNative && typeof r.addrNative === "string") return r.addrNative === t.addrNative;
-  return !!t.addr && typeof r.addr === "string" && r.addr === t.addr;
+/**
+ * Which of the presets asked for a reference points at: by the native address when both have one, else by the numeric
+ * address. One lookup per reference, however many presets are asked for.
+ */
+function matcher<T extends TargetPreset>(targets: readonly T[]): (r: { valid?: boolean; addr?: unknown; addrNative?: unknown } | null | undefined) => T | undefined {
+  const native = new Map<string, T>();
+  const numeric = new Map<string, T>();
+  for (const t of targets) {
+    if (t.addrNative) native.set(t.addrNative, t);
+    if (t.addr) numeric.set(t.addr, t);
+  }
+  return (r) => {
+    if (!r || r.valid === false) return undefined;
+    const byNative = typeof r.addrNative === "string" ? native.get(r.addrNative) : undefined;
+    if (byNative) return byNative;
+    const byAddr = typeof r.addr === "string" ? numeric.get(r.addr) : undefined;
+    // Two native addresses that differ are two objects, whatever the numeric ones say.
+    return byAddr && !(byAddr.addrNative && typeof r.addrNative === "string") ? byAddr : undefined;
+  };
 }
 
 /** Natural order of fixture keys: 2 < 10 < 501.2 < 501.10; non-numeric keys after. */
@@ -335,6 +352,8 @@ export function parsePresetRef(field: string, value: unknown): { pool: number; n
 
 export interface PresetUsageArgs {
   preset?: unknown;
+  presets?: unknown;
+  detail?: unknown;
   dangling?: unknown;
   sequences?: unknown;
   executors?: unknown;
@@ -352,12 +371,42 @@ const USAGE_LIMITATIONS = [
   "executors are those of every page of the data pool whose assigned object is the sequence",
 ];
 
+/** Presets per call: matching costs next to nothing, but each one is read first and has its line in the result. */
+export const MAX_USAGE_PRESETS = 500;
+/** Cue numbers listed per preset and sequence in the list form. */
+const MAX_CUES_LISTED = 30;
+
+/** One preset asked for and what the scan found of it. */
+interface UsageTarget extends TargetPreset {
+  ref: string;
+  name: string | null;
+  consoleReferenceCount: number | null;
+  /** Cue parts that reference it. */
+  parts: number;
+  sequences: Map<number, { entry: SequenceEntry; parts: number; cues: string[] }>;
+}
+
 export async function presetUsage(ctx: ToolContext, raw: PresetUsageArgs): Promise<ToolResult> {
   const tool = "gma3_preset_usage";
   const v = new Validator();
   const target = raw.preset === undefined || raw.preset === null || raw.preset === "" ? undefined : v.check(() => parsePresetRef("preset", raw.preset));
+  const listForm = raw.presets !== undefined && raw.presets !== null;
+  const asked: Array<{ ref: string }> = target ? [target] : [];
+  if (listForm) {
+    if (target) v.fail("give preset or presets, not both");
+    if (!Array.isArray(raw.presets) || raw.presets.length === 0 || raw.presets.length > MAX_USAGE_PRESETS) v.fail(`presets must list 1-${MAX_USAGE_PRESETS} presets ("4.12")`);
+    else {
+      const seen = new Set<string>();
+      raw.presets.forEach((p, i) => {
+        const one = v.check(() => parsePresetRef(`presets[${i}]`, p));
+        if (one && !seen.has(one.ref)) asked.push(one);
+        if (one) seen.add(one.ref);
+      });
+    }
+  }
   const dangling = raw.dangling === true;
-  if (!target && !dangling) v.fail("give preset (\"4.12\") or dangling: true (or both)");
+  const detail = raw.detail === true;
+  if (!target && !listForm && !dangling) v.fail("give preset (\"4.12\"), presets ([\"4.12\", \"4.13\"]) or dangling: true");
   let only: number[] | undefined;
   if (raw.sequences !== undefined) {
     if (!Array.isArray(raw.sequences) || raw.sequences.length === 0 || raw.sequences.length > 500) v.fail("sequences must list 1-500 sequence numbers");
@@ -383,22 +432,34 @@ export async function presetUsage(ctx: ToolContext, raw: PresetUsageArgs): Promi
   const unconfirmed = await unconfirmedListings(ctx.bridge, t);
   if (unconfirmed) reasons.push(unconfirmed);
 
-  // The preset itself: its address is what a reference is matched by.
-  let preset: Row | null = null;
-  let tgt: TargetPreset = {};
-  if (target) {
-    let pr: PresetRead;
+  // The presets themselves: their addresses are what a reference is matched by.
+  const targets: UsageTarget[] = [];
+  /** List form: presets that do not exist or could not be read; the single form fails on them. */
+  const missing: string[] = [];
+  const unreadable: Row[] = [];
+  for await (const { item, result: pr } of readAhead(asked, async ({ ref }) => {
     try {
-      pr = (await bridge.request("preset.read", { ref: target.ref }, tRead)) as PresetRead;
+      return { read: (await bridge.request("preset.read", { ref }, tRead)) as PresetRead };
     } catch (err) {
-      const m = errText(err);
-      if (/no objects? found|no object at address/i.test(m)) return toolError(tool, `${target.ref} does not exist. Cue values that referenced a deleted preset keep their values without a reference (onPC 2.5.1), so they cannot be found by preset; dangling: true lists invalid handles and unresolved recipe preset text.`);
-      return toolError(tool, `${target.ref} could not be read: ${m}`);
+      return { error: errText(err) };
     }
-    tgt = { addr: pr.addr, addrNative: pr.addrNative };
-    if (!tgt.addr && !tgt.addrNative) return toolError(tool, `${target.ref} has no readable address, so references to it cannot be matched`);
-    preset = { ref: target.ref, name: pr.name ?? null, consoleReferenceCount: typeof pr.referencedBy === "number" ? pr.referencedBy : null };
+  })) {
+    if (pr.read && (pr.read.addr || pr.read.addrNative)) {
+      targets.push({ ref: item.ref, addr: pr.read.addr, addrNative: pr.read.addrNative, name: pr.read.name ?? null, consoleReferenceCount: typeof pr.read.referencedBy === "number" ? pr.read.referencedBy : null, parts: 0, sequences: new Map() });
+      continue;
+    }
+    const gone = pr.error !== undefined && /no objects? found|no object at address/i.test(pr.error);
+    if (!listForm) {
+      if (gone) return toolError(tool, `${item.ref} does not exist. Cue values that referenced a deleted preset keep their values without a reference (onPC 2.5.1), so they cannot be found by preset; dangling: true lists invalid handles and unresolved recipe preset text.`);
+      return toolError(tool, pr.error !== undefined ? `${item.ref} could not be read: ${pr.error}` : `${item.ref} has no readable address, so references to it cannot be matched`);
+    }
+    if (gone) missing.push(item.ref);
+    else unreadable.push({ preset: item.ref, reason: pr.error ?? "no readable address, so references to it cannot be matched" });
   }
+  if (listForm && !targets.length && !dangling) return toolError(tool, `none of the ${asked.length} preset(s) could be looked up: ${[...missing.map((m) => `${m} does not exist`), ...unreadable.map((u) => `${u.preset}: ${u.reason}`)].slice(0, 10).join("; ")}`);
+  if (unreadable.length) reasons.push(`${unreadable.length} preset(s) could not be read, so nothing is known about them (see unreadablePresets)`);
+  const matchTarget = matcher(targets);
+  const single = target ? targets[0] : undefined;
 
   const seqList = await listSequences(bridge, t);
   if (!seqList.answered && seqList.sequences.length === 0) return toolError(tool, `the sequence pool could not be read: ${seqList.reason ?? "no answer"}`);
@@ -428,92 +489,132 @@ export async function presetUsage(ctx: ToolContext, raw: PresetUsageArgs): Promi
   let next: { sequence: number; cue: string } | undefined;
   let stopped: string | undefined;
 
-  outer: for (const seq of inScope) {
-    // The budget is checked before each sequence listing too (review of #129): a listing is a request of its own, and
-    // a show with many sequences could otherwise run past max_seconds before its first cue. A sequence not yet listed
-    // resumes from its first cue (0.001: the smallest cue number), or from the resume point it was given.
-    const before = budget.exhausted();
-    if (before) {
-      stopped = before;
-      next = { sequence: seq.no, cue: resume && seq.no === resume.sequence ? String(resume.cue) : "0.001" };
-      break;
-    }
-    const listing = await listCues(bridge, seq.no, t);
-    if (!listing.complete) reasons.push(`Sequence ${seq.no}: the cue listing is incomplete: ${listing.reason}`);
-    let cues = listing.cues;
-    if (resume && seq.no === resume.sequence) cues = cues.filter((c) => c.no >= resume!.cue - 1e-9);
-    cuesListed += cues.length;
-    for (const c of cues) {
-      const why = budget.exhausted();
-      if (why) {
-        stopped = why;
-        next = { sequence: seq.no, cue: c.cue };
-        break outer;
-      }
-      budget.cues++;
-      const cue = await readCue(bridge, seq.no, c.cue, tRead);
-      cuesScanned++;
-      if (cue.error) {
-        unread.push({ sequence: seq.no, cue: c.cue, reason: cue.error });
-        continue;
-      }
-      for (const p of cue.parts) {
-        if (p.ownDataPresent === false) partsEmpty++;
-        else if (!p.unread) partsRead++;
-        if (p.unread) unread.push({ sequence: seq.no, cue: c.cue, part: p.part, reason: p.unread });
-        // Usages: values, steps and recipe lines that reference the preset.
-        if (target) {
-          const via = new Set<string>();
-          const fixtures = new Set<string>();
-          const attributes = new Set<string>();
-          let channels = 0;
-          for (const r of p.rows) {
-            const hits = refsOf(r).filter(([, ref]) => sameObject(ref, tgt));
-            if (!hits.length) continue;
-            channels++;
-            fixtures.add(r.fixture);
-            attributes.add(r.attribute);
-            for (const [kind] of hits) via.add(kind.startsWith("step") ? "phaser step" : kind);
-            if (r.cooked) via.add("cooked");
-          }
-          const recipes = p.recipes.filter((rc) => sameObject(asRow(rc.presetRef), tgt)).map((rc) => rc.index);
-          for (const ix of recipes) via.add(`recipe line ${ix ?? "?"}`);
-          if (channels || recipes.length) {
-            usageTotal++;
-            usedSeqs.set(seq.no, seq);
-            if (usages.length < maxResults) {
-              usages.push({
-                sequence: seq.no,
-                cue: c.cue,
-                part: p.part,
-                ...(cue.name ? { cueName: cue.name } : {}),
-                channels,
-                fixtures: firstFew([...fixtures].sort(fixtureOrder), 8),
-                attributes: firstFew([...attributes].sort(), 8),
-                via: [...via],
-              });
-            }
-          }
+  // The cues to read, in order. The budget is checked before each one, and nothing after a stop is read.
+  async function* cuesToRead(): AsyncGenerator<{ seq: SequenceEntry; c: CueEntry }> {
+    // Listings are read ahead too: a show has many short sequences, and each listing is a request of its own.
+    // The budget is checked before each of them (review of #129): a show with many sequences could otherwise run past
+    // max_seconds before its first cue. A sequence not yet listed resumes from its first cue (0.001: the smallest cue
+    // number), or from the resume point it was given.
+    const from = (seq: SequenceEntry) => ({ sequence: seq.no, cue: resume && seq.no === resume.sequence ? String(resume.cue) : "0.001" });
+    let unlisted: { why: string; seq: SequenceEntry } | undefined;
+    function* toList(): Generator<SequenceEntry> {
+      for (const seq of inScope) {
+        const why = budget.exhausted();
+        if (why) {
+          unlisted = { why, seq };
+          return;
         }
-        // Dangling: invalid handles in the data, recipe preset text that did not resolve.
-        if (dangling) {
-          const examples: string[] = [];
-          let channels = 0;
-          for (const r of p.rows) {
-            const bad = refsOf(r).filter(([, ref]) => ref.valid === false);
-            if (!bad.length) continue;
-            channels++;
-            if (examples.length < 5) examples.push(`${r.fixture} ${r.attribute} (${bad.map(([k]) => k).join(", ")})`);
-          }
-          const recipes = p.recipes.filter((rc) => rc.presetResolved === false && typeof rc.preset === "string" && rc.preset.trim() !== "").map((rc) => ({ line: rc.index ?? null, preset: rc.preset ?? null }));
-          if (channels || recipes.length) {
-            danglingTotal++;
-            if (danglingRows.length < maxResults) danglingRows.push({ sequence: seq.no, cue: c.cue, part: p.part, ...(cue.name ? { cueName: cue.name } : {}), channels, ...(examples.length ? { examples } : {}), ...(recipes.length ? { recipes } : {}) });
-          }
-        }
+        yield seq;
       }
     }
-    if (listing.complete) sequencesDone++;
+    for await (const { item: seq, result: listing } of readAhead(toList(), (x) => listCues(bridge, x.no, t))) {
+      const before = budget.exhausted();
+      if (before) {
+        stopped = before;
+        next = from(seq);
+        return;
+      }
+      if (!listing.complete) reasons.push(`Sequence ${seq.no}: the cue listing is incomplete: ${listing.reason}`);
+      let cues = listing.cues;
+      if (resume && seq.no === resume.sequence) cues = cues.filter((c) => c.no >= resume!.cue - 1e-9);
+      cuesListed += cues.length;
+      for (const c of cues) {
+        const why = budget.exhausted();
+        if (why) {
+          stopped = why;
+          next = { sequence: seq.no, cue: c.cue };
+          return;
+        }
+        budget.cues++;
+        yield { seq, c };
+      }
+      if (listing.complete) sequencesDone++;
+    }
+    if (unlisted) {
+      stopped = unlisted.why;
+      next = from(unlisted.seq);
+    }
+  }
+
+  for await (const { item, result: cue } of readAhead(cuesToRead(), ({ seq, c }) => readCue(bridge, seq.no, c.cue, tRead))) {
+    const { seq, c } = item;
+    cuesScanned++;
+    if (cue.error) {
+      unread.push({ sequence: seq.no, cue: c.cue, reason: cue.error });
+      continue;
+    }
+    for (const p of cue.parts) {
+      if (p.ownDataPresent === false) partsEmpty++;
+      else if (!p.unread) partsRead++;
+      if (p.unread) unread.push({ sequence: seq.no, cue: c.cue, part: p.part, reason: p.unread });
+      // Usages: values, steps and recipe lines that reference one of the presets.
+      if (targets.length) {
+        const hits = new Map<UsageTarget, { via: Set<string>; fixtures: Set<string>; attributes: Set<string>; channels: number }>();
+        const hitOf = (x: UsageTarget) => {
+          let h = hits.get(x);
+          if (!h) hits.set(x, (h = { via: new Set(), fixtures: new Set(), attributes: new Set(), channels: 0 }));
+          return h;
+        };
+        for (const r of p.rows) {
+          const inRow = new Set<UsageTarget>();
+          for (const [kind, ref] of refsOf(r)) {
+            const x = matchTarget(ref);
+            if (!x) continue;
+            inRow.add(x);
+            hitOf(x).via.add(kind.startsWith("step") ? "phaser step" : kind);
+          }
+          for (const x of inRow) {
+            const h = hitOf(x);
+            h.channels++;
+            h.fixtures.add(r.fixture);
+            h.attributes.add(r.attribute);
+            if (r.cooked) h.via.add("cooked");
+          }
+        }
+        for (const rc of p.recipes) {
+          const x = matchTarget(asRow(rc.presetRef));
+          if (x) hitOf(x).via.add(`recipe line ${rc.index ?? "?"}`);
+        }
+        for (const [x, h] of hits) {
+          usageTotal++;
+          usedSeqs.set(seq.no, seq);
+          x.parts++;
+          let inSeq = x.sequences.get(seq.no);
+          if (!inSeq) x.sequences.set(seq.no, (inSeq = { entry: seq, parts: 0, cues: [] }));
+          inSeq.parts++;
+          if (inSeq.cues[inSeq.cues.length - 1] !== c.cue) inSeq.cues.push(c.cue);
+          if ((!listForm || detail) && usages.length < maxResults) {
+            usages.push({
+              ...(listForm ? { preset: x.ref } : {}),
+              sequence: seq.no,
+              cue: c.cue,
+              part: p.part,
+              ...(cue.name ? { cueName: cue.name } : {}),
+              channels: h.channels,
+              fixtures: firstFew([...h.fixtures].sort(fixtureOrder), 8),
+              attributes: firstFew([...h.attributes].sort(), 8),
+              via: [...h.via],
+            });
+          }
+        }
+      }
+      // Dangling: invalid handles in the data, recipe preset text that did not resolve.
+      if (dangling) {
+        const examples: string[] = [];
+        let channels = 0;
+        for (const r of p.rows) {
+          const bad = refsOf(r).filter(([, ref]) => ref.valid === false);
+          if (!bad.length) continue;
+          channels++;
+          if (examples.length < 5) examples.push(`${r.fixture} ${r.attribute} (${bad.map(([k]) => k).join(", ")})`);
+        }
+        const recipes = p.recipes.filter((rc) => rc.presetResolved === false && typeof rc.preset === "string" && rc.preset.trim() !== "").map((rc) => ({ line: rc.index ?? null, preset: rc.preset ?? null }));
+        if (channels || recipes.length) {
+          danglingTotal++;
+          if (danglingRows.length < maxResults) danglingRows.push({ sequence: seq.no, cue: c.cue, part: p.part, ...(cue.name ? { cueName: cue.name } : {}), channels, ...(examples.length ? { examples } : {}), ...(recipes.length ? { recipes } : {}) });
+        }
+      }
+    }
   }
 
   if (stopped) reasons.push(`${stopped}; resume with resume: ${JSON.stringify(next)}`);
@@ -522,7 +623,7 @@ export async function presetUsage(ctx: ToolContext, raw: PresetUsageArgs): Promi
   // Executors that play the sequences with a usage.
   let executors: Row[] | undefined;
   let executorScan: Row | undefined;
-  if (target && raw.executors !== false && usedSeqs.size) {
+  if (targets.length && raw.executors !== false && usedSeqs.size) {
     const byAddr = new Map<string, SequenceEntry>();
     for (const s of usedSeqs.values()) if (s.addr) byAddr.set(s.addr, s);
     const refs = await findReferencesWhere(bridge, (addr) => byAddr.has(addr), t);
@@ -541,6 +642,9 @@ export async function presetUsage(ctx: ToolContext, raw: PresetUsageArgs): Promi
       : complete
         ? `no cue part in ${scope} references ${target.ref} (searched: stored values, phaser steps and recipe lines)`
         : `no reference to ${target.ref} found in what was read; the scan is INCOMPLETE, so this does not show that ${target.ref} is unused`;
+  } else if (listForm) {
+    const used = targets.filter((x) => x.parts).length;
+    summary = `${used} of ${targets.length} preset(s) are referenced by cue parts in ${scope}${complete ? "" : " so far; the scan is INCOMPLETE, so this does not show that the others are unused"}${missing.length ? `; ${missing.length} do not exist` : ""}`;
   } else summary = "";
   if (dangling) {
     const d = danglingTotal
@@ -558,7 +662,7 @@ export async function presetUsage(ctx: ToolContext, raw: PresetUsageArgs): Promi
     summary: `${summary}.`,
     ...(reasons.length ? { reasons } : {}),
     ...(next ? { next: { resume: next } } : {}),
-    ...(preset ? { preset } : {}),
+    ...(single ? { preset: { ref: single.ref, name: single.name, consoleReferenceCount: single.consoleReferenceCount } } : {}),
     coverage: {
       sequences: { inScope: inScope.length, scannedToTheEnd: sequencesDone, ...(resume ? { resumedAt: resume } : {}) },
       ...(inScope.every((x) => x.childCount !== undefined) ? { cueObjectsInScope: inScope.reduce((n, x) => n + (x.childCount ?? 0), 0) } : {}),
@@ -568,20 +672,38 @@ export async function presetUsage(ctx: ToolContext, raw: PresetUsageArgs): Promi
       notScanned: "CueZero and OffCue",
     },
     ...(target ? { usageCount: usageTotal, usagesShown: usages.length } : {}),
+    ...(listForm
+      ? {
+          usageCount: usageTotal,
+          ...(detail ? { usagesShown: usages.length } : { usagesNote: "detail: true lists every use (part, fixtures, attributes, how it is referenced)" }),
+          ...(complete ? { unused: targets.filter((x) => !x.parts).map((x) => x.ref) } : {}),
+          ...(missing.length ? { missingPresets: missing } : {}),
+          ...(unreadable.length ? { unreadablePresets: unreadable } : {}),
+        }
+      : {}),
     ...(dangling ? { danglingCount: danglingTotal, danglingShown: danglingRows.length } : {}),
-    ...(preset && preset.consoleReferenceCount !== null
+    ...(targets.some((x) => x.consoleReferenceCount !== null)
       ? { consoleReferenceNote: "consoleReferenceCount is the console's own count of objects referencing the preset (its References property); it counts other kinds of objects too and is not a stop criterion" }
       : {}),
     ...(executorScan ? { executorScan } : {}),
     ...(executors ? { executors } : {}),
     limitations: USAGE_LIMITATIONS,
-    usages: target ? usages : undefined,
+    presets: listForm
+      ? targets.map((x) => ({
+          preset: x.ref,
+          name: x.name,
+          consoleReferenceCount: x.consoleReferenceCount,
+          usageCount: x.parts,
+          sequences: [...x.sequences.values()].map((q) => ({ sequence: q.entry.no, parts: q.parts, cues: firstFew(q.cues, MAX_CUES_LISTED) })),
+        }))
+      : undefined,
+    usages: target || (listForm && detail) ? usages : undefined,
     dangling: dangling ? danglingRows : undefined,
     unread: unread.length ? unread.slice(0, 20) : undefined,
   };
   for (const k of Object.keys(result)) if (result[k] === undefined) delete result[k];
   const anyRead = cuesScanned > 0 || seqList.answered;
-  return { content: [{ type: "text", text: renderLines(result, ["usages", "dangling", "executors", "unread"]) }], ...(anyRead ? {} : { isError: true }) };
+  return { content: [{ type: "text", text: renderLines(result, ["presets", "usages", "dangling", "executors", "unread"]) }], ...(anyRead ? {} : { isError: true }) };
 }
 
 // ---------------------------------------------------------------------------
@@ -752,8 +874,7 @@ export async function cueDiff(ctx: ToolContext, raw: { a?: unknown; b?: unknown;
   if (!v.ok || !a || !b) return validationError(tool, v.errors);
   const bridge = scopedBridge(ctx.bridge, dataPool);
   const t = Math.max(ctx.requestTimeoutMs, Math.min(ctx.requestTimeoutMs * 3, 60000));
-  const ca = await readCue(bridge, a.sequence, a.cue, t);
-  const cb = await readCue(bridge, b.sequence, b.cue, t);
+  const [ca, cb] = await mapAhead([a, b], (side) => readCue(bridge, side.sequence, side.cue, t));
   for (const c of [ca, cb]) if (c.error) return toolError(tool, `${c.ref} could not be read: ${c.error}`);
   const reasons: string[] = [];
   for (const c of [ca, cb]) {
@@ -938,18 +1059,30 @@ export async function trackingLeaks(
   const read: CueRead[] = [];
   let stopped: string | undefined;
   let tracking: boolean | null = null;
-  for (const c of inRange) {
-    const why = budget.exhausted();
-    if (why) {
-      stopped = `${why} after ${read.length} of ${inRange.length} cues; narrow the range with from/to or raise max_cues`;
-      break;
+  function* cuesToRead(): Generator<CueEntry> {
+    for (const [i, c] of inRange.entries()) {
+      const why = budget.exhausted();
+      if (why) {
+        stopped = `${why} after ${i} of ${inRange.length} cues; narrow the range with from/to or raise max_cues`;
+        return;
+      }
+      budget.cues++;
+      yield c;
     }
-    budget.cues++;
-    const cue = await readCue(bridge, sequence, c.cue, tRead);
+  }
+  const readOne = (c: CueEntry) => readCue(bridge, sequence, c.cue, tRead);
+  const note = (cue: CueRead) => {
     read.push(cue);
     if (tracking === null && !cue.error) tracking = cue.tracking;
-    if (tracking === false) break;
+  };
+  const queue = cuesToRead();
+  // One cue at a time until one could be read: with the sequence's Tracking off there is nothing more to read.
+  while (!read.some((c) => !c.error)) {
+    const first = queue.next();
+    if (first.done) break;
+    note(await readOne(first.value));
   }
+  if (tracking !== false) for await (const { result } of readAhead(queue, readOne)) note(result);
   const base: Row = { tool, ...(dataPool !== undefined ? { dataPool } : {}), sequence, tracking };
   if (tracking === false) {
     return {
@@ -1019,7 +1152,7 @@ export const registerAnalysisTools: RegisterTools = (server, ctx) => {
     {
       title: "Where a preset is used, and dangling preset references",
       description:
-        "Which sequences, cues and parts reference a preset (preset: \"4.12\"), with per part the number of channels, fixtures, attributes and how it is referenced (absolute, relative, phaser step, cooked, recipe line), and which executors play those sequences. " +
+        "Which sequences, cues and parts reference a preset (preset: \"4.12\"; for several give presets: one scan answers for all of them, with unused listing the ones no cue part references), with per part the number of channels, fixtures, attributes and how it is referenced (absolute, relative, phaser step, cooked, recipe line), and which executors play those sequences. " +
         "dangling: true finds cue data whose preset reference is an invalid handle, and recipe lines whose preset text no longer resolves: it says where (sequence, cue, part, fixture, attribute) but cannot say which preset it was. NOTE (onPC 2.5.1): deleting a preset turns the cue values that referenced it into plain values, with no reference left, so a deleted preset usually leaves nothing to find. Both can be asked in one call. " +
         READ_ONLY +
         "Scans every sequence (or `sequences`) in number order within a cue and time budget; a stopped scan returns next.resume to continue. complete: false with reasons whenever anything was not read (budget, a failed read, a part over 5000 values, an incomplete listing, a bridge older than 0.47.0 for listings or 0.24.0 for part data): then \"no usage found\" is NOT proof that the preset is unused. " +
@@ -1027,6 +1160,8 @@ export const registerAnalysisTools: RegisterTools = (server, ctx) => {
       inputSchema: {
         ...dataPoolShape,
         preset: z.string().optional().describe('The preset, "4.12" or "Preset 4.12".'),
+        presets: z.array(z.string()).optional().describe(`Instead of preset: up to ${MAX_USAGE_PRESETS} presets, answered by ONE scan (a call per preset scans the whole show each time). One line per preset: usageCount and, per sequence, the cues.`),
+        detail: z.boolean().optional().describe("With presets: also list every use in usages, up to max_results (default false)."),
         dangling: z.boolean().optional().describe("Also (or only) report references to deleted presets (default false)."),
         sequences: z.array(z.number().int()).optional().describe("Only these sequence numbers (default every sequence of the data pool)."),
         executors: z.boolean().optional().describe("List the executors that play sequences with a usage (default true)."),

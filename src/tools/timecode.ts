@@ -329,11 +329,36 @@ interface Listing {
   items?: Array<{ name?: string; index?: number; childCount?: number; fields?: Record<string, unknown> }>;
 }
 
-export async function readTimecodes(ctx: ToolContext, raw: { timecode?: unknown; fps?: unknown; slots?: boolean }): Promise<unknown> {
+/**
+ * A show in short: per track its target, the number of events per action and the first and last time, instead of every
+ * event (a show of a few hundred events is over 100 KB). The problems are kept, cut to `maxProblems`.
+ */
+export function summarizeShow(show: ReturnType<typeof presentShow>, maxProblems = 20) {
+  const { tracks, problems, groups: _groups, recording: _recording, ...head } = show;
+  return {
+    ...head,
+    tracks: tracks.map(({ events, ...tr }) => {
+      const actions: Record<string, number> = {};
+      for (const e of events) {
+        const key = e.action ?? (String(e.token ?? "").trim() ? `token ${e.token}` : "no token");
+        actions[key] = (actions[key] ?? 0) + 1;
+      }
+      const timed = events.filter((e) => e.raw !== null);
+      const at = (e: (typeof events)[number] | undefined) => (e ? { seconds: e.seconds, time: e.time } : null);
+      return { ...tr, target: tr.target ? { name: tr.target.name, class: tr.target.class, ...(tr.target.invalid ? { invalid: true } : {}) } : null, events: events.length, actions, first: at(timed[0]), last: at(timed[timed.length - 1]) };
+    }),
+    problems: problems.slice(0, maxProblems),
+    ...(problems.length > maxProblems ? { problemCount: problems.length } : {}),
+    summaryNote: "without summary, every event is listed",
+  };
+}
+
+export async function readTimecodes(ctx: ToolContext, raw: { timecode?: unknown; fps?: unknown; slots?: boolean; summary?: boolean }): Promise<unknown> {
   const bridge = ctx.bridge;
   const t = ctx.requestTimeoutMs;
   const fps = fpsOf("fps", raw.fps);
   const out: Record<string, unknown> = {};
+  if (raw.summary && (raw.timecode === undefined || raw.timecode === null)) throw new ValidationError("summary needs timecode: the pool listing is already short", "summary");
   if (raw.timecode === undefined || raw.timecode === null) {
     const r = (await bridge.request("children", { ref: "DataPool.Timecodes", fields: ["Name"], limit: 1000 }, t)) as Listing;
     out.timecodes = (r.items ?? []).map((i) => ({ timecode: i.index, name: String(i.fields?.Name ?? i.name ?? ""), groups: i.childCount ?? null }));
@@ -341,7 +366,8 @@ export async function readTimecodes(ctx: ToolContext, raw: { timecode?: unknown;
     const n = finiteNumber("timecode", raw.timecode, { integer: true, min: 1, max: 99999 })!;
     const r = await readTimecode(bridge, n, t);
     if (!r) return { timecode: n, exists: false };
-    Object.assign(out, presentShow(r, fps));
+    const show = presentShow(r, fps);
+    Object.assign(out, raw.summary ? summarizeShow(show) : show);
   }
   if (raw.slots) {
     const s = (await bridge.request("children", { ref: "Root.TimecodeSlots", fields: ["Name", "TimeString"], limit: 32 }, t)) as Listing;
@@ -904,7 +930,12 @@ export const registerTimecodeTools: RegisterTools = (server, ctx) => {
       title: "Read the timecode pool or one timecode show",
       description:
         "Read-only. Without timecode: the timecode pool. With timecode: name, playing, cursor and duration (seconds), the source (tc_slot internal / slot N, offset, auto start/stop), playback settings (loop mode and count, switch off, assert previous events), recording settings (the armed state is not readable; these tools never record), and every track group, track (its target) and event: time in seconds and as H:MM:SS.sss (or H:MM:SS:FF with fps 24/25/30/60), exact raw time, action (go, goto, off, flash_press, ...), cue. problems names tracks without a target, Goto events without a cue and unmodelled tokens. slots: true lists the 16 timecode slots (their time only: external reception is not readable). Needs bridge 0.25.0.",
-      inputSchema: { timecode: z.number().optional(), fps: z.number().optional(), slots: z.boolean().optional() },
+      inputSchema: {
+        timecode: z.number().optional(),
+        fps: z.number().optional(),
+        slots: z.boolean().optional(),
+        summary: z.boolean().optional().describe("With timecode: per track its target, the number of events per action and the first and last time, without the events. Start with this: a long show's full listing is large."),
+      },
     },
     async (args) => readOnly(() => readTimecodes(ctx, args)),
   );
