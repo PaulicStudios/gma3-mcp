@@ -216,7 +216,8 @@ export async function cloneFixtures(ctx0: ToolContext, raw: CloneArgs): Promise<
     const has = async (fixture: string, attribute: string): Promise<boolean | null> => {
       if (!lists.has(fixture)) {
         const fa = (await bridge.request("fixtureAttributes", { ref: `Fixture ${fixture}`, limit: 500 }, t).catch(() => null)) as { total?: number; attributes?: Array<{ attribute?: string }> } | null;
-        const names = fa?.attributes?.map((a) => String(a.attribute));
+        // A row without a name is a channel whose attribute did not resolve: the list then proves nothing.
+        const names = fa?.attributes?.every((a) => typeof a.attribute === "string" && a.attribute !== "") ? fa.attributes.map((a) => a.attribute as string) : undefined;
         lists.set(fixture, names?.length && (fa?.total ?? 0) <= names.length ? new Set(names) : null);
       }
       return lists.get(fixture)?.has(attribute) ?? null;

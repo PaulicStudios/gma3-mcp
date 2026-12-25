@@ -100,6 +100,8 @@ export function namesObject(text: string, target: ScanTarget): "yes" | "maybe" |
     const inner = token.replace(/^["']/, "").replace(/["']$/, "");
     const byName = nameMatch(inner, name);
     if (byName) return byName;
+    // Lua can index the pool by its name: DataPool()["Sequences"][28].
+    if (isKeyword(inner, target.keyword)) return "maybe";
     return /[\s.:[($]/.test(inner) ? namesObject(inner, target) : false;
   };
   for (let i = 0; i < tokens.length; i++) {
@@ -120,35 +122,50 @@ export function namesObject(text: string, target: ScanTarget): "yes" | "maybe" |
     // The number list after the keyword: 5, 5 + 7, 1 Thru 9, Thru 9, 1 Thru, Thru.
     let from: number | undefined;
     let open = false;
+    /** A list element is expected here: at the start, and after "+", "-" and Thru. */
+    let element = true;
+    /** The element before was a name: where a range from it starts is not known. */
+    let named = false;
     let j = i + 1;
     for (; j < tokens.length; j++) {
       const t = tokens[j].t;
+      if (element && /^["']/.test(t)) {
+        const hit = quotedText(t);
+        if (hit === "yes") return "yes";
+        if (hit || open) maybe = true;
+        from = undefined;
+        open = element = false;
+        named = true;
+        continue;
+      }
       if (/^\d/.test(t)) {
         const n = inPool(t) ?? (target.keyword === "Preset" && open && !t.includes(".") ? Number(t) : null);
         if (n === target.no) return "yes";
-        if (open && n !== null && (from ?? 0) <= target.no && target.no <= n) return "yes";
+        if (open && n !== null && Math.min(from ?? 0, n) <= target.no && target.no <= Math.max(from ?? 0, n)) return "yes";
         if (open && n === null) maybe = true;
         // "Preset 4": the whole pool, or its first half in a form this does not split ("4.*").
         if (target.keyword === "Preset" && !open && !t.includes(".") && Number(t) === target.pool) maybe = true;
         from = n ?? undefined;
-        open = false;
-      } else if (/^thru$/i.test(t)) open = true;
+        open = element = named = false;
+      } else if (/^thru$/i.test(t)) {
+        open = element = true;
+        if (named) maybe = true;
+      }
       else if (t === "+" || t === "-") {
         if (open && (from ?? 0) <= target.no) return "yes";
-        open = false;
+        open = named = false;
+        element = true;
         from = undefined;
       } else if (t === "*" || t.startsWith("$") || t === "@") maybe = true;
       else break;
     }
     if (open && (from ?? 0) <= target.no) return "yes";
     if (j === i + 1) {
-      // No number follows. A quoted name is judged by the loop above; an unquoted one here; the rest is not understood.
+      // Neither a number nor a quoted name follows: an unquoted name, or something this does not understand.
       const next = tokens[j];
-      if (!next || !/^["']/.test(next.t)) {
-        const hit = next && /^[A-Za-z]/.test(next.t) ? nameMatch(text.slice(next.at).match(/^[^\s;,"']+/)![0], name) : false;
-        if (hit === "yes") return "yes";
-        maybe = true;
-      }
+      const hit = next && /^[A-Za-z]/.test(next.t) ? nameMatch(text.slice(next.at).match(/^[^\s;,"']+/)![0], name) : false;
+      if (hit === "yes") return "yes";
+      maybe = true;
     }
     i = j - 1;
   }

@@ -186,4 +186,9 @@ test("an attribute that did not arrive is a mismatch when the destination's attr
   const { result } = await call({ from: [301], to: [101], presets: ["3.1"] });
   assert.equal(result.verification.status, "mismatched");
   assert.match(result.verification.detail, /got nothing for Prism/);
+  // A channel whose attribute did not resolve could be the missing one.
+  h.fake.on("fixtureAttributes", () => ({ total: 2, count: 2, attributes: [{ attribute: "Gobo1" }, { uiChannel: 2 }] }));
+  presets["3.1"].rows = [row(301, "Gobo1", 5), row(301, "Prism", 9)];
+  const unnamed = await call({ from: [301], to: [101], presets: ["3.1"] });
+  assert.match(unnamed.result.verification.detail, /got nothing for Prism/);
 });
