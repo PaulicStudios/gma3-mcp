@@ -192,6 +192,11 @@ those entries from the note. The saved marker is read back before any trigger ch
 ignores stops the edit), an unreadable Note or trigger is refused, and only entries whose restored time read back are
 removed.
 
+`edits` gives every cue its own values in one call, instead of `cues`, `from`/`to` or `all`:
+`edits: [{cue: 1, fade: 0}, {cue: 2, fade: 3.5, name: "Verse", command: "Go+ Macro 1"}]` with `name`, `fade`, `delay`,
+`out_fade`, `out_delay`, `snap_delay` and `command`. The call's own timing and trigger apply to every listed cue; an
+entry's timing wins. A trigger is not a field of an entry. Every listed cue must exist, or nothing is sent.
+
 ## gma3_build_chase
 
 A chase is built into an **empty or new** sequence: one with cues is refused, since stale cues past the last step

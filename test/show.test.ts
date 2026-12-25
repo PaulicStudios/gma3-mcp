@@ -24,6 +24,10 @@ const namedIn = (title: string, text: string): string | null => {
   if (a < 0 || b <= a || squash(text.slice(0, a)) !== FRAME[title][0] || squash(text.slice(b + 1)) !== FRAME[title][1]) return null;
   return text.slice(a + 1, b);
 };
+import { mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { backupShow } from "../src/showBackup.ts";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
 import { refuseBusy } from "./helpers/busy.ts";
 import { BUSY_RETRY } from "../src/busy.ts";
@@ -506,4 +510,57 @@ test("an answer refused for another reason is sent once and reported as such, no
   assert.equal(n, 1);
   assert.match(r.text, /is open and was not answered.*wrong-target/);
   assert.doesNotMatch(r.text, /did not appear/);
+});
+
+test("save with backup: a dated copy of the saved file, compared; without the file on this computer the save stands and the copy is reported missing", async () => {
+  const shows = mkdtempSync(join(tmpdir(), "shows-"));
+  try {
+    const file = join(shows, "Show A.show");
+    writeFileSync(file, "x".repeat(1500));
+    const time = con.now + 1;
+    utimesSync(file, time, time);
+    const files = h.fake;
+    const base = con;
+    files.on("show.files", () => {
+      base.land();
+      return { current: base.current, path: shows, listed: true, files: [...base.files].map(([name, f]) => ({ name, file: `${name}.show`, size: f.size, time: f.time, localTime: `wall ${f.time}` })), now: base.now, modal: false, modalKnown: true };
+    });
+    const ok = await h.callJson("gma3_save_show", { exclusive: true, backup: "before the rebuild" });
+    assert.equal(ok.isError, false, JSON.stringify(ok.result));
+    const made = readdirSync(join(shows, "backups"));
+    assert.equal(made.length, 1);
+    assert.match(made[0], /^Show A \d{4}-\d\d-\d\d \d\d-\d\d-\d\d before the rebuild\.show$/);
+    assert.equal(ok.result.backup.path, join(shows, "backups", made[0]));
+    assert.match(ok.result.summary, /Backup copy: /);
+    // The console saved a file this computer does not have (its copy is older).
+    const bad = await h.callJson("gma3_save_show", { exclusive: true, backup: true });
+    if (con.now === time) assert.fail("the second save has a later time");
+    utimesSync(file, time - 100, time - 100);
+    const other = await h.callJson("gma3_save_show", { exclusive: true, backup: true });
+    assert.equal(bad.result.verification.status, "matched");
+    assert.equal(other.isError, true);
+    assert.equal(other.result.outcome, "partial");
+    assert.equal(other.result.verification.status, "matched", "the save itself stands");
+    assert.match(other.result.summary, /NO backup copy was made: .*size or time differ/);
+    const label = await h.callJson("gma3_save_show", { exclusive: true, backup: "a/b" });
+    assert.match(label.result.validationErrors.join(), /backup must be true or a short label/);
+  } finally {
+    rmSync(shows, { recursive: true, force: true });
+  }
+});
+
+test("backupShow: an existing copy is never replaced, GMA3_BACKUP_DIR names the folder", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "backup-"));
+  try {
+    writeFileSync(join(dir, "A.show"), "content");
+    const st = statSync(join(dir, "A.show"));
+    const src = { folder: dir, file: "A.show", size: st.size, time: Math.floor(st.mtimeMs / 1000) };
+    const opts = { env: { GMA3_BACKUP_DIR: join(dir, "deep", "copies") }, now: new Date(2026, 0, 2, 3, 4, 5) };
+    const r = await backupShow(src, "A", undefined, opts);
+    assert.equal(r.path, join(dir, "deep", "copies", "A 2026-01-02 03-04-05.show"));
+    await assert.rejects(backupShow(src, "A", undefined, opts), /already exists; nothing was replaced/);
+    await assert.rejects(backupShow({ ...src, file: "B.show" }, "B", undefined, opts), /not on this computer/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

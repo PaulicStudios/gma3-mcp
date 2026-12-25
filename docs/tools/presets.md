@@ -173,6 +173,20 @@ is a separate change.
 - `{ pool: 4 }`: the pool's name, default preset mode and input filter, whether it is an All pool, and the operator's
   store preferences.
 
+## `gma3_stored_values`
+
+Which fixture stores which value, for up to 60 presets (`presets: ["4.1", "4.2"]`) or cues of one sequence (`sequence` with
+`cues`, or `from` / `to`) in one call; read-only (`preset.read`, and `cueContents` for cues). `fixtures` ("101 Thru 110 +
+201", no groups) and `attributes` narrow it, `max_rows` (default 400) bounds it.
+
+`values` has one entry per preset or cue part with data, and in it one row per set of fixtures that store exactly the same:
+`{"fixtures": "101-110", "Dimmer": 50, "ColorRGB_R": "100 = Preset 4.1 \"Red\""}`. A plain number is the value in
+percent; `value = Preset` comes from a preset; anything else (phaser steps, relative values, fades, delays) is an object with
+the fields that are there. `fromRecipes` / `notFromRecipes` count the values when a part has both kinds.
+
+Only what a cue itself stores is listed; values that track in from earlier cues are not. `complete: false` with `problems`
+when something was not read or left out, `attributesNotFound` for attributes no row has, `next` to go on with a long range.
+
 ## `gma3_clone_fixtures`
 
 `{from: [fid], to: [fid], presets: ["P.N"], replace?, preview?, verify?}`: copies what the presets store for the fixtures

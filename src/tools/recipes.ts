@@ -41,6 +41,7 @@ import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { presetId, type PresetRead, type PresetRow } from "./presets.js";
 import { cueRef, readObjects } from "./common.js";
+import { environmentOf } from "./cuelists.js";
 import { MATRICKS_OTHER_DEFAULTS, allMatricksProps, axisSettingsShape, matricksValue, matricksWanted } from "./groups.js";
 import { MAX_BATCH_ITEMS, batchOptionShape, duplicates, hasUncertainStep, itemOk, runBatch } from "../batch.js";
 import { HeldLock } from "../mutations.js";
@@ -1090,7 +1091,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
   const mode = v.check(() => oneOf("mode", raw.mode, ["replace", "append"] as const));
   const cues = parseRecipeCues(v, sequence, raw.cues);
   const cook = raw.cook === undefined ? undefined : v.check(() => oneOf("cook", raw.cook, Object.keys(COOK_OPTION) as CookMode[]));
-  for (const k of ["replace_uncooked", "verify_cook", "preview", "stop_on_failure", "detail"]) if (raw[k] !== undefined && typeof raw[k] !== "boolean") v.fail(`${k} must be true or false`);
+  for (const k of ["replace_uncooked", "verify_cook", "preview", "stop_on_failure", "detail", "create_missing"]) if (raw[k] !== undefined && typeof raw[k] !== "boolean") v.fail(`${k} must be true or false`);
   if (raw.cook === undefined && (raw.replace_uncooked !== undefined || raw.verify_cook !== undefined)) v.fail("replace_uncooked and verify_cook go with cook");
   const target: Record<string, unknown> = { sequence: raw.sequence, mode: raw.mode, cues: cues.map((c) => (c.target.part ? `${c.target.cue} part ${c.target.part}` : c.target.cue)) };
   if (!v.ok || sequence === undefined || !mode) return validationFailure(op, target, v.errors);
@@ -1098,6 +1099,9 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
   const t = ctx.requestTimeoutMs;
   const preview = raw.preview === true;
   const detail = raw.detail === true;
+  const createMissing = raw.create_missing === true;
+  /** Cues (Part 0) that are not in the show yet and are created first (create_missing). */
+  const toCreate: string[] = [];
   const lineCount = cues.reduce((n, c) => n + c.lines.length, 0);
 
   const body = async (): Promise<OperationResult> => {
@@ -1124,7 +1128,10 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
                 continue;
               }
               if (!lines) {
-                missing.push(label(c.target));
+                if (createMissing && !c.target.part) {
+                  toCreate.push(c.target.cue);
+                  before.set(label(c.target), []);
+                } else missing.push(label(c.target));
                 continue;
               }
               const other = lines.filter((l) => l.class !== "StandardRecipe");
@@ -1135,12 +1142,12 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
             return asRead(stepFromError("read_cues", err, { op: "children" }));
           }
           const problems = [
-            ...(missing.length ? [`not in the show: ${missing.join(", ")} (store the cues first with gma3_store_cues, a part with gma3_store_cue_part)`] : []),
+            ...(missing.length ? [`not in the show: ${missing.join(", ")} (${createMissing ? "create_missing creates cues, not further parts: store a part with gma3_store_cue_part" : "store the cues first with gma3_store_cues or pass create_missing: true, a part with gma3_store_cue_part"})`] : []),
             ...(incomplete.length ? [`read only in part: ${incomplete.join("; ")}`] : []),
             ...(kept.length ? [`replace would delete lines this tool does not write: ${kept.join("; ")}; use mode append, or remove them first`] : []),
           ];
           if (problems.length) return asRead({ name: "read_cues", status: "failed", op: "children", error: problems.join("; ") });
-          return asRead({ name: "read_cues", status: "succeeded", op: "children", detail: { cueParts: cues.length, linesBefore: [...before.values()].reduce((n, l) => n + l.length, 0) } });
+          return asRead({ name: "read_cues", status: "succeeded", op: "children", detail: { cueParts: cues.length, ...(toCreate.length ? { toCreate } : {}), linesBefore: [...before.values()].reduce((n, l) => n + l.length, 0) } });
         },
       },
       {
@@ -1183,6 +1190,28 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
       },
     ]);
     if (inspect.outcome !== "succeeded") return buildResult({ operation: op, target, steps: inspect.steps, warnings, summary: `${op} was not performed; nothing was sent: ${inspect.steps.find((s) => s.status !== "succeeded")?.error ?? "inspection failed"}` });
+
+    // 1a. create_missing: Store writes the programmer into a new cue, so only an empty programmer gives an empty cue.
+    if (toCreate.length) {
+      const empty = await runSteps([
+        {
+          name: "check_programmer_empty",
+          run: async () => {
+            try {
+              const e = await environmentOf(bridge, t);
+              if (e.values === null) return asRead({ name: "check_programmer_empty", status: "failed", op: "programmer", error: "whether the programmer is empty could not be read; storing new cues would put its values into them" });
+              if (e.values > 0) return asRead({ name: "check_programmer_empty", status: "failed", op: "programmer", error: `the programmer holds ${e.values} value(s), which storing new cues would put into them; clear it first (gma3_clear_programmer)` });
+              if (e.environment !== "Normal") return asRead({ name: "check_programmer_empty", status: "failed", op: "programmer", error: `the console is in ${e.environment ?? "an unknown environment"}, not Normal; leave Preview or Blind first` });
+              return asRead({ name: "check_programmer_empty", status: "succeeded", op: "programmer" });
+            } catch (err) {
+              return asRead(stepFromError("check_programmer_empty", err, { op: "programmer" }));
+            }
+          },
+        },
+      ]);
+      inspect.steps.push(...empty.steps);
+      if (empty.outcome !== "succeeded") return buildResult({ operation: op, target, steps: inspect.steps, warnings, summary: `${op} was not performed; nothing was sent: ${empty.steps[0]?.error ?? "the programmer check failed"}` });
+    }
 
     // 1b. Already done (#145): in replace mode a cue part whose lines, columns, name and note already read as this call
     // asks is not written again, so a call sent again after its answer was lost (a client timeout while the console
@@ -1299,13 +1328,42 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
         target,
         steps: inspect.steps,
         warnings,
-        summary: `Preview only; nothing was sent. ${cues.length} cue part(s), ${lineCount} line(s) to ${mode === "replace" ? "write in place of the existing ones" : "append"}, ${requests} request(s)${alreadyDone.size ? `; ${alreadyDone.size} cue part(s) already read as asked and would not be written again` : ""}${cook ? `, then a ${cook} cook of each cue part` : ""}.`,
+        summary: `Preview only; nothing was sent. ${cues.length} cue part(s), ${lineCount} line(s) to ${mode === "replace" ? "write in place of the existing ones" : "append"}, ${requests} request(s)${toCreate.length ? `; ${toCreate.length} new cue(s) would be created first (${toCreate.join(", ")})` : ""}${alreadyDone.size ? `; ${alreadyDone.size} cue part(s) already read as asked and would not be written again` : ""}${cook ? `, then a ${cook} cook of each cue part` : ""}.`,
         extra: {
           preview: true,
+          ...(toCreate.length ? { creates: toCreate } : {}),
           plan: plans.map((p) => ({ target: label(p.spec.target), linesBefore: p.before.length, ...(p.alreadyDone ? { alreadyDone: true } : mode === "replace" ? { deletes: p.before.length } : {}), lines: p.spec.lines.length, requests: p.steps.length, ...(detail ? { sends: p.sends } : {}) })),
           ...(detail ? {} : { detailHint: "detail: true lists every command and property write" }),
         },
       });
+    }
+
+    // 2b. The missing cues, empty, in one Store (it creates the sequence too); then each must exist without lines.
+    if (toCreate.length) {
+      const created = await runSteps([
+        { name: "create_cues", run: () => commandStep(bridge, "create_cues", `Store Sequence ${sequence} Cue ${toCreate.join(" + ")} /NoConfirmation`, t) },
+        {
+          name: "check_created",
+          run: async () => {
+            const bad: string[] = [];
+            try {
+              for (const cue of toCreate) {
+                const lines = await readLines(bridge, { kind: "part", sequence, cue, part: 0 }, t);
+                if (!lines) bad.push(`cue ${cue} is not there`);
+                else if (lines.length) bad.push(`cue ${cue} holds ${lines.length} recipe line(s)`);
+              }
+            } catch (err) {
+              return asRead(stepFromError("check_created", err, { op: "children" }));
+            }
+            return asRead(bad.length ? { name: "check_created", status: "failed", op: "children", error: `after creating the cues: ${bad.join("; ")}` } : { name: "check_created", status: "succeeded", op: "children", detail: { created: toCreate } });
+          },
+        },
+      ]);
+      inspect.steps.push(...created.steps);
+      if (created.outcome !== "succeeded") {
+        const why = created.steps.find((s) => s.status !== "succeeded");
+        return buildResult({ operation: op, target, steps: inspect.steps, warnings, verification: unavailable("no recipe line was written"), summary: `${op}: no recipe line was written; creating the new cues (${toCreate.join(", ")}) stopped at '${why?.name}' (${why?.status}: ${why?.error ?? ""}). Cues that were created stay.` });
+      }
     }
 
     // 3. Each cue part as one batch item: its steps in order (stopping at its first failure), then a compact read-back.
@@ -1415,7 +1473,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
         }
       }
     }
-    const result: OperationResult = { ...batch, operation: op, target, steps: [...inspect.steps, ...batch.steps, ...cookSteps], ...(warnings.length || batch.warnings?.length || cookWarnings.length ? { warnings: [...warnings, ...(batch.warnings ?? []), ...cookWarnings] } : {}) };
+    const result: OperationResult = { ...batch, operation: op, target, ...(toCreate.length ? { createdCues: toCreate } : {}), steps: [...inspect.steps, ...batch.steps, ...cookSteps], ...(warnings.length || batch.warnings?.length || cookWarnings.length ? { warnings: [...warnings, ...(batch.warnings ?? []), ...cookWarnings] } : {}) };
     // The cue parts were written: a cook that did not succeed leaves the call partial.
     if (cookSteps.some((s) => s.name !== "cook" && s.status !== "succeeded") && result.outcome === "succeeded") result.outcome = "partial";
     const mismatchedCooks = cooked.filter((c) => c.verification === "mismatched").map((c) => c.target);
@@ -1537,7 +1595,7 @@ export const registerRecipeTools: RegisterTools = (server, ctx) => {
       title: "Write the recipe lines of many cues",
       description:
         `Write the standard recipe lines of up to ${MAX_BATCH_ITEMS} cue parts of one sequence in one call (at most ${MAX_RECIPE_LINES_PER_CUE} lines per part, ${MAX_RECIPE_LINES_PER_CALL} per call; a larger build is several calls). cues: [{cue, part? (default 0), name?, note?, lines: [{selection: group, values: "N.M" preset, matricks?, name?, enabled?, selection_mode?, x?/y?/z?: {wings, blocks, groups, width, shift, shuffle, select, fade/delay/phase/speed: {from, to}}}]}]. ` +
-        "mode is required: replace deletes every line of the part first (refused while the part holds phaser lines), append adds after the existing ones. The cues must exist (gma3_store_cues creates them); name is the cue's name (Part 0), note its Note. " +
+        "mode is required: replace deletes every line of the part first (refused while the part holds phaser lines), append adds after the existing ones. The cues must exist, unless create_missing: true creates the missing ones (empty, in one Store, the sequence too; refused while the programmer holds values, because Store would put them into the cues; parts above 0 are not created); name is the cue's name (Part 0), note its Note. " +
         "Once for the whole call, before anything is sent: every cue part is read and every group, preset and MAtricks a line names must be in the show. Each line is written as gma3_edit_recipe adds one (Assign Group, Preset and MAtricks At the line, set for the other fields and the per-line MAtricks columns), and every reply is checked. " +
         "Batch form: each cue part is an item: its steps stop at its first failure, the parts already written stay (nothing is undone or retried), an unknown outcome stops the rest, and its read-back is compact: the line count, then only mismatches (every field written, earlier lines unchanged on append, name, note). " +
         "The console cooks each written line by itself (merge low priority). cook: a gma3_cook_recipes mode cooks every part afterwards, only when every part was written and matched (replace_uncooked and verify_cook as in gma3_cook_recipes). preview: true checks and returns the plan (detail: true every request). Phaser recipe lines are not written. Needs bridge 0.24.0.",
@@ -1558,6 +1616,7 @@ export const registerRecipeTools: RegisterTools = (server, ctx) => {
           )
           .describe("Cue parts and their lines, in order."),
         cook: z.enum(["merge_low_priority", "merge", "overwrite", "remove"]).optional().describe("Cook every written part with this gma3_cook_recipes mode afterwards."),
+        create_missing: z.boolean().optional().describe("Create cues that do not exist yet (default false: refused). Needs an empty programmer."),
         replace_uncooked: z.boolean().optional().describe("With cook merge/overwrite: allow replacing or deleting uncooked values (default false: that part's cook is refused)."),
         verify_cook: z.boolean().optional().describe("With cook: read every cooked part back (default true)."),
         preview: z.boolean().optional(),

@@ -114,6 +114,10 @@ class Console {
   /** Commands the console refuses ("Illegal object"), set requests ("<ref> <Property>") that never get a reply. */
   reject?: RegExp;
   silentSet?: RegExp;
+  /** The programmer a Store of new cues would write into them. */
+  programmer: Record<string, unknown> = { environment: "Normal", total: 0, rows: [], coverage: { complete: true } };
+  /** A Store that answers OK and creates only the first cue. */
+  storeFirstOnly = false;
   /** How the console reads a cue's note back (a console that changed it). */
   noteRead?: (note: string) => string;
 
@@ -213,6 +217,7 @@ class Console {
         })),
       };
     });
+    h.fake.on("programmer", () => this.programmer);
     h.fake.on("group.read", (args) => {
       const n = Number(String(args.ref).replace("Group ", ""));
       const g = this.groups.get(n);
@@ -303,6 +308,10 @@ class Console {
         const f = this.find(m[1])!;
         f.t.lines.splice(f.line! - 1, 1);
         this.cook(f.t, "/MergeLowPriority");
+        return { feedback: "OK" };
+      }
+      if ((m = c.match(/^Store Sequence (\d+) Cue ([\d. +]+) \/NoConfirmation$/))) {
+        for (const no of m[2].split(" + ").slice(0, this.storeFirstOnly ? 1 : undefined)) this.cue(Number(m[1]), Number(no));
         return { feedback: "OK" };
       }
       if ((m = c.match(/^Cook (.+) (\/\w+)$/))) {
@@ -700,6 +709,45 @@ test("replace over several cues: the old lines are deleted from the last, the ne
   // The references were read once for the whole call: Group 908 and Preset 1.11 are used twice.
   assert.equal(h.fake.requests.filter((r) => r.op === "group.read" && r.args.ref === "Group 908").length, 1);
   assert.equal(h.fake.requests.filter((r) => r.op === "preset.read" && r.args.ref === "Preset 1.11").length, 1);
+});
+
+test("create_missing: new cues are created empty in one Store, then written like the others", async () => {
+  con.cue(9060, 1);
+  const cues = [{ cue: 1, lines: [line(908, "4.4")] }, { cue: 2, name: "New", lines: [line(908, "1.11")] }, { cue: 3.5, lines: [line(908, "4.4")] }];
+  const without = await store({ mode: "replace", cues });
+  assert.match(stepError(without.result, "read_cues"), /not in the show: Sequence 9060 Cue 2 Part 0, Sequence 9060 Cue 3\.5 Part 0 .*create_missing: true/);
+  const plan = await store({ mode: "replace", cues, create_missing: true, preview: true });
+  assert.deepEqual(plan.result.creates, ["2", "3.5"]);
+  assert.deepEqual(con.commands, []);
+  const { result, isError } = await store({ mode: "replace", cues, create_missing: true });
+  assert.equal(isError, false, JSON.stringify(result));
+  assert.equal(result.verification.status, "matched", JSON.stringify(result.verification));
+  assert.equal(con.commands[0], "Store Sequence 9060 Cue 2 + 3.5 /NoConfirmation");
+  assert.deepEqual(result.createdCues, ["2", "3.5"]);
+  assert.equal(con.cues.get("Sequence 9060 Cue 2")!.name, "New");
+  assert.deepEqual(["1", "2", "3.5"].map((c) => con.part(9060, Number(c)).lines.length), [1, 1, 1]);
+});
+
+test("create_missing: refused while the programmer is not known to be empty, or a part above 0 is missing; a cue that did not appear stops the call", async () => {
+  const cues = [{ cue: 1, lines: [line(908, "4.4")] }, { cue: 2, lines: [line(908, "4.4")] }];
+  for (const [programmer, re] of [
+    [{ environment: "Normal", total: 3, coverage: { complete: true } }, /holds 3 value\(s\)/],
+    [{ environment: "Normal", total: 0, coverage: { complete: false } }, /could not be read/],
+    [{ environment: "Preview", total: 0, coverage: { complete: true } }, /in Preview, not Normal/],
+  ] as const) {
+    con.programmer = programmer;
+    const r = await store({ mode: "append", cues, create_missing: true });
+    assert.match(stepError(r.result, "check_programmer_empty"), re);
+  }
+  con.programmer = { environment: "Normal", total: 0, coverage: { complete: true } };
+  const part = await store({ mode: "append", cues: [{ cue: 1, part: 2, lines: [line(908, "4.4")] }], create_missing: true });
+  assert.match(stepError(part.result, "read_cues"), /not further parts/);
+  assert.deepEqual(con.commands, []);
+  con.storeFirstOnly = true;
+  const half = await store({ mode: "append", cues, create_missing: true });
+  assert.equal(half.isError, true);
+  assert.match(half.result.summary, /no recipe line was written.*cue 2 is not there/);
+  assert.equal(con.commands.length, 1);
 });
 
 test("append adds after the existing lines and checks they are unchanged", async () => {

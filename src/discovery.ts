@@ -28,10 +28,10 @@ export const TASK_TOOLS: ReadonlyArray<{ task: string; tools: readonly string[] 
   { task: "tags, kill types, tagged objects", tools: ["gma3_tags", "gma3_assign_tag", "gma3_store_tag", "gma3_delete_tag", "gma3_configure_tag", "gma3_playback"] },
   { task: "timecode shows, agenda", tools: ["gma3_build_timecode", "gma3_timecode_transport", "gma3_timecodes", "gma3_store_agenda", "gma3_agenda"] },
   { task: "DMX output, Art-Net, sACN", tools: ["gma3_dmx_output", "gma3_configure_dmx_output", "gma3_dmx", "gma3_fixture_output", "gma3_network_output"] },
-  { task: "OSC input and output", tools: ["gma3_osc", "gma3_configure_osc", "gma3_test_osc_input"] },
+  { task: "OSC", tools: ["gma3_osc", "gma3_configure_osc", "gma3_test_osc_input"] },
   { task: "save, load, list shows; undo tool calls", tools: ["gma3_save_show", "gma3_load_show", "gma3_show_files", "gma3_undo"] },
-  { task: "tempo-sync plugin, ReSync", tools: ["gma3_tempo_sync_status", "gma3_configure_tempo_sync"] },
-  { task: "preset usage, cue diffs, leaks", tools: ["gma3_preset_usage", "gma3_cue_diff", "gma3_tracking_leaks"] },
+  { task: "tempo sync, ReSync", tools: ["gma3_tempo_sync_status", "gma3_configure_tempo_sync"] },
+  { task: "stored values, usage, cue diffs, leaks", tools: ["gma3_stored_values", "gma3_preset_usage", "gma3_cue_diff", "gma3_tracking_leaks"] },
   { task: "pool objects: copy, move, delete, rename; filters, appearances", tools: ["gma3_pool_objects", "gma3_store_filter", "gma3_set_appearance", "gma3_pool_details"] },
   { task: "read show data, live state", tools: ["gma3_objects", "gma3_get_object", "gma3_list_children", "gma3_programmer", "gma3_fixture_attributes", "gma3_cues", "gma3_sequences", "gma3_pool_usage"] },
 ];

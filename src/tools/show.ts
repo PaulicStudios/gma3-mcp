@@ -21,6 +21,7 @@ import { BridgeError, BridgeUnreachableError, type Gma3Bridge } from "../bridge.
 import { asRead, buildResult, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { runAfterSaveHook } from "../afterSave.js";
+import { backupLabel, backupShow } from "../showBackup.js";
 import { BUSY_RETRY, isBusyRefusal } from "../busy.js";
 
 export interface ShowFile {
@@ -123,6 +124,14 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
   if (raw.name !== undefined) {
     try {
       name = showName(raw.name);
+    } catch (err) {
+      errors.push((err as Error).message);
+    }
+  }
+  let label: string | undefined;
+  if (raw.backup !== undefined && typeof raw.backup !== "boolean") {
+    try {
+      label = backupLabel(raw.backup);
     } catch (err) {
       errors.push((err as Error).message);
     }
@@ -291,6 +300,21 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
     // Only a verified write starts the after-save hook (e.g. a git checkpoint of the show file); it never blocks the save.
     // The file the console wrote (names compare case-insensitively, so it can differ from the requested spelling).
     const afterSave = verification.status === "matched" ? await runAfterSaveHook(written?.name ?? after?.current ?? to, before.path) : undefined;
+    // The backup is a copy of exactly the file this save wrote: without a verified save there is nothing to copy.
+    let backup: { path: string; size: number } | undefined;
+    let backupError: string | undefined;
+    if (raw.backup !== undefined && raw.backup !== false) {
+      if (verification.status !== "matched") steps.push({ name: "backup", status: "skipped", error: "not attempted: the save was not verified" });
+      else {
+        try {
+          backup = await backupShow({ folder: before.path, file: written?.file ?? `${written?.name ?? to}.show`, size: written?.size, time: written?.time }, written?.name ?? to, label);
+          steps.push({ name: "backup", status: "succeeded", detail: backup });
+        } catch (err) {
+          backupError = err instanceof Error ? err.message : String(err);
+          steps.push({ name: "backup", status: "failed", error: backupError });
+        }
+      }
+    }
     return buildResult({
       operation: op,
       target: { ...target, name: to },
@@ -298,7 +322,7 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
       verification,
       summary:
         verification.status === "matched"
-          ? `Saved ${to}.show (${written?.size ?? "?"} bytes, ${written?.localTime ?? "?"} console time)${renamed ? `; the current show is now ${to} (was ${before.current})` : ""}${existing && !isCurrent ? `; it replaced the earlier ${to}.show` : ""}.`
+          ? `Saved ${to}.show (${written?.size ?? "?"} bytes, ${written?.localTime ?? "?"} console time)${renamed ? `; the current show is now ${to} (was ${before.current})` : ""}${existing && !isCurrent ? `; it replaced the earlier ${to}.show` : ""}.${backup ? ` Backup copy: ${backup.path}.` : backupError ? ` NO backup copy was made: ${backupError}.` : ""}`
           : undefined,
       warnings: [
         ...(renamed ? [`the console's current show is now ${to}: later saves without a name write ${to}.show, not ${before.current}.show`] : []),
@@ -313,6 +337,7 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
         ...(!after && last ? { lastObserved: { current: last.current ?? null, file: fileView(last.files.find((x) => same(x.name, to))), note: "an earlier read, not the final state" } } : {}),
         ...(expect ? { dialog: { expected: expect, answered } } : { dialog: "none (the current name saves without a dialog)" }),
         path: before.path,
+        ...(backup ? { backup } : {}),
         ...(afterSave ? { afterSave } : {}),
       },
     });
@@ -640,10 +665,12 @@ export const registerShowTools: RegisterTools = (server, ctx) => {
       title: "Save the show file",
       description:
         "Save the show: under the current name (default) or a new name (which becomes the console's current show). A new name is at most 32 characters (the console cuts longer names; non-ASCII counts in UTF-8 bytes) and is refused before anything is sent. Refuses to replace another show's existing file unless overwrite: true, and refuses while a dialog is open. SaveShow is sent so that it cannot stall the bridge; the tool answers SaveShow's own confirmation (\"Change show file name?\", or \"... and overwrite existing show file?\" with overwrite: true) and nothing else. " +
-        "Verification: matched when the file carries a time from this save and the console names it current; the result reports the file (size, time). Requires exclusive: true. Use gma3_show_files to see the files first. Needs bridge 0.35.0.",
+        "Verification: matched when the file carries a time from this save and the console names it current; the result reports the file (size, time). backup: true (or a short label) then copies the saved file, without touching the console: \"<show> <date> <time> <label>.show\" in GMA3_BACKUP_DIR (default: the folder backups inside the shows folder); it never replaces a file, is compared with the original, and needs the console on this server's computer. To go back, put the copy into the shows folder under a name of at most 32 characters and load it. " +
+        "Requires exclusive: true. Use gma3_show_files to see the files first. Needs bridge 0.35.0.",
       inputSchema: {
         name: z.string().optional().describe("Show name (without .show), at most 32 characters. Default: the current show."),
         overwrite: z.boolean().optional().describe("Replace an existing file of another show with this name (default false: refuse)."),
+        backup: z.union([z.boolean(), z.string()]).optional().describe("After the save, keep a dated copy of the file; a string is its label (\"before the rebuild\")."),
         timeout_ms: z.number().optional().describe("How long to wait for the save (2000-120000, default 20000)."),
         exclusive: z.boolean().optional(),
       },

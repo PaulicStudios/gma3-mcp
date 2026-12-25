@@ -1,7 +1,7 @@
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
-import { registerTimecodeTools, parseTime, formatTime, toRaw, displaySeconds, orderEvents, pairProblems, parseTrack, tcSlotOf, matchEvents, RAW_PER_SECOND, TC_EVENTS_PER_REQUEST } from "../src/tools/timecode.ts";
+import { registerTimecodeTools, parseTime, formatTime, toRaw, displaySeconds, orderEvents, pairProblems, parseTrack, tcSlotOf, matchEvents, durationText, RAW_PER_SECOND, TC_EVENTS_PER_REQUEST } from "../src/tools/timecode.ts";
 import { ValidationError } from "../src/validate.ts";
 
 // ---------------------------------------------------------------------------
@@ -45,8 +45,8 @@ test("events: actions, cues, time order with the given order at the same time, p
 // ---------------------------------------------------------------------------
 
 interface FEvent { raw: number; token: string; status?: string; cue?: { seq: number; no: number } }
-interface FTrack { target: number | null; events: FEvent[] }
-interface FShow { name: string; groups: FTrack[][]; settings: Record<string, string>; cursor: number; playing?: { since: number; from: number }; applied: number }
+interface FTrack { target: number | null; events: FEvent[]; sound?: number; rawStart?: number; offset?: string }
+interface FShow { name: string; groups: FTrack[][]; settings: Record<string, string>; cursor: number; playing?: { since: number; from: number }; applied: number; duration?: number }
 interface FSeq { cues: number[]; cue: number | null; active: boolean }
 
 class Console {
@@ -57,6 +57,9 @@ class Console {
   /** A read that loses its events, and a set_target the console drops. */
   dropEvents = false;
   dropTarget = false;
+  /** The sounds of the show; a Duration the console does not take. */
+  sounds = new Set([2, 3]);
+  ignoreDuration = false;
   /** Fields the read leaves out. */
   omit = new Set<string>();
   /** A delay on the show's playback-status read (ms). */
@@ -71,7 +74,7 @@ class Console {
     return s;
   }
   duration(s: FShow) {
-    return Math.max(0, ...s.groups.flat().flatMap((t) => t.events.map((e) => e.raw / RAW_PER_SECOND)));
+    return s.duration ?? Math.max(0, ...s.groups.flat().flatMap((t) => t.events.map((e) => e.raw / RAW_PER_SECOND)));
   }
   /** Advance a playing show: apply the events the cursor passed, in time order (storage order at the same time). */
   tick(s: FShow) {
@@ -102,8 +105,8 @@ class Console {
     const subtracks: unknown[] = [];
     const events: unknown[] = [];
     s.groups.forEach((g, gi) => g.forEach((t, ti) => {
-      tracks.push({ group: gi + 1, track: ti + 1, name: t.target ? `<Sequence ${t.target}>` : `Track ${ti + 1}`, target: t.target && this.seqs.has(t.target) ? { class: "Sequence", no: t.target, addr: `seq.${t.target}`, name: `Sequence ${t.target}` } : null });
-      ranges.push({ group: gi + 1, track: ti + 1, range: 1, rawStart: 0 });
+      tracks.push({ group: gi + 1, track: ti + 1, name: t.target ? `<Sequence ${t.target}>` : `Track ${ti + 1}`, target: t.sound ? { class: "Sound", no: t.sound, addr: `snd.${t.sound}`, name: `Song ${t.sound}` } : t.target && this.seqs.has(t.target) ? { class: "Sequence", no: t.target, addr: `seq.${t.target}`, name: `Sequence ${t.target}` } : null });
+      ranges.push({ group: gi + 1, track: ti + 1, range: 1, rawStart: t.rawStart ?? 0, offset: t.offset ?? "0.00", speedFactor: "1.00" });
       if (t.events.length) subtracks.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, class: "CmdSubTrack", count: t.events.length });
       if (!this.dropEvents) t.events.forEach((e, ei) => events.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, index: ei + 1, raw: e.raw, token: e.token, name: e.status === "Off" ? `${e.token}(Release)` : e.token, ...(e.status ? { status: e.status } : {}), cue: e.cue ? { sequence: e.cue.seq, no: e.cue.no * 1000, addr: `cue.${e.cue.seq}.${e.cue.no}` } : null }));
     }));
@@ -150,6 +153,7 @@ class Console {
         for (const s of this.shows.values()) this.tick(s);
         return { items: [{ name: ref, fields: { CurrentCue: q.cue !== null ? { addr: `cue.${m[1]}.${q.cue}` } : undefined } }] };
       }
+      if ((m = ref.match(/^Sound (\d+)$/))) return { items: this.sounds.has(Number(m[1])) ? [{ name: ref }] : [] };
       if ((m = ref.match(/^Sequence (\d+) Cue ([\d.]+)$/))) return { items: this.seqs.get(Number(m[1]))?.cues.includes(Number(m[2])) ? [{ name: ref }] : [] };
       return { items: [] };
     });
@@ -185,6 +189,8 @@ class Console {
       let m: RegExpMatchArray | null;
       if ((m = c.match(/^Store Timecode (\d+) \/NoConfirmation$/))) { this.show(Number(m[1])); return { feedback: "OK" }; }
       if ((m = c.match(/^Delete Timecode (\d+)\.(\d+) \/NoConfirmation$/))) { this.shows.get(Number(m[1]))!.groups.splice(Number(m[2]) - 1, 1); return { feedback: "OK" }; }
+      if ((m = c.match(/^Assign Sound (\d+) At Timecode (\d+)\.(\d+)\.(\d+)$/))) { this.shows.get(Number(m[2]))!.groups[Number(m[3]) - 1][Number(m[4]) - 1].sound = Number(m[1]); return { feedback: "OK" }; }
+      if ((m = c.match(/^Set Timecode (\d+) Property "Duration" "([^"]+)"$/))) { if (!this.ignoreDuration) this.shows.get(Number(m[1]))!.duration = displaySeconds(m[2])!; return { feedback: "OK" }; }
       if ((m = c.match(/^Go Timecode (\d+)$/))) { const s = this.shows.get(Number(m[1]))!; s.playing = { since: Date.now(), from: s.cursor }; return { feedback: "OK" }; }
       if ((m = c.match(/^Off Timecode (\d+)$/))) { const s = this.shows.get(Number(m[1]))!; this.tick(s); s.playing = undefined; return { feedback: "OK" }; }
       if ((m = c.match(/^Top Timecode (\d+)$/))) { const s = this.shows.get(Number(m[1]))!; s.cursor = 0; if (s.playing) s.playing = { since: Date.now(), from: 0 }; return { feedback: "OK" }; }
@@ -285,6 +291,54 @@ test("a read-back that lost the target or the events is a mismatch", async () =>
   con.dropEvents = true;
   const e = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: [SHOW[0]] });
   assert.match(e.result.verification.detail, /track 1 has 0 event\(s\), 4 expected/);
+});
+
+test("sound: a sound track after the sequence tracks, with the length of the song, read back", async () => {
+  assert.deepEqual([12.5, 1043.2, 3723.5, 60].map(durationText), ["12.5", "17m23.2", "1h02m3.5", "1m0"]);
+  for (const x of [12.5, 1043.2, 3723.5, 60]) assert.equal(displaySeconds(durationText(x)), x);
+  const r = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: SHOW, sound: 2, duration: "17:23.2" });
+  assert.equal(r.isError, false, JSON.stringify(r.result));
+  assert.equal(r.result.verification.status, "matched", JSON.stringify(r.result.verification));
+  assert.deepEqual(con.commands, ["Store Timecode 901 /NoConfirmation", "Assign Sound 2 At Timecode 901.1.3", 'Set Timecode 901 Property "Duration" "17m23.2"']);
+  assert.deepEqual(con.shows.get(901)!.groups[0].map((t) => [t.target, t.sound ?? null]), [[908, null], [909, null], [null, 2]]);
+  assert.deepEqual(r.result.sounds, [{ track: 3, sound: 2 }]);
+  assert.deepEqual(r.result.show.problems, [], "a sound target is not a problem");
+  const missing = await h.callJson("gma3_build_timecode", { timecode: 902, mode: "create", tracks: SHOW, sound: 9 });
+  assert.match(stepError(missing.result, "check_targets"), /not in the show: Sound 9/);
+  assert.equal(con.shows.has(902), false);
+  const noLength = await h.callJson("gma3_build_timecode", { timecode: 902, mode: "create", tracks: SHOW, sound: 2 });
+  assert.match(noLength.result.warnings.join(), /no duration given/);
+});
+
+test("replace keeps the sound track and the length of the show; sound: false or another number changes it", async () => {
+  await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: [SHOW[0]], sound: 2, duration: 100 });
+  con.commands = [];
+  const kept = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: SHOW });
+  assert.equal(kept.result.verification.status, "matched", JSON.stringify(kept.result.verification));
+  assert.deepEqual(con.commands, ["Delete Timecode 901.1 /NoConfirmation", "Assign Sound 2 At Timecode 901.1.3", 'Set Timecode 901 Property "Duration" "1m40"']);
+  assert.deepEqual(kept.result.sounds, [{ track: 3, sound: 2, kept: true }]);
+  const other = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: [SHOW[0]], sound: 3, duration: 50 });
+  assert.equal(other.result.verification.status, "matched", JSON.stringify(other.result.verification));
+  assert.deepEqual(con.shows.get(901)!.groups[0].map((t) => t.sound ?? null), [null, 3]);
+  const none = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: [SHOW[0]], sound: false });
+  assert.match(none.result.warnings.join(), /sound track the show had is removed/);
+  assert.equal(con.shows.get(901)!.groups[0].length, 1);
+});
+
+test("replace refuses a sound track it cannot put back, and a length the console does not take is a mismatch", async () => {
+  await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: [SHOW[0]], sound: 2, duration: 100 });
+  const track = con.shows.get(901)!.groups[0][1];
+  for (const [over, re] of [[{ rawStart: toRaw(5) }, /starts at 0:00:05/], [{ offset: "2.00" }, /has an offset of 2\.00/]] as const) {
+    Object.assign(track, { rawStart: undefined, offset: undefined }, over);
+    con.commands = [];
+    const r = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: [SHOW[0]] });
+    assert.match(stepError(r.result, "read_timecode"), re);
+    assert.deepEqual(con.commands, [], "nothing is deleted");
+  }
+  Object.assign(track, { rawStart: undefined, offset: undefined });
+  con.ignoreDuration = true;
+  const bad = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: [SHOW[0]], duration: 80 });
+  assert.match(bad.result.verification.detail, /the duration reads 0:01:40\.000, not 0:01:20\.000/);
 });
 
 // ---------------------------------------------------------------------------

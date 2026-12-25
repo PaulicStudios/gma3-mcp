@@ -111,7 +111,7 @@ the same, as presets they are preset 20 and preset 2. A string with quotes insid
 
 ## `gma3_store_recipe_cues`
 
-`{sequence, mode: "replace" | "append", cues: [{cue, part?, name?, note?, lines: [line, ...]}], cook?, replace_uncooked?,
+`{sequence, mode: "replace" | "append", cues: [{cue, part?, name?, note?, lines: [line, ...]}], create_missing?, cook?, replace_uncooked?,
 verify_cook?, preview?, stop_on_failure?, detail?}`. A line is `{selection, values, matricks?, name?, enabled?,
 selection_mode?, x?, y?, z?}` with the fields of `gma3_edit_recipe` add. `x`, `y`, `z` are the line's own MAtricks columns:
 the axis settings of [`gma3_configure_matricks`](groups.md#gma3_matricks-and-gma3_configure_matricks) (`wings`, `blocks`,
@@ -166,6 +166,13 @@ and a cook at the end. This tool checks the references once, writes per cue part
 `detail: true` every command and write). The call sends progress notifications when the client asks for them: one
 unit per part written, then one per part cooked ([reference](../reference.md#long-calls-progress-and-client-timeouts)). No `exclusive`: like `gma3_edit_recipe`, nothing goes through the programmer, the selection
 or Preview. Phaser recipe lines (`PhaserRecipe`, e.g. in the Show Start's phaser presets) are out of scope.
+
+**New cues.** `create_missing: true` creates the cues that do not exist yet with one `Store Sequence S Cue a + b
+/NoConfirmation` (which also creates the sequence) before any line is written, and checks that each is there without
+lines. Store writes the programmer into a cue, so the call is refused unless the programmer was read completely, is empty
+and the console is in Normal. Only cues are created, not parts above 0. If a cue does not appear, no line is written; the
+cues that were created stay. The result lists them in `createdCues`. The Store was used by hand on a console; the tool's
+own check and call are **not verified on a console yet**.
 
 ## `gma3_cook_recipes`
 

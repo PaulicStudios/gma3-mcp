@@ -147,6 +147,7 @@ const WORKFLOW_TOOLS = [
   "gma3_timecodes",
   "gma3_build_timecode",
   "gma3_timecode_transport",
+  "gma3_stored_values",
   // Show analysis (read-only)
   "gma3_preset_usage",
   "gma3_cue_diff",

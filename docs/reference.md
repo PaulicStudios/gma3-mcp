@@ -19,6 +19,7 @@
 | `GMA3_NET_OUTPUT_IDLE_MS` | `60000` | The listener closes after this long with no call |
 | `GMA3_FULL_ANSWERS` | off | `1`: every answer and every tool description in full, as before the short forms ([below](#short-answers-and-descriptions)) |
 | `GMA3_AFTER_SAVE_HOOK` | *(none)* | Program started after every verified `gma3_save_show`, with the saved show's name (for example to commit show files to git); see [show.md](tools/show.md) |
+| `GMA3_BACKUP_DIR` | `backups` in the console's shows folder | Folder for the copies `gma3_save_show` makes with `backup`; see [show.md](tools/show.md#backup-copy) |
 | `GMA3_UNDO_GROUPS` / `GMA3_UNDO_EXCLUDE` | off / *(none)* | `1` makes each tool call's commands one console undo group, so one Oops reverts them (bridge 0.55.0). Only commands sent through the bridge's `cmd` op join; property writes, CmdIndirect sends and Lua do not, and `gma3_load_show`, `gma3_save_show` and `gma3_patch_*` are never grouped. While a call runs, an operator's Oops answers "Not possible at the moment". `GMA3_UNDO_EXCLUDE`: more tool names (or `prefix*`) to leave out. `gma3_undo` (bridge 0.56.0) undoes the latest groups after checking they are the console's latest undo steps |
 
 ## Tools
@@ -33,6 +34,7 @@
 | `gma3_list_children` | Children of an object with selected property values, paginated; `truncated: true` when more follow, `compact: true` ([below](#pool-usage-and-truncated-listings)) |
 | `gma3_objects` | Resolve a range like `Fixture 1 Thru 20` to objects with property values. Page and executor lists are expanded by the bridge (v0.20.0, [below](#page-and-executor-ranges-plugin-v0200)), and so are preset ranges and `+` lists that name the pool (v0.46.0, [below](#preset-ranges-plugin-v0460)); `truncated: true` when more follow, `compact: true` |
 | `gma3_pool_usage` | Read-only: per pool, the stored count, the used numbers as ranges, optional `[no, name]` pairs and the first free block of a size; preset pools, a page's executors and every page ([below](#pool-usage-and-truncated-listings)) |
+| `gma3_stored_values` | Read-only: which fixture stores which value, for several presets or cues in one call; see [presets.md](tools/presets.md#gma3_stored_values) |
 | `gma3_preset_usage`, `gma3_cue_diff`, `gma3_tracking_leaks` | Read-only show analysis over stored cue data: where a preset is used (and the executors that play it) or which cue data points at deleted presets; a per-attribute diff of two cues; candidates for values that keep tracking unintentionally. Bounded scans with coverage and a resume point ([below](#show-analysis-preset-usage-cue-diff-tracking-leaks)) |
 | `gma3_dump` | Raw `Dump()` text of an object |
 | `gma3_set_property` | `Set()` a property and read it back: plain values (Yes/No, enums, numbers, exact text) are verified, a kept value is an error naming the lock (or saying its state is unknown); references, a macro line's Command and Wait, Tags and reformatted values are returned unverified with the typed tool that checks them |
@@ -159,7 +161,7 @@ An MCP client keeps every answer and every loaded tool description in the model'
   two never occur in the same column (such a list stays a list).
 - Rows that differ only in the fixture are one row with `fixtures` as ranges (`"101-112, 301"`); not in
   `gma3_selection_grid`, where the order is the content.
-- Numbers have 3 decimals (5 in `gma3_fixture_positions` and `gma3_patch_type_structure`). A small value keeps 3
+- Numbers have 3 decimals (5 in `gma3_fixture_positions`, `gma3_layouts` and `gma3_patch_type_structure`). A small value keeps 3
   significant digits, so 0 is always a real zero.
 - Listings give the common part of the addresses once (`addrPrefix`), with `<index>` where the rest is the row's index.
 - `gma3_preset` lists the fixture types once (`fixtureTypes`), `gma3_edit_recipe` only the lines that changed plus
@@ -168,9 +170,15 @@ An MCP client keeps every answer and every loaded tool description in the model'
   have the columns `selectedByCols`.
 - `gma3_store_group`, `gma3_store_preset`, `gma3_pool_objects`, `gma3_clone_fixtures` and `gma3_save_show` leave out the
   steps when every step and item succeeded and was read back; a warning that several items share is one line.
+- `gma3_store_macro`, `gma3_store_recipe_cues`, `gma3_edit_cues` and `gma3_build_timecode` do the same, and say in one line
+  what went right everywhere: the macro's checked references, a line per cue part, the cues' names, the events per track
+  with the first and last. A reference that was skipped, a warning and a problem of the show are always listed.
+- `gma3_programmer` gives the scanned fixtures as ranges when the scan was complete; `gma3_layouts` flat rows per element
+  (`object`, `objectClass`, `objectAddr` and the properties).
+- A refused call (`validationErrors`) gives its reasons once, equal ones merged: `names[4], names[5]: contains ...`.
 - Native addresses, fixed notes and echoes of the request are left out.
 
-`detail: true` on the call returns the full answer. An error, a partial result and an edit whose read-back did not match
+`detail: true` on the call returns the full answer. An error (apart from the merged reasons above), a partial result and an edit whose read-back did not match
 are never shortened, and neither is what a tool says about data it could not read. Scripts that parse answers should set
 `GMA3_FULL_ANSWERS=1`.
 

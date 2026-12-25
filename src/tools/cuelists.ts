@@ -358,7 +358,7 @@ async function readCueList(bridge: Gma3Bridge, sequence: number, t: number): Pro
  * Environment and value count of the current programmer (one short read). `values` is null unless the scan was
  * complete and reported a count: an incomplete scan says nothing about whether the programmer is empty.
  */
-async function environmentOf(bridge: Gma3Bridge, t: number): Promise<{ environment: string | null; values: number | null }> {
+export async function environmentOf(bridge: Gma3Bridge, t: number): Promise<{ environment: string | null; values: number | null }> {
   const r = (await bridge.request("programmer", { scope: "all", limit: 1 }, t)) as { environment?: string; total?: number; coverage?: { complete?: boolean }; fixturesTruncated?: boolean };
   const valid = r.coverage?.complete === true && r.fixturesTruncated !== true && typeof r.total === "number";
   return { environment: typeof r.environment === "string" ? r.environment : null, values: valid ? (r.total as number) : null };
@@ -1582,15 +1582,58 @@ export function writeTrigMarker(note: unknown, times: Map<string, number>): stri
   return rest ? `${rest} ${marker}` : marker;
 }
 
+/** One entry of gma3_edit_cues' edits. */
+interface CueEdit {
+  cue: string;
+  name?: string;
+  timing: Partial<Record<TimingKey, number>>;
+  command?: string;
+}
+
+const CUE_EDIT_KEYS = ["cue", "name", "fade", "delay", "out_fade", "out_delay", "snap_delay", "command"];
+
+function parseCueEdit(v: Validator, raw: unknown, path: string): CueEdit | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    v.fail(`${path} must be {cue, name?, fade?, delay?, out_fade?, out_delay?, snap_delay?, command?}`);
+    return undefined;
+  }
+  const r = raw as Record<string, unknown>;
+  const unknown = Object.keys(r).filter((k) => !CUE_EDIT_KEYS.includes(k));
+  if (unknown.length) v.fail(`${path}: ${unknown.join(", ")} ${unknown.length === 1 ? "is not a field" : "are not fields"} of an edit (${CUE_EDIT_KEYS.join(", ")}; a trigger applies to the whole call)`);
+  const cue = v.check(() => cueNumber(`${path}.cue`, r.cue));
+  const timing: Partial<Record<TimingKey, number>> = validateTiming(v, r, `${path}.`);
+  const snap = v.check(() => timeSeconds(`${path}.snap_delay`, r.snap_delay, { optional: true }));
+  if (snap !== undefined) timing.snap_delay = snap;
+  const name = v.check(() => objectName(`${path}.name`, r.name, { optional: true }));
+  const command = v.check(() => cueCommand(`${path}.command`, r.command));
+  return cue === undefined ? undefined : { cue, timing, ...(name !== undefined ? { name } : {}), ...(command !== undefined ? { command } : {}) };
+}
+
 export async function editCues(ctx: ToolContext, raw: Record<string, unknown>): Promise<OperationResult> {
   const op = "edit_cues";
   const { bridge } = ctx;
   const t = ctx.requestTimeoutMs;
   const v = new Validator();
   const sequence = v.check(() => objectNumber("sequence", raw.sequence));
-  const picks = [raw.cues !== undefined, raw.from !== undefined || raw.to !== undefined, raw.all === true].filter(Boolean).length;
-  if (picks !== 1) v.fail("give exactly one of cues (a list), from/to (a range) or all: true");
+  const picks = [raw.cues !== undefined, raw.from !== undefined || raw.to !== undefined, raw.all === true, raw.edits !== undefined].filter(Boolean).length;
+  if (picks !== 1) v.fail("give exactly one of cues (a list), from/to (a range), all: true or edits (a list with each cue's own values)");
   let cueList: string[] | undefined;
+  // edits: a cue's own name, timing and command; the call's timing and trigger apply to every listed cue without its own.
+  const own = new Map<number, CueEdit>();
+  if (raw.edits !== undefined) {
+    if (!Array.isArray(raw.edits) || raw.edits.length === 0 || raw.edits.length > MAX_CUES) v.fail(`edits must list 1 to ${MAX_CUES} cues`);
+    else {
+      cueList = [];
+      for (const [i, e] of raw.edits.entries()) {
+        const one = parseCueEdit(v, e, `edits[${i}]`);
+        if (!one) continue;
+        if (own.has(Number(one.cue))) v.fail(`edits[${i}]: cue ${one.cue} is listed more than once`);
+        own.set(Number(one.cue), one);
+        cueList.push(one.cue);
+      }
+    }
+    if (raw.names !== undefined || raw.command !== undefined || raw.commands !== undefined) v.fail("with edits, give name and command inside each entry");
+  }
   if (raw.cues !== undefined) {
     if (!Array.isArray(raw.cues) || raw.cues.length === 0 || raw.cues.length > MAX_CUES) v.fail(`cues must list 1 to ${MAX_CUES} cue numbers`);
     else cueList = raw.cues.map((c, i) => v.check(() => cueNumber(`cues[${i}]`, c)) ?? "");
@@ -1619,7 +1662,10 @@ export async function editCues(ctx: ToolContext, raw: Record<string, unknown>): 
   const restoreTimes = raw.restore_times === true;
   if (keepTimes && (!trig.trigger || trig.trigger === "time")) v.fail("keep_times saves the trigger times that a switch away from Time sets to 0: give trigger go, follow, sound or bpm");
   if (restoreTimes && trig.trigger !== "time") v.fail('restore_times brings the saved trigger times back: give trigger "time" (time is the fallback for cues without a saved time)');
-  if (!trig.trigger && Object.keys(timing).length === 0 && !names && command === undefined && !commands) v.fail("give a trigger, timing (fade, delay, out_fade, out_delay, snap_delay), names and/or a command");
+  const idle = [...own.values()].filter((e) => e.name === undefined && e.command === undefined && Object.keys(e.timing).length === 0).map((e) => e.cue);
+  if (own.size) {
+    if (idle.length && !trig.trigger && Object.keys(timing).length === 0) v.fail(`edits: nothing to change on cue ${idle.join(", ")}`);
+  } else if (raw.edits === undefined && !trig.trigger && Object.keys(timing).length === 0 && !names && command === undefined && !commands) v.fail("give a trigger, timing (fade, delay, out_fade, out_delay, snap_delay), names and/or a command");
   const target = { sequence: raw.sequence, ...(cueList ? { cues: cueList } : raw.all ? { all: true } : { from: raw.from, to: raw.to }) };
   if (!v.ok || sequence === undefined) return validationFailure(op, target, v.errors);
 
@@ -1642,8 +1688,8 @@ export async function editCues(ctx: ToolContext, raw: Record<string, unknown>): 
             if (names && names.length !== pick.cues.length) return failedRead("read_cues", `${names.length} name(s) for ${pick.cues.length} cue(s) (${pick.cues.map((c) => fmtNo(c.no)).join(", ")}); give one name per cue`);
             if (commands && commands.length !== pick.cues.length) return failedRead("read_cues", `${commands.length} command(s) for ${pick.cues.length} cue(s) (${pick.cues.map((c) => fmtNo(c.no)).join(", ")}); give one command per cue`);
             selected = pick.cues;
-            if (commands || command !== undefined) {
-              const pairs = selected.map((c, k) => ({ no: c.no, label: `cue ${fmtNo(c.no)}`, command: commands?.[k] ?? (command as string) }));
+            if (commands || command !== undefined || [...own.values()].some((e) => e.command !== undefined)) {
+              const pairs = selected.map((c, k) => ({ no: c.no, label: `cue ${fmtNo(c.no)}`, command: own.get(c.no)?.command ?? commands?.[k] ?? command })).filter((p): p is { no: number; label: string; command: string } => p.command !== undefined);
               const vc = await checkCommandVariables(bridge, [...pairs].sort((a, b2) => a.no - b2.no), t);
               if (vc.status !== "succeeded") return failedRead("read_cues", vc.error ?? "the $variables could not be checked");
             }
@@ -1728,12 +1774,15 @@ export async function editCues(ctx: ToolContext, raw: Record<string, unknown>): 
         const part0 = cueRef(sequence, no, 0);
         const cueObj = cueRef(sequence, no);
         const plan: Array<{ name: string; run: StepFn }> = [];
-        if (names) plan.push(setStep(bridge, `${pre}name`, part0, "Name", names[i], t));
-        for (const [k, val] of Object.entries(timing) as Array<[TimingKey, number]>) plan.push(setStep(bridge, `${pre}${k}`, part0, TIMING_PROPS[k], val, t));
+        const mine = own.get(selected[i].no);
+        const cueName = mine?.name ?? names?.[i];
+        const cueTiming = { ...timing, ...mine?.timing };
+        if (cueName !== undefined) plan.push(setStep(bridge, `${pre}name`, part0, "Name", cueName, t));
+        for (const [k, val] of Object.entries(cueTiming) as Array<[TimingKey, number]>) plan.push(setStep(bridge, `${pre}${k}`, part0, TIMING_PROPS[k], val, t));
         if (trig.trigger) plan.push(setStep(bridge, `${pre}trigger`, cueObj, "TrigType", TRIGGERS[trig.trigger], t));
         const cueTime = restored.get(no) ?? trig.time;
         if (cueTime !== undefined) plan.push(setStep(bridge, `${pre}trigger_time`, cueObj, "TrigTime", cueTime, t));
-        const cueCommandText = commands?.[i] ?? command;
+        const cueCommandText = mine?.command ?? commands?.[i] ?? command;
         if (cueCommandText !== undefined) plan.push(setStep(bridge, `${pre}command`, part0, "Command", cueCommandText, t));
         const run = await runSteps(plan);
         steps.push(...run.steps);
@@ -1747,8 +1796,8 @@ export async function editCues(ctx: ToolContext, raw: Record<string, unknown>): 
           report.verification = raw.verify === false ? notRequested() : unavailable("nothing was sent for this cue");
           continue;
         }
-        const expected: Record<string, unknown> = { ...(names ? { Name: names[i] } : {}), ...(trig.trigger ? { TrigType: TRIGGERS[trig.trigger] } : {}), ...(cueTime !== undefined ? { TrigTime: cueTime } : {}) };
-        const timingExpected: Record<string, unknown> = { ...Object.fromEntries(Object.entries(timing).map(([k, val]) => [TIMING_PROPS[k as TimingKey], val])), ...(cueCommandText !== undefined ? { Command: cueCommandText } : {}) };
+        const expected: Record<string, unknown> = { ...(cueName !== undefined ? { Name: cueName } : {}), ...(trig.trigger ? { TrigType: TRIGGERS[trig.trigger] } : {}), ...(cueTime !== undefined ? { TrigTime: cueTime } : {}) };
+        const timingExpected: Record<string, unknown> = { ...Object.fromEntries(Object.entries(cueTiming).map(([k, val]) => [TIMING_PROPS[k as TimingKey], val])), ...(cueCommandText !== undefined ? { Command: cueCommandText } : {}) };
         const checked = `cue ${no}: ${[...Object.keys(expected), ...Object.keys(timingExpected)].join(", ")}`;
         try {
           const c = (await bridge.request("objects", { ref: cueObj, fields: ["Name", "TrigType", "TrigTime"], limit: 1 }, t)) as { items?: Array<{ fields?: Record<string, unknown> }> };
@@ -2109,7 +2158,8 @@ export const registerCueListTools: RegisterTools = (server, ctx) => {
       description:
         "Edit existing cues of a sequence in one call: the same trigger (TrigType/TrigTime), the same timing (Part 0 CueInFade, CueInDelay, CueOutFade, CueOutDelay, SnapDelay), one name per cue, and/or a command (command for all, commands one per cue). " +
         "A switch from Time to another trigger sets each cue's TrigTime to 0 on the console, and a switch back keeps the 0: the result lists the wiped times (wipedTrigTimes); keep_times: true saves them in the sequence's Note first ([gma3-mcp trigtimes 1=2.5 ...]), and trigger time with restore_times: true sets them back and removes them from the note. " +
-        "Choose the cues with exactly one of cues (a list), from/to (a range, either end optional) or all: true; names are given in cue order, one per cue. " +
+        "Choose the cues with exactly one of cues (a list), from/to (a range, either end optional), all: true or edits; names are given in cue order, one per cue. " +
+        "edits gives each cue its own values: [{cue, name?, fade?, delay?, out_fade?, out_delay?, snap_delay?, command?}]; the call's timing and trigger apply to every listed cue, an entry's own timing wins. " +
         "Refuses (nothing sent) when the sequence or a listed cue does not exist, or the number of names differs. One Set() per property, cue by cue; stops at the first failure and reports every cue. Reads the written properties back per cue. Stored values and the programmer are not touched.",
       inputSchema: {
         ...dataPoolShape,
@@ -2124,6 +2174,10 @@ export const registerCueListTools: RegisterTools = (server, ctx) => {
         names: z.array(z.string()).optional().describe("One name per selected cue, in cue order."),
         command: z.string().optional().describe("The same command (Part 0 Command) on every selected cue."),
         commands: z.array(z.string()).optional().describe("One command per selected cue, in cue order."),
+        edits: z
+          .array(z.object({ cue: z.union([z.number(), z.string()]), name: z.string().optional(), fade: z.number().optional(), delay: z.number().optional(), out_fade: z.number().optional(), out_delay: z.number().optional(), snap_delay: z.number().optional(), command: z.string().optional() }).passthrough())
+          .optional()
+          .describe("Instead of cues, from/to or all: each cue with its own values, e.g. [{cue: 1, fade: 0}, {cue: 2, fade: 3.5, name: \"Verse\"}]."),
         keep_times: z.boolean().optional().describe("With a trigger other than time: save the trigger times the switch sets to 0 in the sequence's Note."),
         restore_times: z.boolean().optional().describe("With trigger time: set each cue's saved trigger time from the sequence's Note (time is the fallback) and remove them from it."),
         verify: z.boolean().optional(),

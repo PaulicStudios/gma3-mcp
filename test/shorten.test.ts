@@ -195,3 +195,67 @@ test("fixture output: values that could not be read stay null, and the reason st
   assert.deepEqual(s.limitations, ["universe 1 not granted"]);
   assert.equal(expand(s.channels).length, 3);
 });
+
+const clean = (o: Record<string, unknown>) => ({ operation: "x", outcome: "succeeded", summary: "x succeeded. read-back matched.", verification: { status: "matched", checked: "c" }, steps: [{ name: "a", status: "succeeded" }], ...o });
+
+test("store_macro: checked references in one line, a skipped one and raw lines named", () => {
+  const ref = (line: number, over = {}) => ({ line, raw: false, refs: [{ ref: `Group ${line}`, status: "exists" }], skipped: [], ...over });
+  const s = shortForm("gma3_store_macro", clean({ references: [ref(1), ref(2), ref(3, { raw: true, refs: [] })] })) as any;
+  assert.deepEqual(s.references, { checked: "all exist", rawLines: "3" });
+  assert.equal(s.steps, undefined);
+  const open = ref(2, { skipped: ["Sequence 1 Thru"] });
+  assert.deepEqual((shortForm("gma3_store_macro", clean({ references: [ref(1), open] })) as any).references, { checked: "all exist, apart from the lines listed", lines: [open] });
+  const failed = { ...clean({ references: [ref(1)] }), outcome: "failed" };
+  assert.deepEqual(shortForm("gma3_store_macro", failed), failed);
+});
+
+test("store_recipe_cues: one line per cue part; a cook that is not clean keeps everything", () => {
+  const item = (c: number) => ({ item: c, target: `Sequence 1 Cue ${c} Part 0`, outcome: "succeeded", verification: "matched", summary: `Sequence 1 Cue ${c} Part 0: 4 line(s) written in place of 1; 4 line(s) read back, matched.` });
+  const cook = (c: number, over = {}) => ({ target: `Sequence 1 Cue ${c} Part 0`, outcome: "succeeded", verification: "matched", ...over });
+  const full = clean({ target: { sequence: 1, mode: "replace", cues: [1, 2] }, items: [item(1), item(2)], cook: [cook(1), cook(2)], warnings: ["Group 4 is empty", "cook: Sequence 1 Cue 1 Part 0 line 1: not predicted", "cook: Sequence 1 Cue 2 Part 0 line 3: not predicted"] });
+  const s = shortForm("gma3_store_recipe_cues", full) as any;
+  assert.deepEqual(s.items, ["Cue 1: 4 line(s) written in place of 1", "Cue 2: 4 line(s) written in place of 1"]);
+  assert.equal(s.cook, "2 cue part(s), all succeeded and matched");
+  assert.deepEqual(s.warnings, ["Group 4 is empty", "cook: not predicted (cue 1 line 1, 2 line 3)"]);
+  const bad = { ...full, cook: [cook(1), cook(2, { verification: "mismatched", summary: "x" })] };
+  assert.ok((shortForm("gma3_store_recipe_cues", bad) as any).steps);
+});
+
+test("edit_cues: cues and names, what was checked once; one odd cue keeps everything", () => {
+  const cue = (n: number, status = "matched") => ({ cue: String(n), status: "stored", name: `N${n}`, verification: { status, checked: `cue ${n}: CueInFade`, expected: { CueInFade: 1 }, actual: { CueInFade: "1.00" } } });
+  const s = shortForm("gma3_edit_cues", clean({ target: { sequence: 1, cues: ["1", "2"] }, cues: [cue(1), cue(2)], wipedTrigTimes: [{ cue: "1", time: 2 }] })) as any;
+  assert.deepEqual(s.cues, [{ cue: "1", name: "N1" }, { cue: "2", name: "N2" }]);
+  assert.equal(s.verification.checked, "per cue: CueInFade");
+  assert.deepEqual(s.wipedTrigTimes, [{ cue: "1", time: 2 }]);
+  assert.ok((shortForm("gma3_edit_cues", clean({ cues: [cue(1), cue(2, "mismatched")] })) as any).steps);
+});
+
+test("build_timecode: events counted per track, problems of the show kept", () => {
+  const events = [1, 2, 3, 4].map((n) => ({ at: `0:00:0${n}`, seconds: n, action: "go" }));
+  const s = shortForm("gma3_build_timecode", clean({ plan: [{ track: 1, sequence: 5, events }], sounds: [{ track: 2, sound: 1 }], show: { name: "S", durationSeconds: 9, eventCount: 4, tracks: [{}], problems: ["group 1 track 3 has no target"] } })) as any;
+  assert.deepEqual(s.plan, [{ track: 1, sequence: 5, events: 4, first: events[0], last: events[3] }]);
+  assert.deepEqual(s.show, { name: "S", durationSeconds: 9, eventCount: 4, problems: ["group 1 track 3 has no target"] });
+  assert.deepEqual(s.sounds, [{ track: 2, sound: 1 }]);
+});
+
+test("programmer: scanned fixtures as ranges, only when the scan was complete", () => {
+  const scannedFixtures = [{ subfixtureIndex: 0, fid: "None", name: "Univ" }, ...[101, 102, 103].map((n) => ({ subfixtureIndex: n, fid: String(n), name: `L${n}`, attributes: ["Dimmer"] }))];
+  const full = { tool: "t", notes: ["n"], coverage: { complete: true }, fixturesTruncated: false, total: 0, rows: [], scannedFixtures };
+  assert.equal((shortForm("gma3_programmer", full) as any).scannedFixtures, "101-103 and 1 without a fixture ID");
+  assert.equal(expand((shortForm("gma3_programmer", { ...full, coverage: { complete: false } }) as any).scannedFixtures).length, 4);
+});
+
+test("layouts: elements as flat rows, every property recoverable", () => {
+  const el = (i: number) => ({ index: i, addr: `1.2.${i}`, class: "Element", object: { class: "Fixture", name: `L${i}`, addr: `9.${i}` }, props: { PosX: i * 10, Width: 50 } });
+  const s = shortForm("gma3_layouts", { layout: 1, elements: [el(1), el(2), el(3)] }) as any;
+  assert.deepEqual(expand(s.elements)[1], { class: "Element", index: 2, object: "L2", objectClass: "Fixture", objectAddr: "9.2", PosX: 20, Width: 50 });
+  assert.equal(s.addrPrefix, "1.2.<index>");
+});
+
+test("a refused call: its reasons once, equal ones merged, nothing lost", () => {
+  const errs = ['names[4] contains ".", which is removed', 'names[5] contains ".", which is removed', "fade must be >= 0"];
+  const full = { operation: "edit_cues", outcome: "failed", summary: `edit_cues was not attempted: ${errs.join("; ")}`, validationErrors: errs };
+  assert.deepEqual(read(shortenResult("gma3_edit_cues", result(full, true))), { operation: "edit_cues", outcome: "failed", summary: 'edit_cues was not attempted: names[4], names[5]: contains ".", which is removed; fade must be >= 0' });
+  const other = { ...full, summary: "something else" };
+  assert.deepEqual(read(shortenResult("gma3_edit_cues", result(other, true))), other);
+});

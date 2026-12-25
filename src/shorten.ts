@@ -400,6 +400,127 @@ function saveShow(r: Json): Json {
   return out;
 }
 
+/** Checked references in one line when every one exists; lines the check could not read are named. */
+function storeMacro(r: Json): Json {
+  if (!cleanWrite(r)) return r;
+  const out = write(r);
+  const refs = r.references;
+  const fine = (l: unknown): boolean => isObject(l) && Array.isArray(l.refs) && l.refs.every((x) => isObject(x) && x.status === "exists") && Array.isArray(l.skipped) && l.skipped.length === 0;
+  if (Array.isArray(refs) && refs.length && refs.every(isObject)) {
+    const raw = (refs as Json[]).filter((l) => fine(l) && l.raw === true).map((l) => Number(l.line));
+    // A line with a reference that is missing or was left out of the check stays as it is.
+    const open = refs.filter((l) => !fine(l));
+    out.references = { checked: open.length ? "all exist, apart from the lines listed" : "all exist", ...(raw.length ? { rawLines: compressRanges(raw) } : {}), ...(open.length ? { lines: open } : {}) };
+  }
+  return out;
+}
+
+/** "cook: <cue part> line 1: text" for many cue parts as one line per text. */
+function mergeCookWarnings(warnings: unknown[]): unknown[] {
+  const groups = new Map<string, string[]>();
+  for (const w of warnings) {
+    const m = typeof w === "string" ? w.match(/^cook: Sequence \d+ Cue ([\d.]+)(?: Part (\d+))?(?: line (\d+))?: ([\s\S]*)$/) : null;
+    const key = m ? `c${m[4]}` : `p${text(w)}`;
+    groups.set(key, [...(groups.get(key) ?? []), m ? `${m[1]}${m[2] && m[2] !== "0" ? ` part ${m[2]}` : ""}${m[3] ? ` line ${m[3]}` : ""}` : ""]);
+  }
+  return [...groups].map(([key, where]) => (key[0] === "p" ? JSON.parse(key.slice(1)) : `cook: ${key.slice(1)} (cue ${where.join(", ")})`));
+}
+
+/** Clean recipe cues: one short line per cue part, the cook in one line. */
+function storeRecipeCues(r: Json): Json {
+  const cook = r.cook;
+  const cooked = cook === undefined || (Array.isArray(cook) && cook.every((c) => isObject(c) && c.outcome === "succeeded" && c.verification === "matched"));
+  if (!cleanWrite(r) || !cooked) return r;
+  const out = write(r);
+  if (Array.isArray(r.items)) {
+    out.items = r.items.map((i) => {
+      const item = i as Json;
+      const m = typeof item.summary === "string" ? item.summary.match(/: (\d+) line\(s\) (written in place of|appended after) (\d+); \d+ line\(s\) read back, matched\.$/) : null;
+      return m ? `${String(item.target).replace(/^Sequence \d+ /, "").replace(/ Part 0$/, "")}: ${m[1]} line(s) ${m[2]} ${m[3]}` : item;
+    });
+  }
+  if (isObject(out.target)) out.target = without(out.target, "cues");
+  if (Array.isArray(cook)) out.cook = `${cook.length} cue part(s), all succeeded and matched`;
+  if (Array.isArray(out.warnings)) out.warnings = mergeCookWarnings(out.warnings);
+  return out;
+}
+
+/** Clean cue edits: the cues and their names; what was written is what was asked for. */
+function editCues(r: Json): Json {
+  const cues = r.cues;
+  const fine = (c: unknown): boolean => isObject(c) && c.status === "stored" && c.error === undefined && isObject(c.verification) && c.verification.status === "matched";
+  if (!cleanWrite(r) || !Array.isArray(cues) || !cues.every(fine)) return r;
+  const out = write(r);
+  out.cues = (cues as Json[]).map((c) => without(c, "status", "verification"));
+  if (isObject(r.target)) out.target = without(r.target, "cues");
+  const checked = [...new Set((cues as Json[]).map((c) => String((c.verification as Json).checked ?? "").replace(/^cue [\d.]+: /, "")))];
+  out.verification = { status: "matched", checked: `per cue: ${checked.join(" | ")}` };
+  return out;
+}
+
+/** A clean build: per track the number of events and the first and last; every event was read back as asked. */
+function buildTimecode(r: Json): Json {
+  if (!cleanWrite(r) || !Array.isArray(r.plan) || !isObject(r.show)) return r;
+  const show = r.show;
+  const out = without(write(r), "rounding", "show");
+  out.plan = r.plan.map((tr) => {
+    if (!isObject(tr) || !Array.isArray(tr.events) || tr.events.length < 3) return tr;
+    return { ...tr, events: tr.events.length, first: tr.events[0], last: tr.events[tr.events.length - 1] };
+  });
+  out.show = {
+    name: show.name,
+    durationSeconds: show.durationSeconds,
+    eventCount: show.eventCount,
+    ...(Array.isArray(show.problems) && show.problems.length ? { problems: show.problems } : {}),
+  };
+  return out;
+}
+
+/** The scanned fixtures as ranges when the scan was complete; an incomplete one is kept whole. */
+function programmer(r: Json): Json {
+  const out = without(r, "tool", "note", "notes");
+  const c = r.coverage;
+  const scanned = r.scannedFixtures;
+  if (!isObject(c) || c.complete !== true || r.fixturesTruncated === true || !Array.isArray(scanned) || !scanned.every(isObject)) return out;
+  const ids = (scanned as Json[]).map((f) => f.fid).filter((x) => /^\d/.test(String(x ?? "")));
+  if (scanned.length && !ids.length) return out;
+  out.scannedFixtures = `${fixtureRanges(ids)}${ids.length < scanned.length ? ` and ${scanned.length - ids.length} without a fixture ID` : ""}`;
+  return out;
+}
+
+/** A layout's elements as flat rows, so that what they share is listed once. */
+function layouts(r: Json): Json {
+  if (!Array.isArray(r.elements)) return r;
+  const rows = r.elements.map((e) => {
+    if (!isObject(e)) return e;
+    const { object, props, ...rest } = e;
+    if (!isObject(props) || Object.keys(props).some((k) => k in rest || /^object(Class|Addr)?$/.test(k))) return e;
+    if (object !== undefined && !(isObject(object) && Object.keys(object).every((k) => k === "class" || k === "name" || k === "addr"))) return e;
+    return { ...rest, ...(isObject(object) ? { object: object.name ?? null, objectClass: object.class ?? null, objectAddr: object.addr ?? null } : {}), ...props };
+  });
+  const { prefix, items } = commonAddress(rows);
+  return { ...without(r, "elements"), ...(prefix ? { addrPrefix: prefix } : {}), elements: items };
+}
+
+/**
+ * A refused call says its reasons twice (summary and validationErrors), and the same reason once per list entry.
+ * Kept once, equal reasons merged: "names[4], names[5]: contains ...". Nothing is dropped.
+ */
+function refusal(r: Json): Json {
+  const errors = r.validationErrors;
+  if (!Array.isArray(errors) || !errors.length || !errors.every((e) => typeof e === "string") || typeof r.summary !== "string") return r;
+  const joined = (errors as string[]).join("; ");
+  if (!r.summary.endsWith(joined)) return r;
+  const groups = new Map<string, string[]>();
+  for (const e of errors as string[]) {
+    const m = e.match(/^(\w+(?:\[\d+\][\w.]*)+):? ([\s\S]*)$/);
+    const key = m ? `f${m[2]}` : `p${e}`;
+    groups.set(key, [...(groups.get(key) ?? []), m ? m[1] : ""]);
+  }
+  const merged = [...groups].map(([key, at]) => (key[0] === "p" ? key.slice(1) : `${at.join(", ")}: ${key.slice(1)}`));
+  return { ...without(r, "validationErrors"), summary: `${r.summary.slice(0, r.summary.length - joined.length)}${merged.join("; ")}` };
+}
+
 // ---------------------------------------------------------------------------
 // Which tool gets which form
 // ---------------------------------------------------------------------------
@@ -439,8 +560,14 @@ export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
   gma3_save_show: { first: saveShow },
   gma3_fixture_attributes: { first: (r) => without(r, "tool") },
   // Metres: 5 decimals keep a pose exact enough to write it back (the console's own read-back check is 0.1 mm).
-  gma3_fixture_positions: { first: (r) => without(r, "axes"), decimals: 5 },
-  gma3_programmer: { first: (r) => without(r, "tool", "note") },
+  gma3_fixture_positions: { first: (r) => without(r, "axes", ...(allSucceeded(r.steps) ? ["steps"] : [])), decimals: 5 },
+  gma3_programmer: { first: programmer },
+  gma3_store_macro: { first: storeMacro },
+  gma3_store_recipe_cues: { first: storeRecipeCues },
+  gma3_edit_cues: { first: editCues },
+  gma3_build_timecode: { first: buildTimecode },
+  gma3_stored_values: { group: false },
+  gma3_layouts: { first: layouts, decimals: 5 },
   gma3_preset_usage: { first: (r) => without(r, "tool") },
 };
 
@@ -451,15 +578,18 @@ export function shortForm(tool: string, result: Json): unknown {
   return condense(shape.first ? shape.first(result) : result, { group: shape.group !== false, decimals: shape.decimals });
 }
 
-/** A tool result in its short form. Errors, plain text and whatever does not get shorter are returned unchanged. */
+/**
+ * A tool result in its short form. Plain text and whatever does not get shorter are returned unchanged; an error keeps
+ * everything it says (only a refused call's repeated reasons are merged).
+ */
 export function shortenResult(tool: string, result: ToolResult): ToolResult {
-  if (!SHORT_FORMS[tool] || result?.isError || !Array.isArray(result?.content) || result.content.length !== 1) return result;
+  if (!SHORT_FORMS[tool] || !Array.isArray(result?.content) || result.content.length !== 1) return result;
   const full = result.content[0]?.text;
   if (typeof full !== "string" || !full.startsWith("{")) return result;
   try {
     const parsed: unknown = JSON.parse(full);
     if (!isObject(parsed)) return result;
-    const short = text(shortForm(tool, parsed));
+    const short = text(result.isError ? refusal(parsed) : shortForm(tool, parsed));
     return short.length < full.length ? { ...result, content: [{ type: "text", text: short }] } : result;
   } catch {
     return result;

@@ -988,6 +988,37 @@ test("SU-14 edit_cues: a switch to Go reports the trigger times it wipes; keep_t
   }
 });
 
+test("edit_cues edits: each cue its own fade, name and command, the call's timing for the rest", async () => {
+  const { h, c } = await setup();
+  try {
+    for (const n of [1, 2, 2.5, 3]) c.addCue(22, n);
+    const r = await h.callJson("gma3_edit_cues", { sequence: 22, fade: 1, edits: [{ cue: 2.5, fade: 3.5, name: "Verse" }, { cue: 1, delay: 0.5 }, { cue: "3", fade: 0, command: "Go+ Macro 1" }] });
+    assert.equal(r.isError, false, JSON.stringify(r.result).slice(0, 2000));
+    assert.equal(r.result.verification.status, "matched");
+    const of = (n: number) => c.cue(22, n)!;
+    assert.deepEqual([1, 2, 2.5, 3].map((n) => of(n).part0.CueInFade), ["1.00", "0.00", "3.50", "0.00"], "cue 2 is not listed and stays");
+    assert.equal(of(1).part0.CueInDelay, "0.50");
+    assert.equal(of(2.5).name, "Verse");
+    assert.equal(of(3).part0.Command, "Go+ Macro 1");
+    for (const [args, re] of [
+      [{ edits: [{ cue: 1 }] }, /nothing to change on cue 1/],
+      [{ edits: [{ cue: 1, fade: 1 }, { cue: "1.0", fade: 2 }] }, /listed more than once/],
+      [{ edits: [{ cue: 1, fade: 1 }], all: true }, /exactly one of cues/],
+      [{ edits: [{ cue: 1, fade: 1 }], names: ["a"] }, /inside each entry/],
+      [{ edits: [{ cue: 1, trigger: "time" }] }, /trigger is not a field/],
+      [{ edits: [{ cue: 1, fade: -1 }] }, /edits\[0\]\.fade/],
+    ] as const) {
+      const bad = await h.callJson("gma3_edit_cues", { sequence: 22, ...args });
+      assert.match(bad.result.validationErrors.join(" "), re);
+    }
+    const missing = await h.callJson("gma3_edit_cues", { sequence: 22, edits: [{ cue: 1, fade: 9 }, { cue: 7, fade: 1 }] });
+    assert.match(errors(missing), /cue\(s\) 7 do not exist/);
+    assert.equal(of(1).part0.CueInFade, "1.00", "nothing was sent");
+  } finally {
+    await h.close();
+  }
+});
+
 test("SU-14 edit_cues: one command per cue, read back; a count that differs is refused", async () => {
   const { h, c } = await setup();
   try {

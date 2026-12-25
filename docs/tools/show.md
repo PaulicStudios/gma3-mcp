@@ -37,6 +37,7 @@ UTC) and `localTime` (the console's wall clock). It includes the open dialog, if
 | --- | --- |
 | `name` | Show name without `.show` (it is dropped if given). Default: the current show. 1-32 characters (outside ASCII, 32 bytes in UTF-8), no quotes, slashes, `\ : * ? < > |` or control characters, no leading or trailing spaces |
 | `overwrite` | Replace another show's existing file with this name (default false: refuse) |
+| `backup` | `true` or a short label: after the save, keep a dated copy of the file ([below](#backup-copy)) |
 | `timeout_ms` | How long to wait for the save (2000-120000, default 20000) |
 | `exclusive` | Required: the file is written and the current show name may change |
 
@@ -79,6 +80,16 @@ Verification:
   could not be observed, or nothing within the timeout.
 
 A new name makes it the current show. The result warns that later saves without a name write the new file.
+
+### Backup copy
+
+With `backup`, a `matched` save is followed by a copy of exactly the file it wrote:
+`<show> <YYYY-MM-DD HH-MM-SS> <label>.show`, in `GMA3_BACKUP_DIR` or, when that is not set, in the folder `backups` inside
+the console's shows folder. The console is not involved (SaveShow under another name would change its current show), so the
+console has to run on the computer of this server: the file found there must have the size and time the console
+reported. An existing file is never replaced, and the copy is compared with the original (SHA-256). When the copy cannot
+be made, the save stands, the result is `partial` and the summary says that there is no copy. To go back, put the copy into
+the shows folder under a name of at most 32 characters and load it. Copies are never deleted by the server.
 
 ### After-save hook
 

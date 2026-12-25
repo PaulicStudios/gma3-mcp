@@ -50,6 +50,7 @@ import { registerTempoSyncTools, resyncPlayback, RESYNC_NOTE } from "./tools/tem
 import { annotatePlayback, readTargetState, registerLiveStateTools, stateAfterFrame } from "./tools/livestate.js";
 import { registerPoolUsageTools, shapeListing } from "./tools/poolusage.js";
 import { registerAnalysisTools } from "./tools/analysis.js";
+import { registerStoredValueTools } from "./tools/storedvaluetable.js";
 import { registerPoolObjectTools } from "./tools/poolobjects.js";
 import { registerBitmapTools } from "./tools/bitmaps.js";
 import { registerLayoutTools } from "./tools/layouts.js";
@@ -786,6 +787,7 @@ registerTagTools(server, toolContext);
 registerTempoSyncTools(server, toolContext);
 registerPoolUsageTools(server, toolContext);
 registerAnalysisTools(server, toolContext);
+registerStoredValueTools(server, toolContext);
 registerPoolObjectTools(server, toolContext);
 registerBitmapTools(server, toolContext);
 registerLayoutTools(server, toolContext);

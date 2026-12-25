@@ -71,8 +71,16 @@ Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
 | `mode` | Requires | Does |
 | --- | --- | --- |
 | `create` | the show does not exist | `Store Timecode N /NoConfirmation`, then the group |
-| `replace` | the show exists, is not playing or locked | `Delete Timecode N.G /NoConfirmation` for every group (last first), then the group; the show's name and settings are kept |
+| `replace` | the show exists, is not playing or locked | `Delete Timecode N.G /NoConfirmation` for every group (last first), then the group; the show's name and settings are kept, and its sound tracks and length are put back (below) |
 | `append` | the same | a new track group after the existing ones, which are verified unchanged |
+
+**Sound.** `sound: N` adds a track with Sound N after the sequence tracks (`Assign Sound N At Timecode T.G.K`), playing from
+the start of the show; `duration` (a time like `at`) sets the length of the show, which otherwise ends at its last event.
+`replace` deletes the track groups, so without `sound` it reads the show's sound tracks first and adds them again, with
+the length the show had. It refuses, before anything is sent, when a sound track starts later, has an offset, is cut into
+several time ranges, or when a target could not be read: give `sound` then. `sound: false` leaves sound out (the result
+warns). The read-back checks the sound, the offset and speed factor of a kept track, and the length. Assigning a sound and
+setting the length were done by hand on a console (onPC 2.5.1); the tool's own calls are **not verified on a console yet**.
 
 - `tracks: [{sequence, events: [{at, action, cue?}]}]`. Each `action` maps to a token:
 
