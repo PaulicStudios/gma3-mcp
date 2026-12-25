@@ -77,8 +77,11 @@ Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
 **Sound.** `sound: N` adds a track with Sound N after the sequence tracks (`Assign Sound N At Timecode T.G.K`), playing from
 the start of the show; `duration` (a time like `at`) sets the length of the show, which otherwise ends at its last event.
 `replace` deletes the track groups, so without `sound` it reads the show's sound tracks first and adds them again, with
-the length the show had. It refuses, before anything is sent, when a sound track starts later, has an offset, is cut into
-several time ranges, or when a target could not be read: give `sound` then. `sound: false` leaves sound out (the result
+the length the show had. It refuses, before anything is sent, when a sound track starts later, has an offset or a speed
+factor, is cut into several time ranges, or when one of these, a target or the length could not be read: give `sound` and
+`duration` then. A length longer than the last event is also kept without a sound track and with another `sound`. What a
+kept track had besides (its name, Play, Rec, the length of its time range) is compared and named in `warnings`. When a
+step fails after the old groups were deleted, the result says which sounds are not back (`lost`). `sound: false` leaves sound out (the result
 warns). The read-back checks the sound, the offset and speed factor of a kept track, and the length. Assigning a sound and
 setting the length were done by hand on a console (onPC 2.5.1); the tool's own calls are **not verified on a console yet**.
 

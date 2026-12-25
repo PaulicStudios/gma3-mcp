@@ -118,6 +118,10 @@ class Console {
   programmer: Record<string, unknown> = { environment: "Normal", total: 0, rows: [], coverage: { complete: true } };
   /** A Store that answers OK and creates only the first cue. */
   storeFirstOnly = false;
+  /** A Store that takes more than an empty programmer. */
+  storePutsValues = false;
+  programmerArgs: any;
+  preferences: Record<string, unknown> = { StoreSource: "Programmer", ChannelFilter: "Active", StoreLook: "No" };
   /** How the console reads a cue's note back (a console that changed it). */
   noteRead?: (note: string) => string;
 
@@ -217,7 +221,9 @@ class Console {
         })),
       };
     });
-    h.fake.on("programmer", () => this.programmer);
+    h.fake.on("programmer", (args) => (this.programmerArgs = args, this.programmer));
+    h.fake.on("preset.context", () => ({ preferencesReadable: true, preferences: this.preferences }));
+    h.fake.on("cueContents", (args) => ({ ref: args.ref, cue: { name: null }, parts: [{ part: 0, ownDataPresent: (this.targets.get(`${args.ref} Part 0`)?.rows.length ?? 0) > 0 }] }));
     h.fake.on("group.read", (args) => {
       const n = Number(String(args.ref).replace("Group ", ""));
       const g = this.groups.get(n);
@@ -311,7 +317,10 @@ class Console {
         return { feedback: "OK" };
       }
       if ((m = c.match(/^Store Sequence (\d+) Cue ([\d. +]+) \/NoConfirmation$/))) {
-        for (const no of m[2].split(" + ").slice(0, this.storeFirstOnly ? 1 : undefined)) this.cue(Number(m[1]), Number(no));
+        for (const no of m[2].split(" + ").slice(0, this.storeFirstOnly ? 1 : undefined)) {
+          const t = this.cue(Number(m[1]), Number(no));
+          if (this.storePutsValues) t.rows.push({ fixture: "401", attribute: "Dimmer", value: 100 } as any);
+        }
         return { feedback: "OK" };
       }
       if ((m = c.match(/^Cook (.+) (\/\w+)$/))) {
@@ -748,6 +757,29 @@ test("create_missing: refused while the programmer is not known to be empty, or 
   assert.equal(half.isError, true);
   assert.match(half.result.summary, /no recipe line was written.*cue 2 is not there/);
   assert.equal(con.commands.length, 1);
+});
+
+test("create_missing: refused when a store would take more than the programmer; a new cue with values stops the call; failed lines leave a partial result", async () => {
+  const cues = [{ cue: 1, lines: [line(908, "4.4")] }, { cue: 2, lines: [line(908, "4.4")] }];
+  const fine = con.preferences;
+  for (const [change, re] of [[{ StoreSource: "Output" }, /StoreSource is "Output"/], [{ ChannelFilter: "All" }, /ChannelFilter is "All"/], [{ StoreLook: "Yes" }, /StoreLook is "Yes"/]] as const) {
+    con.preferences = { ...fine, ...change };
+    const r = await store({ mode: "append", cues, create_missing: true });
+    assert.match(stepError(r.result, "check_store_preferences"), re);
+    assert.match(r.result.summary, /nothing was sent: the store preference/);
+  }
+  con.preferences = fine;
+  assert.deepEqual(con.commands, []);
+  assert.equal(con.programmerArgs!.maxChannels, 50000);
+  con.storePutsValues = true;
+  const full = await store({ mode: "append", cues, create_missing: true });
+  assert.equal(full.isError, true);
+  assert.match(full.result.summary, /cue 1 is not empty: the store put 1 value\(s\) into it/);
+  con.storePutsValues = false;
+  con.reject = /^Assign /;
+  const failed = await store({ mode: "append", cues: cues.map((c) => ({ ...c, cue: c.cue + 10 })), create_missing: true });
+  assert.equal(failed.result.outcome, "partial");
+  assert.match(failed.result.summary, /^2 new cue\(s\) created \(11, 12\)\. /);
 });
 
 test("append adds after the existing lines and checks they are unchanged", async () => {

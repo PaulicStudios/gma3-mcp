@@ -457,7 +457,7 @@ async function waitFor(bridge: Gma3Bridge, n: number, t: number, ok: (r: Timecod
 /** A sound track of the built group: the sound, and (kept from a replaced show) how its time range read before. */
 export interface SoundTrack {
   sound: number;
-  kept?: { offset?: string; speedFactor?: string };
+  kept?: { offset?: string; speedFactor?: string; name?: string; duration?: string; play?: string; rec?: string };
 }
 
 /** Seconds as the Duration property takes them: "17m23.2", "1h02m03.5". */
@@ -471,7 +471,8 @@ export function durationText(seconds: number): string {
 
 /**
  * The sound tracks of a show that is about to be replaced, and why they could not be put back as they are. A sound
- * that starts later than the show, or that is cut into several time ranges, is not rebuilt by this tool.
+ * that starts later than the show, has an offset or another speed, or is cut into several time ranges is not rebuilt by
+ * this tool; a field that could not be read counts as one that is set.
  */
 export function soundTracksOf(r: TimecodeRead): { tracks: SoundTrack[]; problems: string[] } {
   const tracks: SoundTrack[] = [];
@@ -483,9 +484,15 @@ export function soundTracksOf(r: TimecodeRead): { tracks: SoundTrack[]; problems
     const no = tr.target.no;
     if (typeof no !== "number" || !Number.isInteger(no) || no < 1) problems.push(`the number of the sound on ${at} could not be read`);
     else if (ranges.length !== 1) problems.push(`${at} has ${ranges.length} time ranges`);
-    else if ((ranges[0].rawStart ?? 0) !== 0) problems.push(`${at} starts at ${formatTime(ranges[0].rawStart!)}`);
-    else if ((displaySeconds(ranges[0].offset) ?? 0) !== 0) problems.push(`${at} has an offset of ${ranges[0].offset}`);
-    else tracks.push({ sound: no, kept: { offset: ranges[0].offset, speedFactor: ranges[0].speedFactor } });
+    else {
+      const { rawStart, offset, speedFactor, duration } = ranges[0];
+      const unread = [typeof rawStart !== "number" ? "start" : "", displaySeconds(offset) === null || displaySeconds(offset) === undefined ? "offset" : "", !/^\s*\d+(\.\d+)?\s*$/.test(String(speedFactor ?? "")) ? "speed factor" : ""].filter(Boolean);
+      if (unread.length) problems.push(`the ${unread.join(", ")} of ${at} could not be read`);
+      else if (rawStart !== 0) problems.push(`${at} starts at ${formatTime(rawStart!)}`);
+      else if (displaySeconds(offset) !== 0) problems.push(`${at} has an offset of ${offset}`);
+      else if (Number(speedFactor) !== 1) problems.push(`${at} plays at speed factor ${speedFactor}`);
+      else tracks.push({ sound: no, kept: { offset, speedFactor, name: tr.name, duration, play: tr.play, rec: tr.rec } });
+    }
   }
   return { tracks, problems };
 }
@@ -559,6 +566,7 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
               if (b.readErrors) return asRead({ name: "read_timecode", status: "failed", error: `${b.readErrors} target(s) or child list(s) of ${ref} could not be read, so a sound track cannot be ruled out; replace would remove it. Give sound (its number, or false for none)` });
               const kept = soundTracksOf(b);
               if (kept.problems.length) return asRead({ name: "read_timecode", status: "failed", error: `${kept.problems.join("; ")}: replace cannot put it back as it is; nothing was sent. Give sound (its number: attached from the start of the show; or false to leave it out)` });
+              if (kept.tracks.length && !duration && typeof b.settings.RawDuration !== "number") return asRead({ name: "read_timecode", status: "failed", error: `the length of ${ref} could not be read, so replace could not keep it; nothing was sent. Give duration (the length of the song)` });
               sounds.push(...kept.tracks);
             }
           }
@@ -594,11 +602,18 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
     const b = before as TimecodeRead | null;
     const base = mode === "append" ? b!.groups.length : 0;
     const group = base + 1;
-    // Without a duration a show ends at its last event: a replaced show with sound keeps the length it had.
+    // Without a duration a show ends at its last event. A replaced show keeps a length of its own (longer than its last
+    // event) unless its sound is taken out; a length that only followed the old events follows the new ones.
     const oldRaw = typeof b?.settings.RawDuration === "number" ? b.settings.RawDuration : 0;
-    const wantDuration = duration?.raw ?? (mode === "replace" && sounds.some((x) => x.kept) && oldRaw > lastRaw ? oldRaw : undefined);
+    const oldLast = Math.max(0, ...(b?.events ?? []).map((e) => e.raw ?? 0));
+    const ownLength = mode === "replace" && fromRaw(oldRaw) - fromRaw(oldLast) > 0.01;
+    const keepLength = !duration && ownLength && sound !== false && oldRaw > lastRaw;
+    const wantDuration = duration?.raw ?? (keepLength ? oldRaw : undefined);
+    if (wantDuration !== undefined) extra.duration = { seconds: fromRaw(wantDuration), time: formatTime(wantDuration, fps), ...(keepLength ? { kept: true } : {}) };
+    if (!duration && ownLength && sound === false) warnings.push(`the show was ${formatTime(oldRaw, fps)} long; without its sound and without a duration it ends at its last event`);
+    if (mode === "replace" && !duration && typeof b?.settings.RawDuration !== "number") warnings.push(`the length of ${ref} could not be read; without a duration it ends at its last event`);
     if (duration && duration.raw < lastRaw) warnings.push(`the duration ${formatTime(duration.raw, fps)} is before the last event at ${formatTime(lastRaw, fps)}`);
-    if (typeof sound === "number" && !duration) warnings.push("no duration given: the show may end at its last event, before the sound does; give duration (the length of the song)");
+    if (typeof sound === "number" && wantDuration === undefined) warnings.push("no duration given: the show may end at its last event, before the sound does; give duration (the length of the song)");
     if (mode === "replace" && sound === false && b!.tracks.some((tr) => tr.target?.class === "Sound")) warnings.push("the sound track the show had is removed (sound: false)");
     if (preview) return buildResult({ operation: op, target, steps: inspect.steps, warnings, summary: `Preview only; nothing was sent. ${mode} ${ref}: track group ${group} with ${ordered.length} track(s)${sounds.length ? ` and ${sounds.length} sound track(s)` : ""}; the show is never played or recorded.`, extra: { ...extra, preview: true } });
 
@@ -647,7 +662,17 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
     }
 
     // After the events: they move the end of the show.
-    if (ok && wantDuration !== undefined) ok = push(await commandStep(bridge, "duration", `Set ${ref} Property "Duration" "${durationText(fromRaw(wantDuration))}"`, t));
+    if (ok && wantDuration !== undefined) {
+      // The console moves the end to the last event a frame later (probe SB-08): set after that, and read after it could move again.
+      await sleep(100);
+      ok = push(await commandStep(bridge, "duration", `Set ${ref} Property "Duration" "${durationText(fromRaw(wantDuration))}"`, t));
+      if (ok && raw.verify !== false) await sleep(150);
+    }
+    const lost = steps.some((s) => s.name.startsWith("remove_group_")) ? sounds.filter((x, i) => x.kept && !steps.some((s) => s.name === `sound_${ordered.length + i + 1}` && s.status === "succeeded")) : [];
+    if (lost.length) {
+      warnings.push(`the sound track(s) the show had are NOT back: ${lost.map((x) => `Sound ${x.sound}`).join(", ")} (length ${formatTime(oldRaw, fps)}); build again with sound and duration`);
+      extra.sounds = (extra.sounds as Array<Record<string, unknown>>).map((x, i) => (lost.includes(sounds[i]) ? { track: x.track, sound: x.sound, lost: true } : x));
+    }
 
     let verification: Verification = notRequested();
     let after: TimecodeRead | null = null;
@@ -656,6 +681,7 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
         after = await readTimecode(bridge, n, t);
         steps.push(asRead({ name: "read_back", status: "succeeded", op: "timecode.read" }));
         const problems = after ? compareShow(after, b, mode, group, ordered, sounds) : [`${ref} does not exist after the build`];
+        if (after) warnings.push(...keptDifferences(after, group, ordered.length, sounds));
         if (name !== undefined && after && after.settings.Name !== name) problems.push(`the show is named ${JSON.stringify(after.settings.Name)}`);
         if (wantDuration !== undefined && after) {
           const got = after.settings.RawDuration;
@@ -677,6 +703,18 @@ function sameTimeAcrossTracks(tracks: TrackSpec[]): string[] {
   const at = new Map<number, Set<number>>();
   tracks.forEach((tr, i) => tr.events.forEach((e) => at.set(e.raw, (at.get(e.raw) ?? new Set()).add(i))));
   return [...at].filter(([, s]) => s.size > 1).map(([raw, s]) => `${formatTime(raw)} on tracks ${[...s].map((i) => i + 1).join(", ")}`);
+}
+
+/** What a kept sound track read before and reads otherwise now, apart from what compareShow checks: said, not restored. */
+function keptDifferences(after: TimecodeRead, group: number, before: number, sounds: SoundTrack[]): string[] {
+  return sounds.flatMap((x, i) => {
+    const n = before + i + 1;
+    const tr = after.tracks.find((y) => y.group === group && y.track === n);
+    const range = after.ranges.find((y) => y.group === group && y.track === n);
+    const now: Record<string, string | undefined> = { name: tr?.name, play: tr?.play, rec: tr?.rec, duration: range?.duration };
+    const diff = (["name", "play", "rec", "duration"] as const).filter((k) => x.kept?.[k] !== undefined && x.kept[k] !== now[k]);
+    return diff.length ? [`sound track ${n} was built new and differs from before: ${diff.map((k) => `${k === "duration" ? "length of its time range" : k} ${JSON.stringify(now[k] ?? null)}, was ${JSON.stringify(x.kept![k])}`).join("; ")}`] : [];
+  });
 }
 
 /** The built group against the request; earlier groups against the read before (append). */

@@ -10,7 +10,7 @@
  */
 import { createHash } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { copyFile, mkdir, stat } from "node:fs/promises";
+import { copyFile, mkdir, stat, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { ValidationError } from "./validate.js";
 
@@ -68,9 +68,15 @@ export async function backupShow(src: BackupSource, show: string, label: string 
   try {
     await copyFile(from, to, constants.COPYFILE_EXCL);
   } catch (err) {
-    throw new Error((err as NodeJS.ErrnoException).code === "EEXIST" ? `${to} already exists; nothing was replaced` : (err as Error).message);
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`${to} already exists; nothing was replaced`);
+    // No file of that name was there, so what is there now is this call's unfinished copy.
+    await rm(to, { force: true }).catch(() => {});
+    throw err;
   }
   const [a, b, copy] = await Promise.all([sha256(from), sha256(to), stat(to)]);
-  if (a !== b) throw new Error(`${to} differs from the original after copying; do not rely on it`);
+  if (a !== b) {
+    await rm(to, { force: true }).catch(() => {});
+    throw new Error("the copy differed from the original (was the file still being written?) and was removed");
+  }
   return { path: to, size: copy.size };
 }

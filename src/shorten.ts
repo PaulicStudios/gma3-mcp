@@ -391,6 +391,118 @@ function write(r: Json): Json {
   return out;
 }
 
+/** Said by every programmer tool on every call, and in its description. */
+const SERIALISED = "Commands are serialised against other mutations from this MCP server only;";
+/** A step that says something of its own: a lost reply that was settled, something not verified, why it was skipped. */
+const SPEAKS = /"(?:note|reason|replyLost|unclearFeedback|confirmedBy\w*|setErrors|sendErrors)":(?!0\b|\[\]|null|false)|unverified/;
+
+/**
+ * Any other write. The fixed warning goes, and when everything succeeded and was read back: the steps that only say so,
+ * what was expected (the read-back matched it), and the read-back where the result has it under another name.
+ */
+function operation(...drop: string[]): (r: Json) => Json {
+  return (r) => {
+    const out: Json = { ...r };
+    if (Array.isArray(r.warnings)) {
+      const kept = r.warnings.filter((w) => !(typeof w === "string" && w.startsWith(SERIALISED)));
+      if (kept.length) out.warnings = kept;
+      else delete out.warnings;
+    }
+    if (!cleanWrite(r)) return out;
+    const speaking = Array.isArray(r.steps) ? r.steps.filter((s) => SPEAKS.test(text(s))) : [];
+    const short = without(write(out), ...drop);
+    if (speaking.length) short.steps = speaking;
+    const { expected, actual, ...check } = r.verification as Json;
+    const elsewhere = [r.resulting, r.after, r.fixtures].some((x) => x !== undefined && text(x) === text(actual));
+    short.verification = { ...check, ...(actual !== undefined && !elsewhere ? { actual } : actual === undefined && expected !== undefined ? { expected } : {}) };
+    return short;
+  };
+}
+
+/** `verification` without the read-back values, for results that list them per fixture. */
+const noActual = (r: Json): Json => (isObject(r.verification) ? { ...r, verification: without(r.verification, "actual", "expected") } : r);
+
+/** Clean cues built from looks: what was checked per cue is said once. */
+function storeCues(r: Json): Json {
+  const out = operation("valueCheck")(r);
+  const cues = r.cues;
+  if (!cleanWrite(r) || !Array.isArray(cues) || !cues.every((c) => isObject(c) && c.status === "stored" && c.error === undefined && isObject(c.verification) && c.verification.status === "matched")) return out;
+  out.cues = (cues as Json[]).map((c) => without(c, "status", "verification"));
+  const checked = [...new Set((cues as Json[]).map((c) => String((c.verification as Json).checked ?? "").replaceAll(/\b([Cc]ue) [\d.]+(?=[: ;,]|$)/g, "$1 <n>")))].filter(Boolean);
+  if (checked.length) out.verification = { ...(out.verification as Json), perCue: checked.join(" | ") };
+  return out;
+}
+
+/** Placed fixtures: the pose each has now; `restore` keeps the one it had. */
+function placeFixtures(r: Json): Json {
+  const out = without(operation()(r), "axes");
+  const rows = r.fixtures;
+  if (!cleanWrite(r) || !Array.isArray(rows) || !rows.every((f) => isObject(f) && isObject(f.after))) return out;
+  out.fixtures = (rows as Json[]).map((f) => ({ fid: f.fid, name: f.name, ...without(f.after as Json, "fid", "name", "quaternion") }));
+  if (isObject(r.target)) out.target = without(r.target, "fids");
+  return noActual(out);
+}
+
+/** Moved fixtures: where each is in the world now (checked against the state before the move). */
+function patchMove(r: Json): Json {
+  const out = operation()(r);
+  if (!cleanWrite(r) || !Array.isArray(r.fixtures) || !r.fixtures.every((f) => isObject(f) && isObject(f.world))) return out;
+  out.fixtures = (r.fixtures as Json[]).map((f) => ({ ...without(f, "before", "after", "world"), ...without(f.world as Json, "quaternion") }));
+  if (isObject(r.target) && Array.isArray(r.target.fids)) out.target = { ...r.target, fids: fixtureRanges(r.target.fids) };
+  return out;
+}
+
+function patchSet(r: Json): Json {
+  const out = operation()(r);
+  if (!cleanWrite(r) || !Array.isArray(r.before) || !Array.isArray(r.after)) return out;
+  return noActual(isObject(r.target) ? { ...out, target: without(r.target, "edits") } : out);
+}
+
+function patchAdd(r: Json): Json {
+  return cleanWrite(r) && Array.isArray(r.fixtures) ? noActual(operation("check")(r)) : operation()(r);
+}
+
+/** Cooked targets with the same counts share a row: "Sequence 9 Cue 1-6, 8". */
+function cookRecipes(r: Json): Json {
+  const out = operation()(r);
+  if (!Array.isArray(r.affected)) return out;
+  const rows = r.affected.map((a) => (isObject(a) && Array.isArray(a.lines) ? { ...a, lines: a.lines.map(recipeLine) } : a));
+  out.affected = rows;
+  const groups = new Map<string, { head: string; ids: string[]; rest: Json }>();
+  for (const a of rows) {
+    const m = isObject(a) && typeof a.target === "string" ? a.target.match(/^(Sequence \d+ Cue) ([\d.]+) Part 0$/) : null;
+    if (!m) return out;
+    const rest = without(a as Json, "target");
+    const key = `${m[1]}|${text(rest)}`;
+    const g = groups.get(key);
+    if (g) g.ids.push(m[2]);
+    else groups.set(key, { head: m[1], ids: [m[2]], rest });
+  }
+  if (groups.size < rows.length) out.affected = [...groups.values()].map((g) => ({ target: `${g.head} ${fixtureRanges(g.ids)}`, ...g.rest }));
+  return out;
+}
+
+/** Functions with the same choices share one list; the fixed explanations of the locks are in the description. */
+function executorSettings(r: Json): Json {
+  const out = { ...r };
+  if (isObject(r.allowedFunctions)) {
+    const lists = new Map<string, { names: string[]; list: unknown }>();
+    for (const [k, v] of Object.entries(r.allowedFunctions)) {
+      const g = lists.get(text(v));
+      if (g) g.names.push(k);
+      else lists.set(text(v), { names: [k], list: v });
+    }
+    out.allowedFunctions = Object.fromEntries([...lists.values()].map((g) => [g.names.join(", "), g.list]));
+  }
+  if (isObject(r.protection)) out.protection = mapValues(r.protection, (p) => (isObject(p) ? without(p, "protects", "note", "property") : p));
+  return out;
+}
+
+const speedMasters = (r: Json): Json => ({ ...without(r, "note"), ...(Array.isArray(r.masters) ? { masters: r.masters.map((m) => (isObject(m) ? without(m, "capabilities", "addr", "kind") : m)) } : {}) });
+
+/** The note stays when a tag's protection could not be read, which it explains. */
+const tags = (r: Json): Json => (text(r).includes("protectUnreadable\":") ? r : without(r, "note"));
+
 /** The summary holds the file's name, size and time; the read-back repeats them. */
 function saveShow(r: Json): Json {
   if (!cleanWrite(r)) return r;
@@ -534,6 +646,9 @@ interface Shape {
   decimals?: number;
 }
 
+/** The fixed limitations of every usage scan (they are in the tool's description). */
+const USAGE_LIMITS = /^(?:searched: the stored data of every cue part|deleting a preset turns the cue values|a recipe line whose preset was deleted reads|executors are those of every page)/;
+
 export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
   gma3_status: { first: status },
   gma3_objects: { first: listing },
@@ -568,7 +683,47 @@ export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
   gma3_build_timecode: { first: buildTimecode },
   gma3_stored_values: { group: false },
   gma3_layouts: { first: layouts, decimals: 5 },
-  gma3_preset_usage: { first: (r) => without(r, "tool") },
+  // What a scan never searches is in the description; what this one did not read is in complete and coverage.
+  gma3_preset_usage: { first: (r) => ({ ...without(r, "tool", "consoleReferenceNote"), ...(Array.isArray(r.limitations) ? { limitations: r.limitations.filter((l) => !USAGE_LIMITS.test(String(l))) } : {}) }) },
+  // Other writes.
+  ...Object.fromEntries(
+    [
+      "apply_preset", "assign_cell_layout", "assign_tag", "assign_to_executor", "build_bitmap", "build_phaser", "clear_programmer", "configure_executor", "configure_matricks", "configure_sequence",
+      "configure_speed_master", "configure_tag", "configure_tempo_sync", "delete_cue", "delete_tag", "edit_macro_line", "edit_phaser_recipe", "goto_cue", "image_add", "label_executor", "patch_batch",
+      "patch_import", "patch_library_add", "patch_remove", "patch_remove_type", "patch_retype", "patch_stages", "phaser_release", "release_attributes", "select", "set_appearance", "set_attribute",
+      "set_attributes", "set_color", "set_cue_timing", "set_cue_trigger", "set_position", "speed_master_action", "store_agenda", "store_cue", "store_cue_part", "store_filter", "store_layout", "store_tag",
+    ].map((n) => [`gma3_${n}`, { first: operation() }]),
+  ),
+  gma3_store_cues: { first: storeCues },
+  gma3_build_chase: { first: storeCues },
+  // A variable's value is data: not rounded.
+  gma3_set_variable: { first: operation(), decimals: 12 },
+  gma3_configure_dmx_output: { first: operation("plan") },
+  gma3_layout_cells: { first: operation(), decimals: 5 },
+  gma3_place_fixtures: { first: placeFixtures, decimals: 5 },
+  gma3_patch_move: { first: patchMove, decimals: 5 },
+  gma3_patch_set: { first: patchSet },
+  gma3_patch_add: { first: patchAdd },
+  gma3_cook_recipes: { first: cookRecipes },
+  // Other reads: tables, and the fixed notes their descriptions hold.
+  gma3_executor_settings: { first: executorSettings },
+  gma3_speed_masters: { first: speedMasters },
+  gma3_tags: { first: tags },
+  gma3_feedback: { first: (r) => without(r, "note") },
+  gma3_variables: { first: (r) => without(r, "note"), decimals: 12 },
+  gma3_network_output: { first: (r) => without(r, "tool", "notes") },
+  gma3_tracking_leaks: { first: (r) => without(r, "tool", "heuristic") },
+  gma3_cue_diff: { first: (r) => without(r, "tool") },
+  gma3_dmx: { first: (r) => without(r, "tool") },
+  gma3_dmx_output: { first: (r) => without(r, "tool") },
+  gma3_observe_values: { first: (r) => without(r, "tool") },
+  gma3_observe_tempo: { first: (r) => without(r, "tool") },
+  gma3_show_files: { first: (r) => without(r, "tool") },
+  gma3_timecodes: { decimals: 5 },
+  gma3_timecode_transport: { first: operation(), decimals: 5 },
+  gma3_agenda: { first: (r) => without(r, "tool") },
+  gma3_pool_details: { first: operation() },
+  gma3_fixtures: { first: listing },
 };
 
 /** The short form of a tool's result object, or the object itself for a tool without one. */

@@ -358,8 +358,8 @@ async function readCueList(bridge: Gma3Bridge, sequence: number, t: number): Pro
  * Environment and value count of the current programmer (one short read). `values` is null unless the scan was
  * complete and reported a count: an incomplete scan says nothing about whether the programmer is empty.
  */
-export async function environmentOf(bridge: Gma3Bridge, t: number): Promise<{ environment: string | null; values: number | null }> {
-  const r = (await bridge.request("programmer", { scope: "all", limit: 1 }, t)) as { environment?: string; total?: number; coverage?: { complete?: boolean }; fixturesTruncated?: boolean };
+export async function environmentOf(bridge: Gma3Bridge, t: number, maxChannels?: number): Promise<{ environment: string | null; values: number | null }> {
+  const r = (await bridge.request("programmer", { scope: "all", limit: 1, ...(maxChannels ? { maxChannels } : {}) }, t)) as { environment?: string; total?: number; coverage?: { complete?: boolean }; fixturesTruncated?: boolean };
   const valid = r.coverage?.complete === true && r.fixturesTruncated !== true && typeof r.total === "number";
   return { environment: typeof r.environment === "string" ? r.environment : null, values: valid ? (r.total as number) : null };
 }

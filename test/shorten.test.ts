@@ -259,3 +259,49 @@ test("a refused call: its reasons once, equal ones merged, nothing lost", () => 
   const other = { ...full, summary: "something else" };
   assert.deepEqual(read(shortenResult("gma3_edit_cues", result(other, true))), other);
 });
+
+const wrote = (extra: Record<string, unknown>) => ({ operation: "x", outcome: "succeeded", summary: "x succeeded.", target: {}, verification: { status: "matched", checked: "all" }, steps: [{ name: "do", status: "succeeded", op: "cmd", command: "Do" }], ...extra });
+
+test("other writes: a clean one loses its steps and the expected values; a step with something to say, a real warning and an unclean result stay", () => {
+  const serial = "Commands are serialised against other mutations from this MCP server only; another console operator can still change it.";
+  const clean: any = shortForm("gma3_set_color", wrote({ warnings: [serial, "real"], verification: { status: "matched", checked: "all", expected: [1], actual: { rows: 2 } } }));
+  assert.deepEqual(clean, { operation: "x", outcome: "succeeded", summary: "x succeeded.", target: {}, verification: { status: "matched", checked: "all", actual: { rows: 2 } }, warnings: ["real"] });
+  const settled = { name: "write", status: "succeeded", op: "set", detail: { replyLost: true, confirmedBy: "the dialog" } };
+  assert.deepEqual((shortForm("gma3_patch_retype", wrote({ steps: [{ name: "a", status: "succeeded", detail: { queued: true } }, settled] })) as any).steps, [settled]);
+  for (const v of [{ status: "mismatched", expected: 1, actual: 2 }, { status: "unavailable" }, { status: "not_requested" }]) {
+    const r = wrote({ verification: v });
+    assert.deepEqual(shortForm("gma3_set_color", r), r);
+  }
+  const skipped = wrote({ steps: [{ name: "a", status: "skipped", error: "why" }] });
+  assert.deepEqual(shortForm("gma3_image_add", skipped), skipped);
+});
+
+test("fixtures that were placed, moved or renamed are listed once as they are now; the old state stays", () => {
+  const pose = (x: number) => ({ position: { x, y: 0, z: 2.123456 }, rotation: { x: 0, y: 0, z: 0 }, quaternion: [0, 0, 0, 1] });
+  const placed: any = shortForm("gma3_place_fixtures", wrote({ axes: { x: "..." }, restore: [{ fid: 1, position: { x: 9, y: 0, z: 0 } }], target: { fids: [1], unit: "m" }, verification: { status: "matched", actual: [1] }, fixtures: [{ fid: 1, name: "A", from: "placements[0]", position: { x: 1 }, before: pose(9), after: { fid: 1, name: "A", ...pose(1), mirror_mesh: false } }] }));
+  assert.deepEqual(placed.fixtures, [{ fid: 1, name: "A", position: { x: 1, y: 0, z: 2.12346 }, rotation: { x: 0, y: 0, z: 0 }, mirror_mesh: false }]);
+  assert.deepEqual(placed.restore, [{ fid: 1, position: { x: 9, y: 0, z: 0 } }]);
+  const moved: any = shortForm("gma3_patch_move", wrote({ target: { fids: [1, 2], parent: 7 }, fixtures: [{ fid: 1, parentFid: 7, before: pose(1), after: pose(2), world: pose(1) }] }));
+  assert.deepEqual(moved.fixtures, [{ fid: 1, parentFid: 7, position: { x: 1, y: 0, z: 2.12346 }, rotation: { x: 0, y: 0, z: 0 } }]);
+  const set: any = shortForm("gma3_patch_set", wrote({ target: { edits: [{ fid: 1, name: "B" }] }, before: [{ fid: 1, name: "A" }], after: [{ fid: 1, name: "B" }], verification: { status: "matched", expected: [1], actual: [2] } }));
+  assert.deepEqual([set.before, set.after, set.verification], [[{ fid: 1, name: "A" }], [{ fid: 1, name: "B" }], { status: "matched" }]);
+});
+
+test("cues from looks say once what was checked per cue; cooked cues with the same counts share a row", () => {
+  const cue = (n: string) => ({ cue: n, name: `N${n}`, status: "stored", verification: { status: "matched", checked: `cue ${n}: looks; the values stored in Sequence 9 Cue ${n} Part 0` } });
+  const s: any = shortForm("gma3_store_cues", wrote({ valueCheck: "long", cues: [cue("1"), cue("2.5")] }));
+  assert.deepEqual(s.cues, [{ cue: "1", name: "N1" }, { cue: "2.5", name: "N2.5" }]);
+  assert.equal(s.verification.perCue, "cue <n>: looks; the values stored in Sequence 9 Cue <n> Part 0");
+  const bad = wrote({ valueCheck: "long", cues: [{ ...cue("1"), verification: { status: "mismatched" } }] });
+  assert.deepEqual((shortForm("gma3_store_cues", bad) as any).cues, bad.cues);
+  const at = (c: number, expectedCooked: number) => ({ target: `Sequence 9 Cue ${c} Part 0`, lines: 1, expectedCooked });
+  assert.deepEqual((shortForm("gma3_cook_recipes", wrote({ affected: [at(1, 2), at(2, 2), at(3, 5), at(4, 2)] })) as any).affected, [{ target: "Sequence 9 Cue 1-2, 4", lines: 1, expectedCooked: 2 }, { target: "Sequence 9 Cue 3", lines: 1, expectedCooked: 5 }]);
+});
+
+test("reads: equal choice lists are given once, fixed notes go, a scan's own limits stay, a variable is not rounded", () => {
+  const e: any = shortForm("gma3_executor_settings", { allowedFunctions: { a: ["Go+", "Off"], b: ["Go+", "Off"], c: ["X"] }, protection: { page: { property: "Lock", locked: true, protects: "..." } } });
+  assert.deepEqual(e, { allowedFunctions: { "a, b": ["Go+", "Off"], c: ["X"] }, protection: { page: { locked: true } } });
+  assert.deepEqual(shortForm("gma3_preset_usage", { complete: false, limitations: ["executors are those of every page of the data pool whose assigned object is the sequence", "part 3 was not read"] }), { complete: false, limitations: ["part 3 was not read"] });
+  assert.equal((shortForm("gma3_tags", { note: "n", tags: [{ protectUnreadable: true }] }) as any).note, "n");
+  assert.equal((shortForm("gma3_variables", { variables: [{ value: 1.23456789 }] }) as any).variables[0].value, 1.23456789);
+});

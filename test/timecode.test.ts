@@ -45,7 +45,7 @@ test("events: actions, cues, time order with the given order at the same time, p
 // ---------------------------------------------------------------------------
 
 interface FEvent { raw: number; token: string; status?: string; cue?: { seq: number; no: number } }
-interface FTrack { target: number | null; events: FEvent[]; sound?: number; rawStart?: number; offset?: string }
+interface FTrack { target: number | null; events: FEvent[]; sound?: number; rawStart?: number | null; offset?: string | null; speed?: string; rangeDuration?: string }
 interface FShow { name: string; groups: FTrack[][]; settings: Record<string, string>; cursor: number; playing?: { since: number; from: number }; applied: number; duration?: number }
 interface FSeq { cues: number[]; cue: number | null; active: boolean }
 
@@ -57,6 +57,7 @@ class Console {
   /** A read that loses its events, and a set_target the console drops. */
   dropEvents = false;
   dropTarget = false;
+  failAddGroup = false;
   /** The sounds of the show; a Duration the console does not take. */
   sounds = new Set([2, 3]);
   ignoreDuration = false;
@@ -106,11 +107,12 @@ class Console {
     const events: unknown[] = [];
     s.groups.forEach((g, gi) => g.forEach((t, ti) => {
       tracks.push({ group: gi + 1, track: ti + 1, name: t.target ? `<Sequence ${t.target}>` : `Track ${ti + 1}`, target: t.sound ? { class: "Sound", no: t.sound, addr: `snd.${t.sound}`, name: `Song ${t.sound}` } : t.target && this.seqs.has(t.target) ? { class: "Sequence", no: t.target, addr: `seq.${t.target}`, name: `Sequence ${t.target}` } : null });
-      ranges.push({ group: gi + 1, track: ti + 1, range: 1, rawStart: t.rawStart ?? 0, offset: t.offset ?? "0.00", speedFactor: "1.00" });
+      ranges.push({ group: gi + 1, track: ti + 1, range: 1, rawStart: t.rawStart === undefined ? 0 : t.rawStart ?? undefined, offset: t.offset === undefined ? "0.00" : t.offset ?? undefined, speedFactor: t.speed ?? "1.00", ...(t.rangeDuration ? { duration: t.rangeDuration } : {}) });
       if (t.events.length) subtracks.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, class: "CmdSubTrack", count: t.events.length });
       if (!this.dropEvents) t.events.forEach((e, ei) => events.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, index: ei + 1, raw: e.raw, token: e.token, name: e.status === "Off" ? `${e.token}(Release)` : e.token, ...(e.status ? { status: e.status } : {}), cue: e.cue ? { sequence: e.cue.seq, no: e.cue.no * 1000, addr: `cue.${e.cue.seq}.${e.cue.no}` } : null }));
     }));
     const settings: Record<string, unknown> = { Name: s.name, Cursor: s.cursor.toFixed(2), RawDuration: Math.round(this.duration(s) * RAW_PER_SECOND), ...s.settings };
+    if (this.omit.has("RawDuration")) delete settings.RawDuration;
     for (const k of this.omit) delete settings[k];
     return { no: n, settings, ...(this.omit.has("playing") ? {} : { playing: !!s.playing }), groups: s.groups.map((_, i) => ({ group: i + 1 })), tracks, ranges, subtracks, events, eventCount: events.length, truncated: false };
   }
@@ -125,7 +127,7 @@ class Console {
       const s = this.shows.get(Number(args.timecode))!;
       this.edits.push(String(args.action));
       const g = s.groups[Number(args.group) - 1];
-      if (args.action === "add_group") { s.groups.push([{ target: null, events: [] }]); return { groups: s.groups.length }; }
+      if (args.action === "add_group") { if (this.failAddGroup) throw new Error("no group today"); s.groups.push([{ target: null, events: [] }]); return { groups: s.groups.length }; }
       if (args.action === "add_track") { g.push({ target: null, events: [] }); return { tracks: g.length }; }
       const t = g[Number(args.track) - 1];
       if (args.action === "set_target") { const m = String(args.target).match(/^Sequence (\d+)$/)!; if (!this.dropTarget) t.target = Number(m[1]); return { target: { class: "Sequence", no: Number(m[1]) } }; }
@@ -323,6 +325,49 @@ test("replace keeps the sound track and the length of the show; sound: false or 
   const none = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: [SHOW[0]], sound: false });
   assert.match(none.result.warnings.join(), /sound track the show had is removed/);
   assert.equal(con.shows.get(901)!.groups[0].length, 1);
+});
+
+test("replace refuses a sound with another speed, or with a start, offset or length that could not be read; nothing is deleted", async () => {
+  await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: [SHOW[0]], sound: 2, duration: 100 });
+  const track = con.shows.get(901)!.groups[0][1];
+  con.commands.length = 0;
+  const replace = async (re: RegExp) => {
+    const r = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: [SHOW[0]] });
+    assert.match(stepError(r.result, "read_timecode"), re);
+    assert.deepEqual(con.commands, []);
+  };
+  track.speed = "2.00";
+  await replace(/speed factor 2\.00/);
+  delete track.speed;
+  track.rawStart = null;
+  await replace(/the start of the sound track 2 .* could not be read/);
+  delete track.rawStart;
+  track.offset = null;
+  await replace(/the offset of/);
+  delete track.offset;
+  con.omit.add("RawDuration");
+  await replace(/the length of Timecode 901 could not be read/);
+});
+
+test("replace keeps a length of its own without a sound and with another one; a kept track that differs is named", async () => {
+  await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: [SHOW[0]], duration: 100 });
+  const plain = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: [SHOW[0]], preview: true });
+  assert.deepEqual(plain.result.duration, { seconds: 100, time: "0:01:40.000", kept: true });
+  const other = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: [SHOW[0]], sound: 3 });
+  assert.equal(other.result.show.durationSeconds, 100);
+  assert.equal(other.result.warnings, undefined);
+  con.shows.get(901)!.groups[0][1].rangeDuration = "10.00";
+  const kept = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: [SHOW[0]] });
+  assert.match(kept.result.warnings.join(), /differs from before: length of its time range null, was "10\.00"/);
+});
+
+test("a build that fails after the old groups were deleted says that the sound is not back", async () => {
+  await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: [SHOW[0]], sound: 2, duration: 100 });
+  con.failAddGroup = true;
+  const r = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: [SHOW[0]] });
+  assert.equal(r.result.outcome, "partial", JSON.stringify(r.result.steps));
+  assert.deepEqual(r.result.sounds, [{ track: 2, sound: 2, lost: true }]);
+  assert.match(r.result.warnings.join(), /NOT back: Sound 2 \(length 0:01:40\.000\)/);
 });
 
 test("replace refuses a sound track it cannot put back, and a length the console does not take is a mismatch", async () => {

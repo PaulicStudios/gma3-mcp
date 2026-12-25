@@ -38,7 +38,7 @@ import { z } from "zod";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { requestWhenFree } from "../busy.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
-import { presetId, STEP_DEFAULTS, type PresetRead } from "./presets.js";
+import { presetId, STEP_DEFAULTS, storeTakesMore, type PresetRead } from "./presets.js";
 import { listComplete, readLines } from "./recipes.js";
 import { asRead, buildResult, commandStep, notRequested, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, finiteNumber, objectName, objectNumber } from "../validate.js";
@@ -291,16 +291,8 @@ export async function createPhaserRecipe(ctx: ToolContext, raw: CreateArgs): Pro
         const pref = (k: string) => String(c.preferences?.[k] ?? "").trim();
         const m = pref("RecipeStoreMode");
         if (m !== "Normal") return `the store preference RecipeStoreMode is ${JSON.stringify(m)}, not Normal`;
-        // The first Store into the free slot must create an empty preset, and the /Merge store must take only the line
-        // from the programmer: playback output (StoreSource Output), inactive values (ChannelFilter All) or open dimmers
-        // (StoreLook) would be stored as uncooked data (probe SB-03, docs/probes/sb-03-presets-macos-2.5.1.md).
-        const src = pref("StoreSource");
-        if (src !== "Programmer") return `the store preference StoreSource is ${JSON.stringify(src)}, not Programmer: the store would take values from elsewhere. Ask the operator to set it to Programmer`;
-        const filter = pref("ChannelFilter");
-        if (!filter || /^all/i.test(filter)) return `the store preference ChannelFilter is ${JSON.stringify(filter)}: the store would take inactive programmer values too. Ask the operator to set it to Active`;
-        const look = pref("StoreLook").toLowerCase();
-        if (look !== "no" && look !== "off") return `the store preference StoreLook is ${JSON.stringify(pref("StoreLook"))}: the store would take every fixture with an open dimmer, and no store option turns Look off. Ask the operator to set Look off`;
-        return null;
+        // The first Store into the free slot must create an empty preset, and the /Merge store must take only the line.
+        return storeTakesMore(c.preferences);
       }, "preset.context"));
     if (!ok) return fail(`${op} was not performed; nothing was sent: ${steps_.find((s) => s.status !== "succeeded")?.error ?? "a check failed"}`);
     if (preview) return buildResult({ operation: op, target: tgt, steps: steps_, summary: "Preview only; nothing was sent.", ...(advice.length ? { warnings: advice } : {}), extra: { plan, preview: true } });

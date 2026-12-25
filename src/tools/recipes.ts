@@ -39,9 +39,10 @@ import { z } from "zod";
 import { aheadTimeout, readAhead } from "../ahead.js";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
-import { presetId, type PresetRead, type PresetRow } from "./presets.js";
+import { presetId, storeTakesMore, type PresetRead, type PresetRow } from "./presets.js";
 import { cueRef, readObjects } from "./common.js";
 import { environmentOf } from "./cuelists.js";
+import { readCue } from "./analysis.js";
 import { MATRICKS_OTHER_DEFAULTS, allMatricksProps, axisSettingsShape, matricksValue, matricksWanted } from "./groups.js";
 import { MAX_BATCH_ITEMS, batchOptionShape, duplicates, hasUncertainStep, itemOk, runBatch } from "../batch.js";
 import { HeldLock } from "../mutations.js";
@@ -1198,8 +1199,8 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
           name: "check_programmer_empty",
           run: async () => {
             try {
-              const e = await environmentOf(bridge, t);
-              if (e.values === null) return asRead({ name: "check_programmer_empty", status: "failed", op: "programmer", error: "whether the programmer is empty could not be read; storing new cues would put its values into them" });
+              const e = await environmentOf(bridge, t, 50000);
+              if (e.values === null) return asRead({ name: "check_programmer_empty", status: "failed", op: "programmer", error: "whether the programmer is empty could not be read completely (a very large patch is not scanned to the end); storing new cues would put its values into them" });
               if (e.values > 0) return asRead({ name: "check_programmer_empty", status: "failed", op: "programmer", error: `the programmer holds ${e.values} value(s), which storing new cues would put into them; clear it first (gma3_clear_programmer)` });
               if (e.environment !== "Normal") return asRead({ name: "check_programmer_empty", status: "failed", op: "programmer", error: `the console is in ${e.environment ?? "an unknown environment"}, not Normal; leave Preview or Blind first` });
               return asRead({ name: "check_programmer_empty", status: "succeeded", op: "programmer" });
@@ -1208,9 +1209,21 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
             }
           },
         },
+        {
+          name: "check_store_preferences",
+          run: async () => {
+            try {
+              const c = (await bridge.request("preset.context", {}, t)) as { preferencesReadable?: boolean; preferences?: Record<string, unknown> };
+              const why = c.preferencesReadable ? storeTakesMore(c.preferences) : "the store preferences could not be read, so whether a new cue would stay empty is not known";
+              return asRead(why ? { name: "check_store_preferences", status: "failed", op: "preset.context", error: why } : { name: "check_store_preferences", status: "succeeded", op: "preset.context" });
+            } catch (err) {
+              return asRead(stepFromError("check_store_preferences", err, { op: "preset.context" }));
+            }
+          },
+        },
       ]);
       inspect.steps.push(...empty.steps);
-      if (empty.outcome !== "succeeded") return buildResult({ operation: op, target, steps: inspect.steps, warnings, summary: `${op} was not performed; nothing was sent: ${empty.steps[0]?.error ?? "the programmer check failed"}` });
+      if (empty.outcome !== "succeeded") return buildResult({ operation: op, target, steps: inspect.steps, warnings, summary: `${op} was not performed; nothing was sent: ${empty.steps.find((s) => s.status !== "succeeded")?.error ?? "the programmer check failed"}` });
     }
 
     // 1b. Already done (#145): in replace mode a cue part whose lines, columns, name and note already read as this call
@@ -1351,6 +1364,13 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
                 const lines = await readLines(bridge, { kind: "part", sequence, cue, part: 0 }, t);
                 if (!lines) bad.push(`cue ${cue} is not there`);
                 else if (lines.length) bad.push(`cue ${cue} holds ${lines.length} recipe line(s)`);
+                else {
+                  const c = await readCue(bridge, sequence, cue, t);
+                  const values = c.parts.reduce((n, p) => n + p.rows.length, 0);
+                  const unread = c.error ?? c.parts.find((p) => p.unread)?.unread;
+                  if (values) bad.push(`cue ${cue} is not empty: the store put ${values} value(s) into it`);
+                  else if (unread) warnings.push(`whether the new cue ${cue} was empty before its lines could not be read: ${unread}`);
+                }
               }
             } catch (err) {
               return asRead(stepFromError("check_created", err, { op: "children" }));
@@ -1476,6 +1496,8 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
     const result: OperationResult = { ...batch, operation: op, target, ...(toCreate.length ? { createdCues: toCreate } : {}), steps: [...inspect.steps, ...batch.steps, ...cookSteps], ...(warnings.length || batch.warnings?.length || cookWarnings.length ? { warnings: [...warnings, ...(batch.warnings ?? []), ...cookWarnings] } : {}) };
     // The cue parts were written: a cook that did not succeed leaves the call partial.
     if (cookSteps.some((s) => s.name !== "cook" && s.status !== "succeeded") && result.outcome === "succeeded") result.outcome = "partial";
+    // The new cues exist whatever became of their lines.
+    if (toCreate.length && result.outcome === "failed") result.outcome = "partial";
     const mismatchedCooks = cooked.filter((c) => c.verification === "mismatched").map((c) => c.target);
     const unverifiedCooks = cooked.filter((c) => c.verification !== "matched" && c.verification !== "mismatched" && c.verification !== "not_requested").map((c) => c.target);
     if (mismatchedCooks.length) result.verification = { status: "mismatched", checked: `${batch.verification.checked ?? "each cue part's read-back"}; each cook's read-back`, detail: [batch.verification.status === "mismatched" ? batch.verification.detail : undefined, `the cook of ${mismatchedCooks.join(", ")} did not read back as predicted`].filter(Boolean).join("; ") };
@@ -1485,7 +1507,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
       : cookSteps[0]?.name === "cook"
         ? ` Not cooked: ${cookSteps[0].error?.replace(/^not attempted: /, "")}.`
         : ` Cook (${cook}): ${cookSteps.filter((s) => s.status === "succeeded").length} of ${plans.length} cue part(s) cooked${raw.verify_cook === false ? " (not verified)" : ""}.`;
-    result.summary = `${batch.summary}${cookNote}`;
+    result.summary = `${toCreate.length ? `${toCreate.length} new cue(s) created (${toCreate.join(", ")}). ` : ""}${batch.summary}${cookNote}`;
     return { ...result, mode, linesSent: lineCount, ...(cook ? { cook: cooked } : {}) };
   };
   return preview ? body() : ctx.mutations.run(body);

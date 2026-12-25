@@ -170,8 +170,9 @@ or Preview. Phaser recipe lines (`PhaserRecipe`, e.g. in the Show Start's phaser
 **New cues.** `create_missing: true` creates the cues that do not exist yet with one `Store Sequence S Cue a + b
 /NoConfirmation` (which also creates the sequence) before any line is written, and checks that each is there without
 lines. Store writes the programmer into a cue, so the call is refused unless the programmer was read completely, is empty
-and the console is in Normal. Only cues are created, not parts above 0. If a cue does not appear, no line is written; the
-cues that were created stay. The result lists them in `createdCues`. The Store was used by hand on a console; the tool's
+and the console is in Normal, and unless the store preferences take only the programmer's active values (StoreSource
+Programmer, ChannelFilter not All, StoreLook off). A new cue that holds values after the Store stops the call. Only cues are created, not parts above 0. If a cue does not appear, no line is written; the
+cues that were created stay. The result lists them in `createdCues`; when their lines then fail, the outcome is `partial`. The Store was used by hand on a console; the tool's
 own check and call are **not verified on a console yet**.
 
 ## `gma3_cook_recipes`

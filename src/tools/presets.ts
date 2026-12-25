@@ -75,6 +75,22 @@ export interface ObjectRefInfo {
   poolName?: string;
 }
 
+/**
+ * Why a plain Store would take more than the programmer's active values under these store preferences, or null. Playback
+ * output (StoreSource Output), inactive values (ChannelFilter All) or open dimmers (StoreLook) would be stored too
+ * (probe SB-03, docs/probes/sb-03-presets-macos-2.5.1.md).
+ */
+export function storeTakesMore(preferences: Record<string, unknown> | undefined): string | null {
+  const pref = (k: string) => String(preferences?.[k] ?? "").trim();
+  const src = pref("StoreSource");
+  if (src !== "Programmer") return `the store preference StoreSource is ${JSON.stringify(src)}, not Programmer: the store would take values from elsewhere. Ask the operator to set it to Programmer`;
+  const filter = pref("ChannelFilter");
+  if (!filter || /^all/i.test(filter)) return `the store preference ChannelFilter is ${JSON.stringify(filter)}: the store would take inactive programmer values too. Ask the operator to set it to Active`;
+  const look = pref("StoreLook").toLowerCase();
+  if (look !== "no" && look !== "off") return `the store preference StoreLook is ${JSON.stringify(pref("StoreLook"))}: the store would take every fixture with an open dimmer, and no store option turns Look off. Ask the operator to set Look off`;
+  return null;
+}
+
 export interface PresetRow {
   fixture: string;
   /** Produced by a recipe (cue parts and recipe presets; bridge 0.24.0). */

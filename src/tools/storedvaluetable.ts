@@ -41,26 +41,38 @@ export function valueCell(r: PresetRow): unknown {
 
 const sortKey = (fixture: string) => fixture.split(".").map((p) => (/^\d+$/.test(p) ? p.padStart(8, "0") : p)).join(".");
 
-/** One row per set of fixtures that store exactly the same values: {fixtures: "101-110", Dimmer: 50, ...}. */
+/** "global" or "universal": the value holds for a whole fixture type or for all fixtures, not only for its holder. */
+const wideMode = (r: PresetRow): string | undefined => (typeof r.mode === "string" && /^(global|universal)$/i.test(r.mode) ? r.mode.toLowerCase() : undefined);
+
+/**
+ * One row per set of fixtures that store exactly the same values: {fixtures: "101-110", Dimmer: 50, ...}. Global and
+ * universal values are rows of their own with `mode`; their fixture is only the holder.
+ */
 export function valueRows(rows: readonly PresetRow[]): Row[] {
   const byFixture = new Map<string, Row>();
+  // Presets with one label in two data pools are different values: their addresses are compared too.
+  const identity = new Map<string, unknown[]>();
   for (const r of rows) {
-    const f = String(r.fixture);
+    const mode = wideMode(r);
+    const f = `${r.fixture}|${mode ? `${mode}|${r.fixtureType ?? ""}` : ""}`;
     const at = byFixture.get(f) ?? {};
+    const id = valueOf(r, { identity: true });
+    identity.set(f, [...(identity.get(f) ?? []), [r.attribute, id.presetAddr, id.relPresetAddr, id.stepPresetAddrs]]);
     // The same attribute twice for one fixture (two parts): both are kept.
     const cell = valueCell(r);
     at[r.attribute] = r.attribute in at ? [...(Array.isArray(at[r.attribute]) ? (at[r.attribute] as unknown[]) : [at[r.attribute]]), cell] : cell;
     byFixture.set(f, at);
   }
-  const groups = new Map<string, { ids: string[]; values: Row }>();
-  for (const f of [...byFixture.keys()].sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : 1))) {
+  const groups = new Map<string, { ids: string[]; wide: Row; values: Row }>();
+  for (const f of [...byFixture.keys()].sort((a, b) => (sortKey(a.split("|")[0]) < sortKey(b.split("|")[0]) ? -1 : 1))) {
     const values = Object.fromEntries(Object.entries(byFixture.get(f)!).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
-    const key = JSON.stringify(values);
+    const [fixture, mode, type] = f.split("|");
+    const key = JSON.stringify([values, mode, type, identity.get(f)!.map((x) => JSON.stringify(x)).sort()]);
     const g = groups.get(key);
-    if (g) g.ids.push(f);
-    else groups.set(key, { ids: [f], values });
+    if (g) g.ids.push(fixture);
+    else groups.set(key, { ids: [fixture], wide: mode ? { mode, ...(type ? { fixtureType: type } : {}) } : {}, values });
   }
-  return [...groups.values()].map((g) => ({ fixtures: fixtureRanges(g.ids), ...g.values }));
+  return [...groups.values()].map((g) => ({ fixtures: fixtureRanges(g.ids), ...g.wide, ...g.values }));
 }
 
 interface Source {
@@ -125,6 +137,7 @@ export async function storedValues(ctx: ToolContext, raw: StoredValuesArgs): Pro
   }
   const from = v.check(() => cueNumber("from", raw.from, { optional: true }));
   const to = v.check(() => cueNumber("to", raw.to, { optional: true }));
+  if (from !== undefined && to !== undefined && Number(from) > Number(to)) v.fail(`from ${from} is after to ${to}`);
   const range = raw.from !== undefined || raw.to !== undefined;
   if (range && !wantsCues) v.fail("from and to go with sequence");
   if (wantsCues && (cues !== undefined || raw.cues !== undefined) === range) v.fail("with sequence, give either cues (a list) or from and/or to");
@@ -161,15 +174,17 @@ export async function storedValues(ctx: ToolContext, raw: StoredValuesArgs): Pro
   let cut = 0;
   const seen = new Set<string>();
   const values = sources.map((s) => {
-    const kept = s.rows.filter((r) => (!matches || matches(String(r.fixture))) && (!attributes || attributes.has(String(r.attribute).toLowerCase())));
+    const kept = s.rows.filter((r) => (!matches || wideMode(r) !== undefined || matches(String(r.fixture))) && (!attributes || attributes.has(String(r.attribute).toLowerCase())));
     for (const r of kept) seen.add(String(r.attribute).toLowerCase());
     const rows = valueRows(kept);
     const shown = rows.slice(0, Math.max(0, room));
     room -= shown.length;
     cut += rows.length - shown.length;
+    const odd = matches ? s.rows.filter((r) => wideMode(r) === undefined && !/^\d+(\.\d+)*$/.test(String(r.fixture))).length : 0;
+    if (odd) problems.push(`${s.ref}: ${odd} value(s) of fixtures without a readable ID were left out by the fixtures filter`);
     if (s.problem) problems.push(`${s.ref}: ${s.problem}`);
     const cooked = kept.filter((r) => r.cooked).length;
-    return { ref: s.ref, ...(s.name !== null ? { name: s.name } : {}), ...(cooked && cooked < kept.length ? { fromRecipes: cooked, notFromRecipes: kept.length - cooked } : {}), rows: shown, ...(rows.length > shown.length ? { rowsLeftOut: rows.length - shown.length } : {}) };
+    return { ref: s.ref, ...(s.name !== null ? { name: s.name } : {}), ...(cooked ? { fromRecipes: cooked, ...(cooked < kept.length ? { notFromRecipes: kept.length - cooked } : {}) } : {}), rows: shown, ...(rows.length > shown.length ? { rowsLeftOut: rows.length - shown.length } : {}) };
   });
   if (cut) problems.push(`${cut} row(s) over max_rows ${maxRows} left out: narrow with fixtures or attributes`);
   if (next) problems.push(`more than ${MAX_VALUE_SOURCES} cues in the range: go on with next`);
@@ -191,7 +206,7 @@ export const registerStoredValueTools: RegisterTools = (server, ctx) => {
       title: "Stored values per fixture, for several presets or cues",
       description:
         "Read-only: which fixture stores which value, for up to 60 presets (presets: [\"4.1\", \"4.2\"]) or cues of one sequence (sequence with cues: [1, 2.5] or from/to) in one call. fixtures (\"101 Thru 110\", no groups) and attributes ([\"Dimmer\", \"Tilt\"]) narrow it. " +
-        "Per preset or cue part, one row per set of fixtures with exactly the same values: fixtures, then each attribute with its value in percent; `50 = Preset 4.1 \"Red\"` is a value that comes from a preset; phasers, relative values, fades and delays are listed by field. An empty rows list means nothing (matching) is stored. " +
+        "Per preset or cue part, one row per set of fixtures with exactly the same values: fixtures, then each attribute with its value in percent; `50 = Preset 4.1 \"Red\"` is a value that comes from a preset; phasers, relative values, fades and delays are listed by field. A row with mode global (every fixture of fixtureType) or universal (every fixture) is held by one fixture but applies to all of them; the fixtures filter never removes it. An empty rows list means nothing (matching) is stored. fromRecipes counts values cooked from recipes. " +
         "Cues: only what the cue itself stores, a recipe's cooked output included; values tracking in from earlier cues are not. complete: false with problems when something could not be read or was left out (max_rows, default 400); next continues a long range. Needs bridge 0.24.0.",
       inputSchema: {
         ...dataPoolShape,

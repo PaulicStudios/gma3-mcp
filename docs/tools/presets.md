@@ -182,7 +182,8 @@ Which fixture stores which value, for up to 60 presets (`presets: ["4.1", "4.2"]
 `values` has one entry per preset or cue part with data, and in it one row per set of fixtures that store exactly the same:
 `{"fixtures": "101-110", "Dimmer": 50, "ColorRGB_R": "100 = Preset 4.1 \"Red\""}`. A plain number is the value in
 percent; `value = Preset` comes from a preset; anything else (phaser steps, relative values, fades, delays) is an object with
-the fields that are there. `fromRecipes` / `notFromRecipes` count the values when a part has both kinds.
+the fields that are there. A global or universal value is a row of its own with `mode` (and `fixtureType`): one fixture holds it, but it applies to the
+whole type or to every fixture, so the `fixtures` filter never removes it. `fromRecipes` / `notFromRecipes` count the values.
 
 Only what a cue itself stores is listed; values that track in from earlier cues are not. `complete: false` with `problems`
 when something was not read or left out, `attributesNotFound` for attributes no row has, `next` to go on with a long range.

@@ -111,3 +111,14 @@ test("wrong arguments are refused before anything is read", async () => {
   }
   assert.equal(h.fake.requests.length, 0);
 });
+
+test("global and universal values are rows of their own and pass the fixtures filter; presets of two pools stay apart; a reversed range is refused", async () => {
+  show.presets.set("4.1", { name: "Red", byFixtures: true, truncated: false, rows: [row("101", "R", 100, { mode: "Global", fixtureType: "Spot" }), row("101", "G", 5), row("105", "G", 5)] });
+  const g = await read({ presets: ["4.1"], fixtures: "105" });
+  assert.deepEqual(g.result.values[0].rows, [{ fixtures: "101", mode: "global", fixtureType: "Spot", R: 100 }, { fixtures: "105", G: 5 }]);
+  const other = { ...RED, addr: "14.14.2.4.4.1" };
+  assert.equal(valueRows([row("1", "R", 100, { absPreset: RED }), row("2", "R", 100, { absPreset: other })]).length, 2);
+  const back = await read({ sequence: 1, from: 10, to: 1 });
+  assert.equal(back.isError, true);
+  assert.match(back.text, /from 10 is after to 1/);
+});
