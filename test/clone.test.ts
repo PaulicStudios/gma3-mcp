@@ -19,7 +19,7 @@ let broken: "zoom" | "" | "nothing" | "bystander" | "wrong";
 const row = (fid: number, attribute: string, value: number, mode = "selective"): Row => ({ fixture: String(fid), attribute, mode, value, fixtureType: TYPES[fid] });
 
 function clone(cmd: string) {
-  const m = cmd.match(/^Clone Fixture (.+?) At Fixture (.+?) If Preset (\d+\.\d+) \/NoConfirmation \/Merge$/);
+  const m = cmd.match(/^Clone Fixture (.+?) At Fixture (.+?) If Preset (\d+\.\d+) \/NoConfirmation \/(Merge|MergeHighPriority)$/);
   if (!m) return "Syntax Error";
   const list = (s: string) => {
     const r = s.match(/^(\d+) Thru (\d+)$/);
@@ -32,6 +32,8 @@ function clone(cmd: string) {
       // The new type has no Prism.
       if (r.attribute === "Prism") continue;
       const holder = r.mode === "global" ? Math.min(...Object.keys(TYPES).map(Number).filter((f) => TYPES[f] === TYPES[to])) : to;
+      // /Merge keeps what the destination has.
+      if (m[4] === "Merge" && p.rows.some((x) => x.fixture === String(holder) && x.attribute === r.attribute)) continue;
       p.rows = p.rows.filter((x) => !(x.fixture === String(holder) && x.attribute === r.attribute));
       p.rows.push({ ...row(holder, r.attribute, r.value! + (broken === "wrong" ? 5 : 0), r.mode) });
     }
@@ -115,10 +117,12 @@ test("other values at the destination need replace: true; preview lists them and
   const yes = await call({ from: [301], to: [101], presets: ["2.1"], replace: true });
   assert.equal(yes.result.verification.status, "matched");
   assert.deepEqual(yes.result.presets[0].replaced, [{ fid: 101, attributes: ["Pan"] }]);
+  assert.equal(presets["2.1"].rows.find((r) => r.fixture === "101" && r.attribute === "Pan")!.value, 10);
+  assert.deepEqual(h.fake.commands, ["Clone Fixture 301 At Fixture 101 If Preset 2.1 /NoConfirmation /MergeHighPriority"]);
 });
 
 test("the console's OK is not taken for a copy: nothing copied, a wrong value and a changed bystander are mismatches", async () => {
-  for (const [how, why] of [["nothing", /nothing was copied from FID 301 to FID 101/], ["wrong", /FID 101 does not have FID 301's value for Pan, Tilt/], ["bystander", /other values changed: 900 Pan/]] as const) {
+  for (const [how, why] of [["nothing", /nothing was copied from FID 301 to FID 101/], ["wrong", /FID 101 does not have FID 301's value for Pan \(15 instead of 10 %\), Tilt \(25 instead of 20 %\); it is another fixture type/], ["bystander", /other values changed: 900 Pan/]] as const) {
     broken = how;
     const { result, isError } = await call({ from: [301], to: [101], presets: ["2.1"], replace: true });
     assert.equal(isError, true, how);

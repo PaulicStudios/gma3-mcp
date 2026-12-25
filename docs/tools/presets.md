@@ -183,6 +183,7 @@ in `from` to those in `to`, in order (`from` is repeated when `to` is a multiple
 2. Refused while a destination already has another value for the same attribute, unless `replace: true`; `preview: true`
    lists them (`plan[].replaces`) and the commands.
 3. Per preset and block: `Clone Fixture 301 Thru 306 At Fixture 101 Thru 106 If Preset 21.112 /NoConfirmation /Merge`.
+   A preset where `replace: true` replaces values gets `/MergeHighPriority`: `/Merge` keeps what the destination has.
 4. Read-back: every destination has its source's values and nothing else in the preset changed. An attribute that did not
    arrive is a mismatch, unless the destination's attribute list (`fixtureAttributes`) shows that its type does not have
    it: then it is in `notCopied`, with a warning. `copied` counts only the values that were missing or different before.
@@ -191,8 +192,10 @@ Console facts (onPC 2.5.1.1, 17 clones on a show copy, 2026-12-25): the values a
 types, so a position or gobo can look different; the console answers OK whether or not anything was copied; `If Preset
 5.2 + 5.3 + 5.5` copied nothing to 5.3 and 5.5, hence one preset per command. A global value is held once per fixture type,
 so cloning one sets it for the whole destination type (warned). The console also clones the presets a preset refers to
-(manual, Clone); they are named in a warning and not checked. The commands were run by hand; the tool itself has not run
-on a console yet.
+(manual, Clone); they are named in a warning and not checked. The tool itself ran on a show copy the same day: to new
+fixtures and with `replace: true` everything read back matched, and the destination's other attributes stayed. Between
+types the console can shift a value: `Gobo2Pos` 0 % arrived as 0.39 % on a Robin GigaPointe, which is a mismatch with
+both values named.
 
 ## What is and is not verified
 

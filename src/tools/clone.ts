@@ -8,7 +8,11 @@
  * Console facts (onPC 2.5.1.1, 2026-12-25; 17 clones on a show copy):
  *   - Clone <source> At <destination> If Preset <p> /NoConfirmation /Merge runs without a dialog and copies the values
  *     as they are (percent), also between fixture types. Several sources and destinations pair up in order.
+ *   - /Merge keeps a value the destination already has for the attribute (a low priority merge) and answers OK;
+ *     /MergeHighPriority replaces it and leaves the destination's other attributes alone.
  *   - "If Preset 5.2 + 5.3 + 5.5" answered OK and copied nothing to 5.3 and 5.5: one preset per command.
+ *   - Between types the console can shift a value: Gobo2Pos 0 % of a Robin iEsprite arrived as 0.39 % (DMX 1) on a Robin
+ *     GigaPointe, with every merge option. That is reported as a mismatch with both values.
  *   - A global value is held once per fixture type, on its lowest FID: cloning it sets it for the whole type.
  *   - "When cloning presets and cue data, all presets referenced by the destination objects are automatically cloned in
  *     addition" (2.5 manual, Clone): such presets are named in a warning and not checked.
@@ -44,6 +48,7 @@ const splitFid = (fixture: string): { fid: number; cell: string } => {
 
 /** The same number read twice can differ in its last digits. */
 const rounded = (v: unknown) => JSON.stringify(v, (_k, x) => (typeof x === "number" ? Math.round(x * 1000) / 1000 : x));
+const percent = (x: number) => Math.round(x * 100) / 100;
 /** What a row stores, without whose it is. */
 const content = (r: PresetRow): string => {
   const { fixture: _f, mode: _m, fixtureType: _t, ...rest } = presentRows([r])[0] as Record<string, unknown>;
@@ -180,7 +185,8 @@ export async function cloneFixtures(ctx0: ToolContext, raw: CloneArgs): Promise<
     };
     const commands = plans.flatMap((plan) => {
       const out: string[] = [];
-      for (let i = 0; i < to.length; i += from.length) out.push(`Clone ${list(from)} At ${list(to.slice(i, i + from.length))} If Preset ${plan.preset} /NoConfirmation /Merge`);
+      const merge = plan.replaced.length ? "/MergeHighPriority" : "/Merge";
+      for (let i = 0; i < to.length; i += from.length) out.push(`Clone ${list(from)} At ${list(to.slice(i, i + from.length))} If Preset ${plan.preset} /NoConfirmation ${merge}`);
       return out.map((command) => ({ preset: plan.preset, command }));
     });
     extra.plan = plans.map((p) => ({ preset: p.preset, name: p.before.name ?? null, ...(p.replaced.length ? { replaces: p.replaced } : {}), ...(p.empty.length ? { nothingStoredFor: p.empty } : {}) }));
@@ -252,7 +258,7 @@ export async function cloneFixtures(ctx0: ToolContext, raw: CloneArgs): Promise<
               there++;
               const h = had.get(k);
               if (!h || content(h) !== content(r)) copied++;
-            } else if (g) wrong.push(attributeOf(k));
+            } else if (g) wrong.push(typeof g.value === "number" && typeof r.value === "number" ? `${attributeOf(k)} (${percent(g.value)} instead of ${percent(r.value)} %)` : attributeOf(k));
             else {
               // The console says OK either way: only a type without the attribute explains a value that did not arrive.
               const [cell, attribute] = k.split("|");
@@ -260,7 +266,7 @@ export async function cloneFixtures(ctx0: ToolContext, raw: CloneArgs): Promise<
               else lost.push(attributeOf(k));
             }
           }
-          if (wrong.length) say(`FID ${p.to} does not have FID ${p.from}'s value for ${wrong.join(", ")}`);
+          if (wrong.length) say(`FID ${p.to} does not have FID ${p.from}'s value for ${wrong.join(", ")}${typeOf(p.from) !== typeOf(p.to) ? "; it is another fixture type, where the console may store the nearest value the channel has" : ""}`);
           if (!there && !wrong.length) say(`nothing was copied from FID ${p.from} to FID ${p.to}`);
           else if (lost.length) say(`FID ${p.to} got nothing for ${lost.join(", ")}`);
         }
@@ -294,7 +300,7 @@ export const registerCloneTool: RegisterTools = (server, ctx) => {
     {
       title: "Copy preset values from fixtures to other fixtures",
       description:
-        "Copy what presets store for the fixtures in from to the fixtures in to, e.g. new lamps that take over the job of old ones: one Clone command per preset, merged (what a destination has for other attributes stays). from[0] goes to to[0] and so on; with more destinations from is repeated (6 lamps to 12). " +
+        "Copy what presets store for the fixtures in from to the fixtures in to, e.g. new lamps that take over the job of old ones: one Clone command per preset, merged (what a destination has for other attributes stays; with replace: true a preset with other values is sent with /MergeHighPriority, because /Merge keeps them). from[0] goes to to[0] and so on; with more destinations from is repeated (6 lamps to 12). " +
         "Only the presets listed are touched, plus the presets those refer to (the console clones them too; a warning says so). A preset's global values belong to a whole fixture type, so they are set for every fixture of the destination's type (warned). " +
         "Reads first: the fixtures and presets exist and no preset is locked; a preset that stores nothing for the sources, or already the same for the destinations, is skipped. Refused while a destination already has another value for the same attribute, unless replace: true. preview: true lists the plan and commands. " +
         "Read back: every destination has its source's values and nothing else in the preset changed (the console answers OK even when it copied nothing). Values are copied in percent: a position or gobo can look different on another lamp type. Cues that hold values of their own are not touched.",
