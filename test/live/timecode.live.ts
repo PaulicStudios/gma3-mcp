@@ -128,6 +128,17 @@ liveTest(`SB-08: a timed cue show built, read back and played (Timecode ${TC}, S
   assert.equal(stopped.playing, false);
   assert.ok(stopped.cursorSeconds > 1 && stopped.cursorSeconds < 2.5, `the cursor stayed where it stopped (${stopped.cursorSeconds})`);
 
+  // 3b. Single events: moved, given another cue, added and removed; the rest untouched (bridge 0.62.0).
+  const eventsOf = async (i: number) => (await call("gma3_timecodes", { timecode: TC })).result.tracks[i].events.map((e: any) => [e.seconds, e.action, e.cue?.cue ?? null]);
+  const [was, other] = [await eventsOf(0), await eventsOf(1)];
+  const goto = was.find((e: any) => e[1] === "goto");
+  const away = await call("gma3_edit_timecode", { timecode: TC, sequence: CUES, edits: [{ op: "move", action: "goto", by: 0.125 }, { op: "change", action: "goto", new_cue: 3 }, { op: "add", at: 3.75, action: "go" }] });
+  ok(away, "edit: move, change, add");
+  assert.deepEqual((await eventsOf(0)).filter((e: any) => e[1] === "goto"), [[goto[0] + 0.125, "goto", 3]]);
+  const back = await call("gma3_edit_timecode", { timecode: TC, sequence: CUES, edits: [{ op: "move", action: "goto", to: goto[0] }, { op: "change", action: "goto", new_cue: goto[2] }, { op: "remove", at: 3.75 }] });
+  ok(back, "edit: back, with a removal");
+  assert.deepEqual([await eventsOf(0), await eventsOf(1)], [was, other], "every event reads as before");
+
   // 4. A deleted target; replace mode.
   await run(`Off Sequence ${FLASH}`, `Delete Sequence ${FLASH} /NoConfirmation`);
   const orphan = (await call("gma3_timecodes", { timecode: TC })).result;

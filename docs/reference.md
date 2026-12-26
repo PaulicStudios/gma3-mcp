@@ -636,7 +636,11 @@ Timecode events have no command-line address, so two ops reach them (evidence:
   - `set_target {group, track, target: "Sequence N"}` (sequences only in this release);
   - `add_events {group, track, range?, events: [{raw, token, status?, cue?: "Sequence S Cue C"}]}`. It appends in
     the given order to the range's command subtrack, created on first use. That needs the target to be set in an
-    earlier request (`[not-ready]` otherwise). Every event is validated before the first is appended.
+    earlier request (`[not-ready]` otherwise). Every event is validated before the first is appended;
+  - `edit_events {group, track, range?, subtrack, count, changes?: [{index, was: {raw, token}, raw?, cue?}], removes?:
+    [{index, was}], check?}` (0.62.0). Changes the time or the cue of stored events, then removes events from the end.
+    `count` and `was` are what the caller read: any difference is refused (`[changed]`). Everything is checked before the
+    first write; `check: true` stops there. A removal that leaves another count than expected stops with `[partial]`.
 
   Target and cue references go through the bridge's guarded object lookup, so an executor range is expanded or refused
   (`[unsafe-range]`) and never reaches `ObjectList`.

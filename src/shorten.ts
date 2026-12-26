@@ -721,6 +721,7 @@ export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
   gma3_show_files: { first: (r) => without(r, "tool") },
   gma3_timecodes: { decimals: 5 },
   gma3_timecode_transport: { first: operation(), decimals: 5 },
+  gma3_edit_timecode: { first: operation(), decimals: 5 },
   gma3_agenda: { first: (r) => without(r, "tool") },
   gma3_pool_details: { first: operation() },
   gma3_fixtures: { first: listing },

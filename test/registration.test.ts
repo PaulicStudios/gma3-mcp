@@ -146,6 +146,7 @@ const WORKFLOW_TOOLS = [
   "gma3_run_macro",
   "gma3_timecodes",
   "gma3_build_timecode",
+  "gma3_edit_timecode",
   "gma3_timecode_transport",
   "gma3_stored_values",
   // Show analysis (read-only)

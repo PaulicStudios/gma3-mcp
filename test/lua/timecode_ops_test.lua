@@ -77,6 +77,8 @@ local function handle(def)
 end
 function methods.Count(u) return #registry[u].kids end
 function methods.Ptr(u, i) return registry[u].kids[i] end
+-- As the console's Remove: returns nothing. `stuck`: it keeps the child.
+function methods.Remove(u, i) if not registry[u].stuck then table.remove(registry[u].kids, i) end end
 function methods.HasActivePlayback(u) return registry[u].playing == true end
 function methods.Set(u, name, v)
   local def = registry[u]
@@ -160,7 +162,7 @@ end
 
 
 local r = request("ping")
-check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.61.0", J(r))
+check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.62.0", J(r))
 
 r = request("timecode.read", { timecode = 902 })
 check("a missing show is not found", not r.ok and r.code == "not-found", J(r))
@@ -242,6 +244,47 @@ check("an executor-range cue never reaches ObjectList", not r.ok and not rangeCa
 nativeCalls = {}
 r = request("timecode.edit", { timecode = 901, action = "set_target", group = 1, track = 1, target = "Page 1.* " })
 check("a wildcard executor target is refused unsafe-range", not r.ok and r.code == "unsafe-range" and #nativeCalls <= 1, J({ r = r, calls = nativeCalls }))
+
+-- edit_events: single events moved, given another cue or removed; the rest untouched (0.62.0).
+do
+  local st = registry[registry[registry[registry[tc].kids[1]].kids[2]].kids[1]].kids[1]
+  local function edit(args)
+    args.timecode, args.action, args.group, args.track, args.subtrack = 901, "edit_events", 1, 1, 1
+    args.count = args.count or registry[st].kids and #registry[st].kids
+    return request("timecode.edit", args)
+  end
+  local function raws()
+    local out = {}
+    for _, e in ipairs(registry[st].kids) do out[#out + 1] = registry[e].props.rawtime end
+    return table.concat(out, ",")
+  end
+  local function was(i) local e = request("timecode.read", { timecode = 901 }).result.events[i]; return { raw = e.raw, token = e.token } end
+  local start = raws()
+  local w1, w2, w6 = was(1), was(2), was(6)
+  for _, b in ipairs({
+    { { changes = { { index = 1, was = w1, raw = 5 }, { index = 9, was = w1, raw = 5 } } }, "index must be 1 to 6" },
+    { { changes = { { index = 1, was = w2, raw = 5 } } }, "not what was read before" },
+    { { changes = { { index = 1, was = w1, raw = 5 } }, removes = { { index = 1, was = w1 } } }, "named twice" },
+    { { changes = { { index = 1, was = w1, raw = 5 }, { index = 2, was = w2, raw = -1 } } }, "raw must be a non-negative integer" },
+    { { changes = { { index = 1, was = w1, raw = 5 }, { index = 2, was = w2, cue = "Sequence 908 Cue 9" } } }, "is not a cue" },
+    { { changes = { { index = 1, was = w1 } } }, "needs raw or cue" },
+    { { changes = { { index = 1, was = w1, raw = 5 } }, count = 5 }, "6 events, 5 expected" },
+    { {}, "non-empty list" },
+  }) do
+    r = edit(b[1])
+    check("edit_events refused before anything is written: " .. b[2], not r.ok and r.error:find(b[2], 1, true) and raws() == start, J(r))
+  end
+  r = edit({ changes = { { index = 1, was = w1, raw = 5 } }, removes = { { index = 6, was = w6 } }, check = true })
+  check("edit_events check writes nothing", r.ok and r.result.checked == 2 and raws() == start, J(r))
+  r = edit({ changes = { { index = 1, was = w1, raw = 41943040 } }, removes = { { index = 2, was = w2 }, { index = 6, was = w6 } } })
+  check("edit_events moves one event and removes two, last first", r.ok and r.result.changed == 1 and r.result.removed == 2 and r.result.count == 4 and raws() == "41943040,50331648,8388608,25165824", J({ r, raws() }))
+  r = edit({ changes = { { index = 2, was = { raw = 50331648, token = was(2).token }, cue = "Sequence 908 Cue 2" } } })
+  check("edit_events gives an event another cue and keeps its time", r.ok and raws() == "41943040,50331648,8388608,25165824", J(r))
+  registry[st].stuck = true
+  r = edit({ removes = { { index = 1, was = was(1) } } })
+  check("an event the console keeps is reported", not r.ok and r.code == "partial" and r.error:find("was not removed", 1, true), J(r))
+  registry[st].stuck = nil
+end
 
 r = request("timecode.edit", { timecode = 901, action = "play" })
 check("there is no play action", not r.ok and r.code == "bad-args", J(r))

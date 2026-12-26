@@ -1,21 +1,24 @@
 # Timecode shows (SB-08)
 
-Three tools author and run timecode shows from structured timestamps, with no manual timeline placement:
+Four tools author and run timecode shows from structured timestamps, with no manual timeline placement:
 - `gma3_timecodes` reads the timecode pool, one show, and optionally the timecode slots;
 - `gma3_build_timecode` creates a show, replaces its tracks or appends tracks: sequence tracks of cue events at
   explicit times;
+- `gma3_edit_timecode` moves, adds, removes or re-cues single events and leaves everything else as it is;
 - `gma3_timecode_transport` plays, stops, rewinds or seeks a show, then observes it and checks the events it crossed.
 
 **Building never plays or records.** Only `gma3_timecode_transport` sends `Go`, `Off`, `Top` or writes the cursor. No
 tool records.
 
 Bridge **0.25.0** adds `timecode.read` and `timecode.edit` (see [the bridge protocol](../reference.md#timecode-shows-plugin-v0250-sb-08)).
+Bridge **0.62.0** adds `edit_events` to it, which `gma3_edit_timecode` needs to move, change or remove an event.
 Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
 
 | Tool | Changes | Programmer |
 | --- | --- | --- |
 | `gma3_timecodes` | nothing (read-only) | untouched |
 | `gma3_build_timecode` | one timecode show: its name, settings, and one track group with its tracks and events | untouched |
+| `gma3_edit_timecode` | the named events of one show | untouched |
 | `gma3_timecode_transport` | **plays, stops, rewinds or moves the cursor**: whatever the events do | untouched |
 
 ## The things to know first
@@ -118,6 +121,38 @@ setting the length were done by hand on a console (onPC 2.5.1); the tool's own c
   - for `append`, the earlier groups.
 
   `played: false` and `recorded: false` are part of every result.
+
+## `gma3_edit_timecode`
+
+`{timecode, edits, sequence?, group?, track?, fps?, allow_unpaired?, preview?, verify?}`. For a few changed times: nothing is
+rebuilt, so other events, tracks, the sound and the settings are never touched.
+
+| `op` | Fields |
+| --- | --- |
+| `move` | which event(s), and `to` (a time, one event) or `by` (seconds, negative = earlier) |
+| `remove` | which event(s) |
+| `change` | which `goto` event(s), and `new_cue` |
+| `add` | `at`, `action`, `cue` for goto, as in `gma3_build_timecode` |
+
+- **Which event:** `cue` (of a goto event), `at` (its time now, within 5 ms, or half a frame with `fps`) and / or `action`.
+  Exactly one event must match; otherwise the call is refused and names the matches or the nearest events. `from` / `until`
+  mean every event in that range, both ends included: `{op: "move", from: 90, by: 0.25}` moves the rest of a song.
+- All edits refer to the show as it is before the call. One event can be moved and changed in one call, not named twice for the
+  same thing. At most 500 edits and 2000 events per call.
+- `sequence` (or `group` and `track`), for the call or per edit, is needed only when the show has several sequence tracks.
+- An event's action is changed by removing it and adding a new one.
+- Refused before anything is sent: a playing or locked show, one that was not read completely, missing cues, presses and
+  releases that no longer pair up (`allow_unpaired: true`), an older bridge. The bridge checks every event against what was
+  read; a show that changed in between is refused.
+- Order: changes, new events, removals, at most 100 events per request. A length longer than the last event (a song's) is
+  written again only when the console let it follow the events.
+- Verification compares the whole show with the plan: the edited events, and that every other event, track, target and time
+  range reads as before. After a failed step the show is read too, and `verification` says what differs from the plan.
+- There is no undo. `edits` in the result has the old time and cue of each event; removed events are listed in full.
+
+Setting the time and the cue of an event is what building does on a new event. Doing it on an existing event, and removing one
+(Lua `Remove` on the subtrack, checked by the count), are **not verified on a console yet**; `test/live/timecode.live.ts`
+does.
 
 ## `gma3_timecode_transport`
 

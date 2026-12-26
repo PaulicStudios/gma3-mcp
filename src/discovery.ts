@@ -26,7 +26,7 @@ export const TASK_TOOLS: ReadonlyArray<{ task: string; tools: readonly string[] 
   { task: "macros and their dialogs", tools: ["gma3_store_macro", "gma3_edit_macro_line", "gma3_run_macro", "gma3_macros", "gma3_dialog"] },
   { task: "console variables ($name)", tools: ["gma3_variables", "gma3_set_variable"] },
   { task: "tags, kill types, tagged objects", tools: ["gma3_tags", "gma3_assign_tag", "gma3_store_tag", "gma3_delete_tag", "gma3_configure_tag", "gma3_playback"] },
-  { task: "timecode shows, agenda", tools: ["gma3_build_timecode", "gma3_timecode_transport", "gma3_timecodes", "gma3_store_agenda", "gma3_agenda"] },
+  { task: "timecode shows, agenda", tools: ["gma3_build_timecode", "gma3_edit_timecode", "gma3_timecode_transport", "gma3_timecodes", "gma3_store_agenda", "gma3_agenda"] },
   { task: "DMX output, Art-Net, sACN", tools: ["gma3_dmx_output", "gma3_configure_dmx_output", "gma3_dmx", "gma3_fixture_output", "gma3_network_output"] },
   { task: "OSC", tools: ["gma3_osc", "gma3_configure_osc", "gma3_test_osc_input"] },
   { task: "save, load, list shows; undo tool calls", tools: ["gma3_save_show", "gma3_load_show", "gma3_show_files", "gma3_undo"] },
@@ -42,7 +42,7 @@ export const OBSERVING_TOOLS: ReadonlyArray<{ tool: string; what: string }> = [
   { tool: "gma3_observe_values", what: "programmer or DMX output values over time" },
   { tool: "gma3_build_chase", what: "one cycle of the chase it built" },
   { tool: "gma3_run_macro", what: "a macro's running line" },
-  { tool: "gma3_timecode_transport", what: "a timecode show's cursor, the sequences it fires" },
+  { tool: "gma3_timecode_transport", what: "a timecode show's cursor" },
 ];
 
 /** Tools with a batch form (SU-12): one call with a list, each item with the single form's checks and read-back. */

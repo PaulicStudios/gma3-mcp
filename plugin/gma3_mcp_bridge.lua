@@ -157,7 +157,7 @@ local my_handle     = select(4, ...)
 local socket = require("socket")
 local json   = require("json")
 
-local VERSION      = "0.61.0"
+local VERSION      = "0.62.0"
 local DEFAULT_PORT = 9800
 -- Execution policy defaults for the "lua" op (see header). Changed per start with the
 -- "luatime=<ms>" / "luasteps=<n>" tokens, or at runtime with "lua on|off".
@@ -8295,10 +8295,77 @@ ops["timecode.read"] = function(args)
   return out
 end
 
+-- edit_events (0.62.0): move events, give them another cue, or remove them, and leave every other event as it is.
+-- args: { range?, subtrack, count, changes? = [ { index, was = { raw, token }, raw?, cue? } ], removes? = [ { index, was } ],
+-- check? }. index is the storage position; `count` and `was` say what the caller read there: anything else means that
+-- the track changed since, and nothing is touched. check = true validates only. Everything is checked before the first
+-- write; removals run last and from the end, so that no index moves under a later one.
+local function tcEditEvents(args, t)
+  local r = tcNth(t, "TimeRange", args.range or 1, "time range")
+  local st = tcNth(r, nil, args.subtrack, "subtrack")
+  if safeCall(st, "GetClass") ~= "CmdSubTrack" then raise("[unsupported] subtrack " .. tostring(args.subtrack) .. " is a " .. tostring(safeCall(st, "GetClass")) .. ", not a command subtrack") end
+  local changes, removes = args.changes or {}, args.removes or {}
+  if type(changes) ~= "table" or type(removes) ~= "table" or #changes + #removes == 0 then raise("[bad-args] changes or removes must be a non-empty list") end
+  local before = st:Count()
+  if tonumber(args.count) ~= before then raise(string.format("[changed] the subtrack has %d events, %s expected", before, tostring(args.count))) end
+  local used = {}
+  local function at(what, i, x)
+    local index = type(x) == "table" and tonumber(x.index)
+    if not index or index ~= math.floor(index) or index < 1 or index > before then raise(string.format("[bad-args] %s[%d].index must be 1 to %d", what, i, before)) end
+    if used[index] then raise(string.format("[bad-args] %s[%d]: event %d is named twice", what, i, index)) end
+    used[index] = true
+    local e = st:Ptr(index)
+    if not isHandle(e) or safeCall(e, "GetClass") ~= "CmdEvent" then raise(string.format("[not-found] event %d is not a command event", index)) end
+    local now = tcEvent(e, index)
+    if type(x.was) ~= "table" or now.raw == nil or now.raw ~= tonumber(x.was.raw) or now.token ~= x.was.token then
+      raise(string.format("[changed] event %d is %s at %s, not what was read before", index, tostring(now.token), tostring(now.raw)))
+    end
+    return e, index
+  end
+  local plan, drop = {}, {}
+  for i, x in ipairs(changes) do
+    local e, index = at("changes", i, x)
+    local raw, cue
+    if x.raw ~= nil then
+      raw = tonumber(x.raw)
+      if not raw or raw ~= math.floor(raw) or raw < 0 then raise(string.format("[bad-args] changes[%d].raw must be a non-negative integer", i)) end
+    end
+    if x.cue ~= nil then
+      local list = objectList(tostring(x.cue))
+      cue = list and list[1]
+      if not isHandle(cue) or safeCall(cue, "GetClass") ~= "Cue" then raise(string.format("[not-found] changes[%d].cue %s is not a cue", i, tostring(x.cue))) end
+    end
+    if raw == nil and cue == nil then raise(string.format("[bad-args] changes[%d] needs raw or cue", i)) end
+    plan[i] = { event = e, index = index, raw = raw, cue = cue }
+  end
+  for i, x in ipairs(removes) do
+    local _, index = at("removes", i, x)
+    drop[i] = index
+  end
+  table.sort(drop, function(a, b) return a > b end)
+  if args.check == true then return { action = "edit_events", checked = #plan + #drop } end
+  for i, p in ipairs(plan) do
+    local okS, err = pcall(function()
+      if p.raw then p.event:Set("RawTime", p.raw) end
+      if p.cue then p.event:Set("CueDestination", p.cue) end
+    end)
+    if not okS then raise({ code = "partial", message = string.format("event %d could not be changed: %s", p.index, tostring(err)), changed = i - 1, removed = 0 }) end
+  end
+  for i, index in ipairs(drop) do
+    local okR, err = pcall(st.Remove, st, index)
+    -- Remove() returns nothing: the count says whether the event went. No second try: it could take the next event.
+    local left = st:Count()
+    if not okR or left ~= before - i then
+      raise({ code = "partial", message = string.format("event %d was not removed (%d events, %d expected)%s", index, left, before - i, okR and "" or ": " .. tostring(err)), changed = #plan, removed = i - 1 })
+    end
+  end
+  return { action = "edit_events", changed = #plan, removed = #drop, count = st:Count() }
+end
+
 -- One structural step per request (see above). Every argument is checked before anything is appended.
 ops["timecode.edit"] = function(args)
   local action = args.action
-  if action ~= "add_group" and action ~= "add_track" and action ~= "set_target" and action ~= "add_events" then raise("[bad-args] action must be add_group, add_track, set_target or add_events") end
+  if action ~= "add_group" and action ~= "add_track" and action ~= "set_target" and action ~= "add_events" and action ~= "edit_events" then raise("[bad-args] action must be add_group, add_track, set_target, add_events or edit_events") end
   local tc = tcShow(args.timecode)
   if action == "add_group" then
     local g = tc:Append("TrackGroup")
@@ -8359,7 +8426,7 @@ ops["timecode.edit"] = function(args)
     end
     return { action = action, added = added }
   end
-  raise("[bad-args] action must be add_group, add_track, set_target or add_events")
+  return tcEditEvents(args, t)
 end
 end
 

@@ -6,6 +6,7 @@
  *                            optionally the 16 timecode slots
  *   gma3_build_timecode      create a show, replace its tracks or append tracks: sequence tracks of cue events at
  *                            explicit times; never plays or records
+ *   gma3_edit_timecode       move, add, remove or re-cue single events; the rest stays (timecodeedit.ts, bridge 0.62.0)
  *   gma3_timecode_transport  play (Go), stop (Off), rewind (Top) or seek (Cursor), then observe the cursor and the target
  *                            sequences and check the events crossed against what they should have done
  *
@@ -41,6 +42,7 @@ import {
   type Verification,
 } from "../results.js";
 import { ValidationError, Validator, finiteNumber } from "../validate.js";
+import { editTimecode, editTimecodeSchema } from "./timecodeedit.js";
 
 // ---------------------------------------------------------------------------
 // Time
@@ -220,7 +222,7 @@ export function pairProblems(events: EventSpec[]): string[] {
 // Reading
 // ---------------------------------------------------------------------------
 
-interface RawEvent {
+export interface RawEvent {
   group: number;
   track: number;
   range: number;
@@ -233,6 +235,8 @@ interface RawEvent {
   status?: string;
   cue?: { addr?: string; name?: string; no?: number; sequence?: number; invalid?: boolean } | null;
   executeCommand?: string;
+  fadeOverride?: string;
+  note?: string;
 }
 
 export interface TimecodeRead {
@@ -426,8 +430,19 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Events per timecode.edit add_events request: a longer track is sent in several requests, in time order (#145). */
 export const TC_EVENTS_PER_REQUEST = 100;
 
+/** Why an existing show is not changed: only one read completely, as unlocked and as stopped is; unknown is never taken as safe. */
+export function changeRefusal(b: TimecodeRead, ref: string): string | undefined {
+  if (b.truncated) return `${ref} was not read completely; nothing is changed`;
+  const lock = b.settings.Lock;
+  if (typeof lock !== "string") return `the Lock of ${ref} could not be read; nothing is changed on a show that may be locked`;
+  if (!/^(no)?$/i.test(lock.trim())) return `${ref} is locked`;
+  if (typeof b.playing !== "boolean") return `whether ${ref} is playing could not be read; nothing is changed on a show that may be playing`;
+  if (b.playing) return `${ref} is playing; stop it first (gma3_timecode_transport stop)`;
+  return undefined;
+}
+
 /** Runs `timecode.edit`, retrying a not-ready step (the console builds children on the next frame). */
-async function edit(bridge: Gma3Bridge, args: Record<string, unknown>, t: number, name: string): Promise<StepResult> {
+export async function edit(bridge: Gma3Bridge, args: Record<string, unknown>, t: number, name: string): Promise<StepResult> {
   for (let attempt = 0; ; attempt++) {
     try {
       const res = await bridge.request("timecode.edit", args, t);
@@ -553,14 +568,9 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
           const b = before as TimecodeRead | null;
           if (mode === "create" && b) return asRead({ name: "read_timecode", status: "failed", error: `${ref} already exists (${b.groups.length} track group(s), ${b.eventCount} event(s)); use mode replace or append` });
           if (mode !== "create" && !b) return asRead({ name: "read_timecode", status: "failed", error: `${ref} does not exist; use mode create` });
-          if (b?.truncated) return asRead({ name: "read_timecode", status: "failed", error: `${ref} was not read completely; nothing is changed` });
-          // An existing show is changed only when it was read as unlocked and stopped: unknown is never taken as safe.
           if (b) {
-            const lock = b.settings.Lock;
-            if (typeof lock !== "string") return asRead({ name: "read_timecode", status: "failed", error: `the Lock of ${ref} could not be read; nothing is changed on a show that may be locked` });
-            if (!/^(no)?$/i.test(lock.trim())) return asRead({ name: "read_timecode", status: "failed", error: `${ref} is locked` });
-            if (typeof b.playing !== "boolean") return asRead({ name: "read_timecode", status: "failed", error: `whether ${ref} is playing could not be read; nothing is changed on a show that may be playing` });
-            if (b.playing) return asRead({ name: "read_timecode", status: "failed", error: `${ref} is playing; stop it first (gma3_timecode_transport stop)` });
+            const refusal = changeRefusal(b, ref);
+            if (refusal) return asRead({ name: "read_timecode", status: "failed", error: refusal });
             if (mode === "replace" && sound === undefined) {
               // Unreadable targets could be sounds: they would be deleted with their group and not come back.
               if (b.readErrors) return asRead({ name: "read_timecode", status: "failed", error: `${b.readErrors} target(s) or child list(s) of ${ref} could not be read, so a sound track cannot be ruled out; replace would remove it. Give sound (its number, or false for none)` });
@@ -1046,7 +1056,7 @@ async function readOnly(fn: () => Promise<unknown>) {
   }
 }
 
-const timeSchema = z.union([z.number(), z.string(), z.object({ frames: z.number(), fps: z.number() })]);
+export const timeSchema = z.union([z.number(), z.string(), z.object({ frames: z.number(), fps: z.number() })]);
 
 export const registerTimecodeTools: RegisterTools = (server, ctx) => {
   server.registerTool(
@@ -1088,6 +1098,20 @@ export const registerTimecodeTools: RegisterTools = (server, ctx) => {
       },
     },
     async (args) => operation(() => buildTimecode(ctx, args)),
+  );
+
+  server.registerTool(
+    "gma3_edit_timecode",
+    {
+      title: "Move, add, remove or re-cue single events of a timecode show",
+      description:
+        "Changes only the named events of an existing timecode show; every other event, track, sound, setting and the show's length stay (use this instead of gma3_build_timecode replace for a few changed times). edits: [{op, ...}]: " +
+        "move {which, to: time | by: seconds, negative = earlier}, remove {which}, change {which, new_cue} (goto events), add {at, action, cue?}. which = cue (of a goto event), at (its time now, within 5 ms, or half a frame with fps) and / or action, and must match exactly one event; from / until instead mean every event in that time range, both ends included (move the rest of a song: {op: \"move\", from: 90, by: 0.25}). All edits refer to the show as it is before the call; one event can be moved and changed in one call. " +
+        "sequence (or group and track) says which track, for all edits or per edit; not needed when the show has one sequence track. Times as in gma3_build_timecode. Changes when an event fires; a cue's fade, delay and content are in the sequence (gma3_edit_cues). " +
+        "Refused before anything is sent: no or several matching events, missing cues, a playing or locked show, one not read completely, presses and releases that no longer pair up (allow_unpaired), a show that changed since it was read. The whole show is read back and compared with the plan, untouched events included. preview: true sends nothing. No undo; removed events are listed in the result. Never plays or records. move, remove and change need bridge 0.62.0.",
+      inputSchema: editTimecodeSchema(),
+    },
+    async (args) => operation(() => editTimecode(ctx, args)),
   );
 
   server.registerTool(

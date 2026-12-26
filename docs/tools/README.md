@@ -36,7 +36,7 @@ the live test procedure on a disposable show.
 | Recipes and cooking (SB-05, bridge 0.24.0; phaser recipes 0.52.1) | `gma3_recipes`, `gma3_edit_recipe`, `gma3_store_recipe_cues`, `gma3_cook_recipes`, `gma3_edit_phaser_recipe` | [recipes.md](recipes.md) |
 | Shared speed and synchronisation (SB-06; sequence links through `gma3_configure_sequence`) | `gma3_speed_masters`, `gma3_configure_speed_master`, `gma3_speed_master_action`, `gma3_observe_tempo` | [speed.md](speed.md) |
 | Macros as show actions (SB-07; authoring never runs a macro) | `gma3_macros`, `gma3_store_macro`, `gma3_edit_macro_line`, `gma3_run_macro` | [macros.md](macros.md) |
-| Timecode shows (SB-08, bridge 0.25.0; building never plays or records) | `gma3_timecodes`, `gma3_build_timecode`, `gma3_timecode_transport` | [timecode.md](timecode.md) |
+| Timecode shows (SB-08, bridge 0.25.0; building never plays or records) | `gma3_timecodes`, `gma3_build_timecode`, `gma3_edit_timecode` (bridge 0.62.0), `gma3_timecode_transport` | [timecode.md](timecode.md) |
 | Pool objects: copy, move, delete, rename with checks (#141, no bridge change) | `gma3_pool_objects` | [pool-objects.md](pool-objects.md) |
 | Filters, worlds, appearances, views (#148, no bridge change; writes unverified on a console) | `gma3_pool_details`, `gma3_store_filter`, `gma3_set_appearance` | [worlds-filters.md](worlds-filters.md) |
 | Agenda: time-of-day and twilight entries that run a sequence, macro, plugin or command (#147, no bridge change; property names and value forms unverified on a console) | `gma3_agenda`, `gma3_store_agenda` | [agenda.md](agenda.md) |

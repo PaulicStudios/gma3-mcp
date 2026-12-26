@@ -59,6 +59,11 @@ class Console {
   dropTarget = false;
   failAddGroup = false;
   failDelete = false;
+  /** edit_events: a bridge without it, a removal or a move the console does not take, a length that follows the events. */
+  oldBridge = false;
+  failRemove = false;
+  ignoreMove = false;
+  lengthFollows = false;
   /** The sounds of the show; a Duration the console does not take. */
   sounds = new Set([2, 3]);
   ignoreDuration = false;
@@ -138,6 +143,26 @@ class Console {
           t.events.push({ raw: e.raw, token: e.token, ...(e.status ? { status: e.status } : {}), ...(m ? { cue: { seq: Number(m[1]), no: Number(m[2]) } } : {}) });
         }
         return { added: (args.events as unknown[]).length };
+      }
+      if (args.action === "edit_events") {
+        if (this.oldBridge) { this.edits.pop(); throw new Error("[bad-args] action must be add_group, add_track, set_target or add_events"); }
+        const a = args as { count: number; check?: boolean; changes?: any[]; removes?: any[] };
+        if (a.count !== t.events.length) throw new Error(`[changed] the subtrack has ${t.events.length} events, ${a.count} expected`);
+        for (const x of [...(a.changes ?? []), ...(a.removes ?? [])]) {
+          const e = t.events[x.index - 1];
+          if (!e || e.raw !== x.was.raw || e.token !== x.was.token) throw new Error(`[changed] event ${x.index} is not what was read before`);
+        }
+        if (a.check) { this.edits.pop(); return { checked: true }; }
+        if (this.failRemove && a.removes) throw new Error("[partial] event was not removed");
+        for (const x of a.changes ?? []) {
+          const e = t.events[x.index - 1];
+          if (x.raw !== undefined && !this.ignoreMove) e.raw = x.raw;
+          const m = x.cue?.match(/^Sequence (\d+) Cue ([\d.]+)$/);
+          if (m) e.cue = { seq: Number(m[1]), no: Number(m[2]) };
+        }
+        for (const x of [...(a.removes ?? [])].sort((p, q) => q.index - p.index)) t.events.splice(x.index - 1, 1);
+        if (this.lengthFollows) s.duration = undefined;
+        return { changed: a.changes?.length ?? 0, removed: a.removes?.length ?? 0 };
       }
       throw new Error("[bad-args] action");
     });
@@ -551,4 +576,112 @@ test("the read skew covers the whole sample: a slow playback-status read does no
   assert.ok(go.observed.cursor < 0.09 - 0.05, `the change carried a cursor read ~160 ms earlier (${go.observed.cursor})`);
   assert.equal(play.result.verification.status, "matched", JSON.stringify(play.result.verification));
   assert.match(play.result.verification.checked, /- 0\.(1[6-9]|[2-9]\d) s read skew/, "the skew includes the slow read");
+});
+
+// ---------------------------------------------------------------------------
+// gma3_edit_timecode
+// ---------------------------------------------------------------------------
+
+const eventsOf = (track = 0) => con.shows.get(901)!.groups[0][track].events.map((e) => `${e.token}${e.cue ? ` ${e.cue.no}` : ""}@${Math.round((e.raw / RAW_PER_SECOND) * 1000) / 1000}`);
+const SONG = [{ sequence: 908, events: [{ at: 1, action: "goto", cue: 1 }, { at: 2, action: "goto", cue: 2 }, { at: 3, action: "goto", cue: 3 }, { at: 4, action: "goto", cue: 1 }, { at: 5, action: "off" }] }];
+async function song(extra: Record<string, unknown> = {}) {
+  const r = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: SONG, sound: 2, duration: 100, ...extra });
+  assert.equal(r.result.verification.status, "matched", r.text);
+  con.commands = [];
+  con.edits = [];
+}
+
+test("edit: one cue moved by its number; the other events, the sound and the length stay, nothing is rebuilt", async () => {
+  await song();
+  con.lengthFollows = true;
+  const { result } = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "move", cue: 2, to: "0:02.250" }] });
+  assert.equal(result.outcome, "succeeded", JSON.stringify(result));
+  assert.equal(result.verification.status, "matched", JSON.stringify(result.verification));
+  assert.deepEqual(eventsOf(), ["Goto 1@1", "Goto 2@2.25", "Goto 3@3", "Goto 1@4", "Off@5"]);
+  assert.equal(con.shows.get(901)!.groups[0][1].sound, 2);
+  assert.deepEqual(con.edits, ["edit_events"], "one edit, no group, track or target touched");
+  assert.deepEqual(con.commands, ['Set Timecode 901 Property "Duration" "1m40"'], "only the length is put back where the console let it follow the events");
+  assert.deepEqual(result.counts, { moved: 1, changed: 0, removed: 0, added: 0, untouched: 4 });
+  assert.equal(result.show.durationSeconds, 100);
+});
+
+test("edit: move, change, remove and add in one call, each on the show as it was before", async () => {
+  await song();
+  const { result } = await h.callJson("gma3_edit_timecode", { timecode: 901, sequence: 908, edits: [
+    { op: "move", cue: 3, by: -0.5 }, { op: "change", cue: 3, new_cue: 2 }, { op: "remove", at: 4 }, { op: "remove", action: "off" }, { op: "add", at: 6, action: "goto", cue: 3 },
+  ] });
+  assert.equal(result.verification?.status, "matched", JSON.stringify(result));
+  assert.deepEqual(eventsOf(), ["Goto 1@1", "Goto 2@2", "Goto 2@2.5", "Goto 3@6"]);
+  assert.deepEqual(result.edits[2], { edit: 2, op: "remove", sequence: 908, action: "goto", cue: 1, at: "0:00:04.000" });
+  assert.deepEqual(con.commands, [], "the length stayed, so it is not written");
+});
+
+test("edit: a time range moves together, in requests of at most TC_EVENTS_PER_REQUEST events; removals too", async () => {
+  const events = Array.from({ length: 250 }, (_, i) => ({ at: i + 1, action: "goto", cue: 1 + (i % 3) }));
+  await song({ tracks: [{ sequence: 908, events }], duration: 400 });
+  const moved = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "move", from: 21, by: 0.25 }] });
+  assert.equal(moved.result.verification.status, "matched", moved.text);
+  assert.equal(moved.result.counts.moved, 230);
+  assert.deepEqual(con.edits, ["edit_events", "edit_events", "edit_events"]);
+  assert.deepEqual(eventsOf().slice(19, 22), ["Goto 2@20", "Goto 3@21.25", "Goto 1@22.25"]);
+  const removed = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "remove", from: 2, until: 220.25 }, { op: "add", at: 300, action: "off" }] });
+  assert.equal(removed.result.verification.status, "matched", removed.text);
+  assert.equal(eventsOf().length, 250 - 219 + 1);
+  assert.equal(removed.result.edits[0].removed.length ?? removed.result.edits[0].removed.rows.length, 219);
+});
+
+test("edit: refused with nothing sent: no match, several matches, a missing cue, two edits of one event, an unpaired press, playing, an old bridge", async () => {
+  await song();
+  const start = eventsOf();
+  const cases: Array<[Record<string, unknown>, RegExp]> = [
+    [{ edits: [{ op: "move", at: 2.3, to: 3 }] }, /no event of Sequence 908 matches; the nearest: goto cue 2 at 0:00:02\.000/],
+    [{ edits: [{ op: "move", cue: 1, to: 3 }] }, /2 events match \(goto cue 1 at 0:00:01\.000, goto cue 1 at 0:00:04\.000\)/],
+    [{ edits: [{ op: "change", cue: 2, new_cue: 9 }] }, /not in the show: Sequence 908 Cue 9/],
+    [{ edits: [{ op: "change", action: "off", new_cue: 1 }] }, /names no cue/],
+    [{ edits: [{ op: "move", cue: 2, to: 3 }, { op: "remove", at: 2 }] }, /already named by another edit/],
+    [{ edits: [{ op: "move", cue: 2, by: -3 }] }, /before the start/],
+    [{ edits: [{ op: "add", at: 2, action: "flash_press" }] }, /never released/],
+    [{ sequence: 909, edits: [{ op: "remove", at: 2 }] }, /no such sequence track \(the show has group 1 track 1 = Sequence 908\)/],
+    [{ edits: [{ op: "remove" }] }, /say which event/],
+    [{ edits: [{ op: "move", cue: 2 }] }, /needs either to .* or by/],
+    [{ edits: [{ op: "move", from: 1, to: 5 }] }, /moved with by, not to/],
+    [{ edits: [{ op: "remove", cue: 2, to: 5 }] }, /to does not go with op remove/],
+  ];
+  for (const [args, why] of cases) {
+    const r = await h.callJson("gma3_edit_timecode", { timecode: 901, ...args });
+    assert.equal(r.isError, true, r.text);
+    assert.match(r.result.summary, why);
+  }
+  con.oldBridge = true;
+  const old = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "add", at: 7, action: "go" }, { op: "remove", cue: 2 }] });
+  assert.match(old.result.summary, /needs bridge 0\.62\.0/);
+  con.oldBridge = false;
+  con.shows.get(901)!.playing = { since: Date.now(), from: 0 };
+  const playingShow = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "move", cue: 2, to: 3.5 }] });
+  assert.match(playingShow.result.summary, /is playing; stop it first/);
+  assert.deepEqual(eventsOf(), start);
+  assert.deepEqual([con.edits, con.commands], [[], []]);
+});
+
+test("edit: preview sends nothing; a move the console drops is a mismatch; a failed removal says that part may be stored; nothing to do is said", async () => {
+  await song();
+  const start = eventsOf();
+  const p = await h.callJson("gma3_edit_timecode", { timecode: 901, preview: true, edits: [{ op: "move", cue: 2, to: 3 }] });
+  assert.equal(p.result.preview, true);
+  assert.deepEqual(p.result.edits, [{ edit: 0, op: "move", sequence: 908, action: "goto", cue: 2, at: "0:00:02.000", to: "0:00:03.000" }]);
+  assert.match(p.result.warnings.join(), /several events of one track at 0:00:03\.000/);
+  assert.deepEqual([eventsOf(), con.edits], [start, []]);
+  const same = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "move", cue: 2, to: 2 }] });
+  assert.match(same.result.summary, /already is as asked/);
+  assert.deepEqual(con.edits, []);
+  con.ignoreMove = true;
+  const kept = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "move", cue: 2, to: 2.5 }] });
+  assert.equal(kept.result.verification.status, "mismatched");
+  assert.match(kept.result.verification.detail, /event 2 on track 1 of group 1 reads goto cue 2 at 0:00:02\.000, not goto cue 2 at 0:00:02\.500/);
+  con.ignoreMove = false;
+  con.failRemove = true;
+  const half = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "move", cue: 2, to: 2.5 }, { op: "remove", cue: 3 }] });
+  assert.equal(half.result.outcome, "partial", half.text);
+  assert.match(half.result.warnings.join(), /some of the edits may be stored/);
+  assert.match(half.result.verification.detail, /has 5 event\(s\), 4 expected/);
 });
