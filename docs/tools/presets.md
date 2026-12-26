@@ -155,7 +155,8 @@ is a separate change.
 
 Values that differ from fixture to fixture (positions) go in `table` instead of `looks`: `{attributes: ["Pan", "Tilt"], unit:
 "percent_fine", rows: [[101, 47.2, 79.1], ["102 Thru 104", 50, null]]}`. Rows with the same values become one look, `null`
-leaves the attribute out, a fixture may appear once. A preset takes up to 64 looks (a cue 16).
+leaves the attribute out, a fixture may appear once. A preset takes up to 64 looks (a cue 16): more
+different rows go in parts, the later ones with `existing: "merge"`.
 
 ## `gma3_preset`
 

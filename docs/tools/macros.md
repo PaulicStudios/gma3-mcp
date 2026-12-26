@@ -145,7 +145,8 @@ groups into them. The macro holds a pair of lines per shared group, `Copy Group 
 
 - `macros` alone reads the table: shared group, name, source group per macro.
 - `add: [{group, name?, from: [one source per macro, in the order of macros]}]` adds a pair or changes the existing one in
-  place; `remove: [groups]` deletes the pairs (the groups stay). Other lines (`Off Sequence`, `Cook`) keep their place.
+  place; `remove: [groups]` deletes the pairs (the groups stay). Other lines (`Off Sequence`, `Cook`) keep their place. A switched-off
+  line of a pair in `add` is switched on (with a warning).
 - `apply: <macro>` also copies the changed groups now, from that macro's sources; no macro is run.
 - Every source group must exist, a locked macro is refused, `preview: true` returns the planned edits. The macros are read
   back line by line, an applied group member by member.

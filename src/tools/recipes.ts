@@ -1550,6 +1550,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
       followSteps.push({ name, status, op: tool, ...(status === "succeeded" ? {} : { error: r.summary }) });
       after.push({ what, result: r });
       if (status !== "succeeded") stop = `${name} did not succeed`;
+      else if (r.verification.status === "mismatched") stop = `${name} did not read back as written`;
     };
     if (withTimes.length) await follow("cue_times", "gma3_edit_cues", "the cues' times", (held) => editCues(held, { sequence, edits: withTimes.map((c) => ({ cue: c.target.cue, ...c.times })) }));
     if (events.length) await follow("goto_events", "gma3_edit_timecode", `the goto events in Timecode ${timecode}`, (held) => editTimecode(held, { timecode, sequence, edits: events }));

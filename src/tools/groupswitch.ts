@@ -60,23 +60,30 @@ interface Add {
 type Edit = Record<string, unknown> & { macro: number };
 
 /** The line edits of one macro, in order, each against the macro as the ones before it left it. */
-export function planSwitch(macro: number, lines: ReadonlyArray<{ line: number; command: string }>, add: Array<{ group: number; name?: string; source: number }>, remove: number[]): Edit[] {
+export function planSwitch(macro: number, lines: ReadonlyArray<{ line: number; command: string; enabled?: boolean | null; execute?: boolean | null }>, add: Array<{ group: number; name?: string; source: number }>, remove: number[]): Edit[] {
   const work = lines.map((l) => l.command);
+  const off = lines.map((l) => l.enabled === false || l.execute === false);
   const edits: Edit[] = [];
   const pairs = () => switchPairs(work.map((command, i) => ({ line: i + 1, command })));
-  const insert = (at: number, command: string) => { edits.push({ macro, action: "insert", line: at, command, raw: true }); work.splice(at - 1, 0, command); };
-  const set = (at: number, command: string) => { if (work[at - 1] !== command) { edits.push({ macro, action: "set", line: at, command, raw: true }); work[at - 1] = command; } };
+  const insert = (at: number, command: string) => { edits.push({ macro, action: "insert", line: at, command, raw: true }); work.splice(at - 1, 0, command); off.splice(at - 1, 0, false); };
+  // A line that is switched off fills nothing: it is switched on again.
+  const set = (at: number, command: string) => {
+    if (work[at - 1] === command && !off[at - 1]) return;
+    edits.push({ macro, action: "set", line: at, ...(work[at - 1] !== command ? { command, raw: true } : {}), ...(off[at - 1] ? { enabled: true, execute: true } : {}) });
+    work[at - 1] = command;
+    off[at - 1] = false;
+  };
   for (const g of remove) {
     const p = pairs().find((x) => x.target === g);
     if (!p) continue;
-    for (const at of [p.copyLine, ...(p.labelLine !== undefined ? [p.labelLine] : [])].sort((a, b) => b - a)) { edits.push({ macro, action: "remove", line: at, allow_unresolved_dependents: true }); work.splice(at - 1, 1); }
+    for (const at of [p.copyLine, ...(p.labelLine !== undefined ? [p.labelLine] : [])].sort((a, b) => b - a)) { edits.push({ macro, action: "remove", line: at, allow_unresolved_dependents: true }); work.splice(at - 1, 1); off.splice(at - 1, 1); }
   }
   for (const a of add) {
     const all = pairs();
     const p = all.find((x) => x.target === a.group);
     if (p) {
-      if (p.source !== a.source) set(p.copyLine, copyCommand(a.source, a.group));
-      if (a.name !== undefined && p.label !== a.name) p.labelLine !== undefined ? set(p.labelLine, labelCommand(a.group, a.name)) : insert(p.copyLine + 1, labelCommand(a.group, a.name));
+      set(p.copyLine, p.source !== a.source ? copyCommand(a.source, a.group) : work[p.copyLine - 1]);
+      if (a.name !== undefined) p.labelLine !== undefined ? set(p.labelLine, p.label !== a.name ? labelCommand(a.group, a.name) : work[p.labelLine - 1]) : insert(p.copyLine + 1, labelCommand(a.group, a.name));
       continue;
     }
     // After the last pair; in a macro without one before the first Cook, else at the end.
@@ -172,8 +179,9 @@ export async function groupSwitch(ctx: ToolContext, raw: Record<string, unknown>
     const long = before.find((m, i) => m.lines!.length + plans[i].filter((e) => e.action === "insert").length > MAX_LINES);
     if (long) return refuse("plan", `${long.ref} would have more than ${MAX_LINES} lines`);
     const edits = plans.flat();
+    for (const e of edits) if (e.enabled) warnings.push(`Macro ${e.macro} line ${e.line} is switched off; it is switched on, so that the macro fills the group`);
     const said = `${edits.length} line edit(s) in ${plans.filter((p) => p.length).length} of ${macros.length} macro(s)`;
-    if (raw.preview === true) return buildResult({ operation: op, target, steps, warnings, summary: `Preview only; nothing was sent: ${said}.`, extra: { preview: true, plan: edits.map((e) => `Macro ${e.macro} ${e.action} line ${e.line}${e.command !== undefined ? `: ${e.command}` : ""}`) } });
+    if (raw.preview === true) return buildResult({ operation: op, target, steps, warnings, summary: `Preview only; nothing was sent: ${said}.`, extra: { preview: true, plan: edits.map((e) => `Macro ${e.macro} ${e.action} line ${e.line}${e.command !== undefined ? `: ${e.command}` : ""}${e.enabled ? " (switched on)" : ""}`) } });
 
     const held: ToolContext = { ...ctx, mutations: new HeldLock() };
     let verification: Verification = { status: "matched", checked: "every macro already reads as asked" };
@@ -198,7 +206,7 @@ export async function groupSwitch(ctx: ToolContext, raw: Record<string, unknown>
           const ps = switchPairs(m.lines ?? []);
           return [
             ...remove.filter((g) => ps.some((p) => p.target === g)).map((g) => `${m.ref} still fills Group ${g}`),
-            ...add.filter((a) => !ps.some((p) => p.target === a.group && p.source === a.from[i] && (a.name === undefined || p.label === a.name))).map((a) => `${m.ref} does not fill Group ${a.group} from Group ${a.from[i]}`),
+            ...add.filter((a) => !ps.some((p) => p.target === a.group && p.source === a.from[i] && p.enabled && (a.name === undefined || p.label === a.name))).map((a) => `${m.ref} does not fill Group ${a.group} from Group ${a.from[i]}`),
           ];
         });
         if (wrong.length) verification = { status: "mismatched", checked: "the copies and labels asked for", detail: wrong.join("; ") };

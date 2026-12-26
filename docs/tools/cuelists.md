@@ -205,14 +205,18 @@ Swing-, Swing, Swing+. SCurve was written on a console; how the others read back
 Read-only. Many cues of a sequence in one table: name, note, trigger when it is not Go, the times and the transition that are set,
 the command and each recipe line in short (`Group 31 < Preset 4.2 MAtricks 3 XBlock=2`: only what differs from a plain line).
 Group, preset and MAtricks names are listed once. `state: [fixtures]` adds what up to 12 fixtures do in each cue with tracking
-counted in, computed from stored data (`~` tracks in, `*` is an effect); a Release cue ends what was before, after a Break or
-an unread cue it is `?`.
+counted in, computed from stored data (`~` tracks in, `*` is an effect, the relative layer on its own); a fixture that does the
+same as in the cue listed before is left out. A Release cue ends what was before; after a Break or an unread cue, and for values
+of a part with a TrackingDistance from the next cue on, it is `?`. That a relative value leaves the tracked absolute one in
+place is assumed, not verified on a console.
 
 ## gma3_snapshot
 
 Read-only on the console. `save` keeps hashes of sequences (per cue: name, note, trigger, times, command, recipe lines, stored
 values) and presets in the server's memory; `compare` reads them again and names what changed, was added or removed, and counts
-the rest. A save that could not read everything keeps nothing. Snapshots compare within one show file, live until the server
+the rest. A save that could not read everything keeps nothing; in a
+comparison, what could not be read or listed is a problem, never changed or removed. Presets are compared by number, so renaming
+one is one change. Snapshots compare within one show file, live until the server
 restarts, and restore nothing.
 
 ## gma3_build_chase

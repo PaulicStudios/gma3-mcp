@@ -138,7 +138,7 @@ function executorState(item: ObjectSummary | null): ExecutorState {
 function isSameObject(assigned: AssignedObject | null | undefined, seq: AssignedObject): boolean {
   if (!assigned) return false;
   if (assigned.addr && seq.addr) return assigned.addr === seq.addr;
-  if (assigned.class && assigned.index !== undefined && seq.index !== undefined) return assigned.class === "Sequence" && assigned.index === seq.index;
+  if (assigned.class && assigned.index !== undefined && seq.index !== undefined) return assigned.class === (seq.class ?? "Sequence") && assigned.index === seq.index;
   return assigned.name !== undefined && seq.name !== undefined && assigned.name === seq.name;
 }
 

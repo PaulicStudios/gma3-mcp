@@ -77,6 +77,8 @@ export interface PartRead {
   mib: Row;
   ownDataPresent: boolean | null;
   recipes: Row[];
+  /** Children that are no standard recipe line (phaser recipe lines): class and name. */
+  otherChildren?: Row[];
   /** The part's stored rows; [] for a part whose OwnDataPresent is No (not read). */
   rows: PresetRow[];
   /** Why the part's data was not (fully) read; absent when it was. */
@@ -132,6 +134,7 @@ export async function readCue(bridge: Gma3Bridge, sequence: number, cue: string,
       mib: asRow(p.mib),
       ownDataPresent: typeof p.ownDataPresent === "boolean" ? p.ownDataPresent : null,
       recipes: asList(p.recipes).map(asRow),
+      ...(asList(p.otherChildren).length ? { otherChildren: asList(p.otherChildren).map(asRow) } : {}),
       rows: [],
     };
     out.parts.push(part);

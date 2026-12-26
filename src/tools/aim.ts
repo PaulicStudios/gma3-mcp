@@ -13,6 +13,7 @@ import type { Gma3Bridge } from "../bridge.js";
 import { asRead, buildResult, notRequested, stepFromError, validationFailure, type OperationResult } from "../results.js";
 import { Validator, finiteNumber } from "../validate.js";
 import { rowsFor } from "./clone.js";
+import { MAX_PRESET_LOOKS } from "./presetbatch.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { expandFixtures } from "./groups.js";
 import { listFids, type FixtureRow } from "./patch.js";
@@ -46,11 +47,13 @@ export function directionOf(h: Head, pan: number, tilt: number): Direction {
 const vectorOf = (d: Direction): Vec3 => ({ x: Math.cos(d.elevation * D) * Math.sin(d.azimuth * D), y: -Math.cos(d.elevation * D) * Math.cos(d.azimuth * D), z: Math.sin(d.elevation * D) });
 
 /** Every Pan/Tilt pair in range that gives the direction: two tilt sides, each with the pan turns that fit. */
-export function solutions(h: Head, d: Direction): Array<{ pan: number; tilt: number }> {
+export function solutions(h: Head, d: Direction): Array<{ pan: number; tilt: number; anyPan?: true }> {
   const v = quatRotate(inverse(h.q), vectorOf(d));
   const b0 = Math.acos(Math.max(-1, Math.min(1, -v.z)));
-  const out: Array<{ pan: number; tilt: number }> = [];
-  for (const b of b0 < 1e-6 ? [0] : [b0, -b0]) {
+  const out: Array<{ pan: number; tilt: number; anyPan?: true }> = [];
+  // Along the pan axis every pan gives the same direction.
+  if (b0 < 1e-4) return [{ pan: 50, tilt: 50, anyPan: true }];
+  for (const b of [b0, -b0]) {
     const s = Math.sin(b);
     const a0 = Math.abs(s) < 1e-6 ? 0 : Math.atan2(v.x / s, -v.y / s) / D;
     for (const a of [a0 - 360, a0, a0 + 360]) {
@@ -194,16 +197,19 @@ export async function aim(ctx: ToolContext, raw: Record<string, unknown>): Promi
         if (!(len > 0.01)) { skipped.push(`${fid}: ${Number.isFinite(len) ? "the point is at the fixture itself" : "its position could not be read"}`); continue; }
         d = { azimuth: Math.atan2(v3.x, -v3.y) / D, elevation: Math.asin(v3.z / len) / D };
       }
-      const found = solutions(h, d!);
+      const found: Array<{ pan: number; tilt: number; anyPan?: true }> = solutions(h, d!);
       if (!found.length) { skipped.push(`${fid}: out of its pan/tilt range`); continue; }
       const now = near ? valueOf(near, fid) : null;
       if (near && (now === null || typeof now === "string")) warnings.push(`fixture ${fid} has no fixed Pan and Tilt in Preset ${near}: the solution nearest to the middle of its pan is given`);
       const from = now && typeof now !== "string" ? now : { pan: 50, tilt: null };
       // Degrees to move, the larger of the two axes; without a start only the pan counts.
       const cost = (s: { pan: number; tilt: number }) => Math.max((Math.abs(s.pan - from.pan) / 100) * 2 * h.pan, from.tilt === null ? 0 : (Math.abs(s.tilt - from.tilt) / 100) * 2 * h.tilt);
+      for (const s of found) if (s.anyPan) s.pan = from.pan;
       const best = found.reduce((a, b) => (cost(b) < cost(a) - 1e-6 ? b : a));
       rows.push([fid, round(best.pan, 3), round(best.tilt, 3)]);
     }
+    const different = new Set(rows.map((r) => r.slice(1).join("/"))).size;
+    if (different > MAX_PRESET_LOOKS) warnings.push(`${different} different Pan/Tilt pairs: gma3_store_preset takes ${MAX_PRESET_LOOKS} per preset and call, so give it the rows in parts, the later ones with existing: "merge"`);
     return buildResult({ operation: op, target, steps: [step], warnings, verification: notRequested(), summary: `Pan and Tilt for ${rows.length} fixture(s)${skipped.length ? `, ${skipped.length} left out` : ""}; nothing was stored: table goes into gma3_store_preset (presets: [{preset, table}]) as it is.`, extra: { table: { attributes: ["Pan", "Tilt"], unit: "percent_fine", rows }, ...common } });
   } catch (err) {
     return buildResult({ operation: op, target, steps: [asRead(stepFromError("read", err))] });
@@ -218,7 +224,7 @@ export const registerAimTools: RegisterTools = (server, ctx) => {
       description:
         "Read-only. Uses each head's 3D rotation and its type's pan and tilt range. Directions: azimuth 0 = towards the audience (-Y), positive = towards stage left (+X), 180 = upstage; elevation 0 = level, positive = up. " +
         "presets: a table fixture x preset with azimuth/elevation in degrees (default: every fixture with its own Pan or Tilt in them; fixtures narrows it or names them for global presets). " +
-        "wanted: [{fixtures, azimuth, elevation} or {fixtures, point: {x, y, z}} (metres in the stage)] returns the Pan and Tilt percent as a table that gma3_store_preset takes as it is. A direction usually has two solutions (and pan turns): near: a preset picks the one closest to where each head points there, so that moves between the two do not flip; without it the one nearest to the middle of the pan range. " +
+        "wanted: [{fixtures, azimuth, elevation} or {fixtures, point: {x, y, z}} (metres in the stage)] returns the Pan and Tilt percent as a table that gma3_store_preset takes as it is (up to 64 different rows per call). A direction usually has two solutions (and pan turns): near: a preset picks the one closest to where each head points there, so that moves between the two do not flip; without it the one nearest to the middle of the pan range. " +
         "The model holds for ordinary moving heads (checked in the console's 3D view with several types, standing, hanging and turned); it does not know mirrored meshes, rotated grouping fixtures or DMX inversion. Compare one lamp in 3D for a new type.",
       inputSchema: {
         presets: z.array(z.string()).optional().describe('Position presets, e.g. ["2.1", "2.4"].'),

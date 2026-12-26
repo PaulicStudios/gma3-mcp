@@ -25,6 +25,7 @@ async function setup() {
   const h = await startHarness(registerAimTools);
   const presets: Record<string, { name: string; rows: Array<Record<string, unknown>> }> = {
     "2.1": { name: "Front", rows: [101, 102].flatMap((f) => [{ fixture: String(f), attribute: "Pan", value: 50, mode: "selective" }, { fixture: String(f), attribute: "Tilt", value: 50 + 90 / 2.7, mode: "selective" }]) },
+    "2.5": { name: "Side", rows: [{ fixture: "101", attribute: "Pan", value: 85, mode: "selective" }, { fixture: "101", attribute: "Tilt", value: 70, mode: "selective" }] },
     "2.2": { name: "Circle", rows: [{ fixture: "101", attribute: "Pan", value: 50, stepCount: 4, mode: "selective" }, { fixture: "101", attribute: "Tilt", value: 50, mode: "selective" }] },
   };
   h.fake.on("preset.read", (a) => {
@@ -89,6 +90,17 @@ test("refusals before anything is read; a missing preset", async () => {
     assert.equal(h.fake.requests.length, 0);
     const gone = await call({ presets: ["2.9"] });
     assert.match(gone.text, /Preset 2.9 does not exist/);
+  } finally {
+    await h.close();
+  }
+});
+
+test("along the pan axis any pan points there: near keeps the pan", async () => {
+  const { h, call } = await setup();
+  try {
+    const down = await call({ wanted: [{ fixtures: [101], azimuth: 0, elevation: -90 }], near: "2.5" });
+    assert.deepEqual(down.result.table.rows, [[101, 85, 50]]);
+    assert.deepEqual(solutions(STANDING, { azimuth: 10, elevation: -90 }).map((s) => [s.tilt, s.anyPan]), [[50, true]]);
   } finally {
     await h.close();
   }

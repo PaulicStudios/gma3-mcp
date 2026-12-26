@@ -268,13 +268,13 @@ test("comparePlain: Yes/No only on a Yes/No property, numbers by raw value or nu
 
 test("refs: ranges of one kind of object; anything unclear is refused", () => {
   assert.deepEqual(expandRefs(["Fixture 107 Thru 109", "Page 1.113 Thru 114", "Sequence 5", "Sequence 5"]), ["Fixture 107", "Fixture 108", "Fixture 109", "Page 1.113", "Page 1.114", "Sequence 5"]);
-  for (const bad of [[], ["Fixture 1 + 2"], ["Fixture 9 Thru 2"], ["Fixture Thru"], ["Fixture 1; Off"], "Fixture 1", ["Fixture 1.1 Thru 2.3"], ["Cue 1 Thru 1000"]]) assert.throws(() => expandRefs(bad), JSON.stringify(bad));
+  for (const bad of [[], ["Fixture 1 + 2"], ["Fixture 9 Thru 2"], ["Fixture Thru"], ["Fixture 1; Off"], "Fixture 1", ["Fixture 1.1 Thru 2.3"], ["Cue 1 Thru 1000"], ["Sequence 1 Cue 2.5 Thru 7"]]) assert.throws(() => expandRefs(bad), JSON.stringify(bad));
 });
 
 test("many objects: checked first, one line for all, what failed by name; a lost reply stops the rest", async () => {
   const h = await startHarness(() => {});
   const values = new Map<string, string>([["Fixture 1", ""], ["Fixture 2", ""], ["Fixture 3", "Inverted"], ["Fixture 4", ""]]);
-  const state = { refuses: "", silent: "" };
+  const state = { refuses: "", silent: "", unread: "" };
   h.fake.on("objects", (a) => {
     const v = values.get(String(a.ref));
     if (v === undefined) throw new Error(`no object found for '${a.ref}'`);
@@ -284,6 +284,7 @@ test("many objects: checked first, one line for all, what failed by name; a lost
   h.fake.on("set", (a) => {
     const ref = String(a.ref);
     if (ref === state.silent) return SILENT;
+    if (ref === state.unread) return { ref, property: a.property, readOk: false, readError: "busy" };
     if (ref !== state.refuses) values.set(ref, String(a.value));
     return { ref, property: a.property, value: values.get(ref), readOk: true };
   });
@@ -310,6 +311,11 @@ test("many objects: checked first, one line for all, what failed by name; a lost
     const lost = await set(["Fixture 1", "Fixture 4"]);
     assert.match(String(lost.result.stopped), /unknown/);
     assert.equal(values.get("Fixture 4"), "");
+    state.silent = "";
+    state.unread = "Fixture 1";
+    const blind = await set(["Fixture 1", "Fixture 4"]);
+    assert.match(String(blind.result.stopped), /could not be read back/);
+    assert.equal(values.get("Fixture 4"), "", "nothing is written after a write that could not be read back");
     await assert.rejects(setPropertyMany(h.bridge, { refs: ["Fixture 1"] }), /property and value/);
   } finally {
     await h.close();

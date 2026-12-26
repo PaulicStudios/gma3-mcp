@@ -15,7 +15,7 @@ async function setup() {
   ]);
   const groups = new Map<number, { name: string; lamps: number[] }>([[101, 1], [102, 2], [103, 3], [201, 11], [202, 12], [203, 13], [31, 1], [32, 2]].map(([g, l]) => [g, { name: `Group ${g}`, lamps: [l, l + 100] }]));
   const commands: string[] = [];
-  const state = { lock: "", dropSet: false, ignoreCopy: false };
+  const state = { lock: "", dropSet: false, ignoreCopy: false, off: new Set<string>() };
   h.fake.on("objects", (args) => {
     const ref = String(args.ref);
     const m = ref.match(/^Macro (\d+)(?:\.(\d+))?$/);
@@ -24,7 +24,7 @@ async function setup() {
     if (g && groups.has(Number(g[1]))) return { items: [{ name: ref, fields: { Name: groups.get(Number(g[1]))!.name } }] };
     throw new Error(`no object found for '${ref}'`);
   });
-  h.fake.on("children", (args) => ({ items: macros.get(Number(String(args.ref).slice(6)))!.map((c, i) => ({ index: i + 1, class: "MacroLine", name: `MacroLine ${i + 1}`, fields: { Name: `MacroLine ${i + 1}`, Note: "", Command: c, Wait: "Follow", Enabled: true, AddToCmdline: false, Execute: true } })) }));
+  h.fake.on("children", (args) => ({ items: macros.get(Number(String(args.ref).slice(6)))!.map((c, i) => ({ index: i + 1, class: "MacroLine", name: `MacroLine ${i + 1}`, fields: { Name: `MacroLine ${i + 1}`, Note: "", Command: c, Wait: "Follow", Enabled: !state.off.has(`${String(args.ref).slice(6)}.${i + 1}`), AddToCmdline: false, Execute: true } })) }));
   h.fake.on("group.read", (args) => {
     const g = groups.get(Number(String(args.ref).slice(6)));
     if (!g) throw new Error(`no object found for '${args.ref}'`);
@@ -33,6 +33,7 @@ async function setup() {
   h.fake.on("set", (args) => {
     const [, m, l] = String(args.ref).match(/^Macro (\d+)\.(\d+)$/)!;
     if (args.property === "Command") { if (!state.dropSet) macros.get(Number(m))![Number(l) - 1] = String(args.value); return { value: macros.get(Number(m))![Number(l) - 1] }; }
+    if (args.property === "Enabled" && /^(yes|true)$/i.test(String(args.value))) state.off.delete(`${m}.${l}`);
     return { value: args.value };
   });
   h.fake.on("cmd", (args) => {
@@ -109,5 +110,19 @@ test("refusals send nothing; an edit that did not arrive stops the apply", async
     const ignored = await s.call({ add: [{ group: 31, from: [103, 203] }], apply: 11 });
     assert.equal(ignored.isError, true, ignored.text);
     assert.equal(ignored.result.verification.status, "mismatched", "a copy the console says OK to but does not do is found by reading the group");
+  } finally { await s.h.close(); }
+});
+
+test("a copy line that is switched off fills nothing: it is switched on, not called as asked", async () => {
+  const s = await setup();
+  try {
+    s.state.off.add("11.2");
+    assert.equal((await s.call({})).result.table.rows[0][2], "101 (line off)");
+    const r = await s.call({ add: [{ group: 31, from: [101, 201] }] });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.result.edits, 1);
+    assert.match(r.text, /Macro 11 line 2 is switched off/);
+    assert.equal(s.state.off.size, 0);
+    assert.equal(r.result.table.rows[0][2], 101);
   } finally { await s.h.close(); }
 });

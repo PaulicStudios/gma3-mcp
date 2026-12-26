@@ -869,6 +869,8 @@ test("times and goto events: refused before anything is sent, skipped when the l
   assert.equal(late.isError, true);
   assert.equal(late.result.verification.status, "mismatched", JSON.stringify(late.result));
   assert.match(late.result.verification.detail, /the cues' times/);
+  assert.match(stepError(late.result, "goto_events"), /cue_times did not read back as written/);
+  assert.equal(con.timecode[0].raw, RAW, "the event stays where it was");
 });
 
 test("append adds after the existing lines and checks they are unchanged", async () => {

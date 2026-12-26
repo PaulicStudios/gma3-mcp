@@ -84,8 +84,8 @@ export interface SetPropertyArgs {
   value: string | number | boolean;
 }
 
-/** Set, read back, compare. failed: the read-back is not the requested value (kept, another value, or unknown). */
-export async function setPropertyChecked(bridge: Gma3Bridge, args: SetPropertyArgs): Promise<{ result: Record<string, unknown>; failed: boolean }> {
+/** Set, read back, compare. failed: the read-back is not the requested value (kept, another value, or unknown); uncertain: there was no read-back. */
+export async function setPropertyChecked(bridge: Gma3Bridge, args: SetPropertyArgs): Promise<{ result: Record<string, unknown>; failed: boolean; uncertain?: true }> {
   const { ref, property, value } = args;
   // Setting a lock itself: that field is not what blocks the write, and Lock reads "" when unlocked.
   const lockField = LOCK_FIELDS.find((f) => f.toLowerCase() === property.toLowerCase());
@@ -116,7 +116,7 @@ export async function setPropertyChecked(bridge: Gma3Bridge, args: SetPropertyAr
   if (got === undefined || got === null) {
     // No value with readOk: the property is empty (a cleared reference reads nil). Without readOk the read failed.
     if (res.readOk === true) return unverified(`${property} of ${ref} reads nothing after the write (an empty property, such as a cleared reference); this tool does not judge it`, REFERENCE_HINT);
-    return { result: { ...base, verification: "failed", verified: false, error: `${property} of ${ref} could not be read back after the write${typeof res.readError === "string" ? ` (${res.readError})` : ""}; whether the console applied ${JSON.stringify(value)} is unknown` }, failed: true };
+    return { result: { ...base, verification: "failed", verified: false, error: `${property} of ${ref} could not be read back after the write${typeof res.readError === "string" ? ` (${res.readError})` : ""}; whether the console applied ${JSON.stringify(value)} is unknown` }, failed: true, uncertain: true };
   }
   const reformatted = REFORMATTED.find(([re]) => re.test(property));
   if (reformatted) return unverified(`the console stores ${property} in its own form, which this tool does not judge: it reads ${JSON.stringify(got)}`, reformatted[1]);
@@ -173,6 +173,7 @@ export function expandRefs(refs: unknown): string[] {
       out.push(s);
       continue;
     }
+    if (/\bcue\s+\d+\.$/i.test(m[1])) throw new Error(`refs: ${JSON.stringify(r)}: name the cues one by one; a cue number's decimals are no count`);
     const [a, b] = [Number(m[2]), Number(m[3])];
     if (b < a || b - a >= MAX_WRITES) throw new Error(`refs: ${JSON.stringify(r)} is not a range of 1 to ${MAX_WRITES} objects`);
     for (let n = a; n <= b; n++) out.push(`${m[1]}${n}`);
@@ -217,10 +218,12 @@ export async function setPropertyMany(bridge: Gma3Bridge, raw: { refs?: unknown;
   outer: for (const [property, value] of props) for (const ref of refs) {
     sent++;
     try {
-      const { result: r, failed } = await setPropertyChecked(bridge, { ref, property, value });
+      const { result: r, failed, uncertain } = await setPropertyChecked(bridge, { ref, property, value });
       if (raw.detail === true) all.push({ ref, property, before: r.before ?? null, reads: r.value ?? null, verification: r.verification });
       if (failed) problems.push({ ref, property, reads: r.value ?? null, error: r.error });
-      else if (r.verified === true) {
+      if (uncertain) { stopped = `${ref} ${property} could not be read back, so whether it was applied is unknown; the writes after it were not sent`; break outer; }
+      if (failed) continue;
+      if (r.verified === true) {
         verified++;
         const b = String(r.before ?? "");
         if (text(r.before) === text(r.value)) already++;

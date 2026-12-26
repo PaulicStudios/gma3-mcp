@@ -22,7 +22,7 @@ const OP = "store_preset";
 /** Fields of a preset item that describe its content rather than the store. */
 const CONTENT_KEYS = ["fixtures", "presets", "intensity", "values", "looks", "table"] as const;
 /** Looks of one preset: positions mostly differ from lamp to lamp. */
-const MAX_PRESET_LOOKS = 64;
+export const MAX_PRESET_LOOKS = 64;
 
 /** {attributes, unit?, rows: [[fixture, value, ...]]} as looks: one per set of values, null leaves an attribute out. */
 export function tableLooks(v: Validator, path: string, table: unknown): Array<Record<string, unknown>> {
@@ -95,7 +95,7 @@ export function validatePresetItems(items: Array<Record<string, unknown>>): { it
       return { ...l, fixtures: ids ? selectionOf(list as unknown[]) : undefined };
     };
     if (raw.table !== undefined) {
-      if (raw.looks !== undefined || raw.presets !== undefined || raw.intensity !== undefined || raw.values !== undefined) v.fail(`${path}: give table, or looks / presets / intensity / values, not both`);
+      if (raw.looks !== undefined || raw.presets !== undefined || raw.intensity !== undefined || raw.values !== undefined || raw.fixtures !== undefined) v.fail(`${path}: give table (its rows name the fixtures), or looks / fixtures / presets / intensity / values, not both`);
       raw = { ...raw, looks: tableLooks(v, `${path}.table`, raw.table), fixtures: undefined, table: undefined };
       if (!(raw.looks as unknown[]).length) return;
     }

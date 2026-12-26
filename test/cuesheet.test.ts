@@ -8,7 +8,7 @@ type Row = Record<string, unknown>;
 const ref = (pool: number, no: number, name: string) => ({ valid: true, addr: `14.14.1.5.${pool}.${no}`, addrNative: `P.${pool}.${no}`, name, pool, no });
 const FULL = ref(1, 1, "Full");
 const RED = ref(4, 2, "Red");
-interface Cue { name: string; props?: Row; timing?: Row; command?: string; lines?: Row[]; rows?: Row[]; fail?: boolean }
+interface Cue { distance?: string; commandOff?: boolean; phaser?: number; name: string; props?: Row; timing?: Row; command?: string; lines?: Row[]; rows?: Row[]; fail?: boolean }
 
 async function setup() {
   const h = await startHarness(registerCueSheetTools);
@@ -20,13 +20,16 @@ async function setup() {
     [3, { name: "End", props: { release: "Yes" }, rows: [lamp("201", "Dimmer", { value: 30.001 })] }],
   ]);
   const presets = new Map<string, { name: string; rows: Row[] }>([["4.2", { name: "Red", rows: [lamp("101", "ColorRGB_R", { value: 100 }), lamp("102", "ColorRGB_R", { value: 100 }), lamp("103", "ColorRGB_R", { value: 100 })] }]]);
-  const state = { show: "demo", failLines: false };
+  const state = { show: "demo", failLines: false, failPreset: false, partList: false };
   h.fake.on("ping", () => ({ bridgeVersion: "0.62.0" }));
   h.fake.on("show.files", () => ({ current: state.show }));
   h.fake.on("children", (a) => {
     const at = String(a.ref);
     if (at === "Sequence 5") { const items = [...cues].map(([no, c], i) => ({ name: c.name, class: "Cue", index: i + 3, fields: { No: Math.round(no * 1000) } })); return { total: items.length, offset: 0, count: items.length, items }; }
-    if (at === "DataPool.PresetPools.4") { const items = [...presets].map(([k, p]) => ({ name: p.name, class: "Preset", index: Number(k.split(".")[1]) })); return { total: items.length, offset: 0, count: items.length, items }; }
+    if (at === "DataPool.PresetPools.4") { const items = [...presets].map(([k, p]) => ({ name: p.name, class: "Preset", index: Number(k.split(".")[1]) })); if (state.partList) return { total: items.length + 5, offset: 0, count: 0, items: [], enumerationError: "stopped" }; return { total: items.length, offset: 0, count: items.length, items }; }
+    if (/^Preset 4\.\d+$/.test(at)) return { total: 0, offset: 0, count: 0, items: [] };
+    const step = at.match(/^Sequence 5 Cue ([\d.]+) Part 0\.1\.1(\.1)?$/);
+    if (step) return { total: 1, offset: 0, count: 1, items: [{ class: "Step", index: 1, fields: { ACCELX: 0, Preset: { class: "Preset", addr: "14.14.1.5.1.1" } } }] };
     const m = at.match(/^Sequence 5 Cue ([\d.]+) Part 0$/);
     const c = m && cues.get(Number(m[1]));
     if (!c) throw new Error(`no object found for '${at}'`);
@@ -34,6 +37,7 @@ async function setup() {
     const items = (c.lines ?? []).map((l, i) => ({ class: "StandardRecipe", index: i + 1, name: "Recipe", fields: a.asText === false
       ? { Name: "Recipe", Enabled: true, Selection: { class: "Group", index: l.g, name: `Group name ${String(l.g)}` }, Values: { class: "Preset", ...(l.p as Row) }, MAtricks: l.mtx ? { class: "MAtrick", index: l.mtx, name: "Pairs" } : null, SelectionMode: "Strict", SelectionFromValue: false }
       : { XBlock: l.XBlock ?? "None", FadeFromX: "None" } }));
+    if (c.phaser !== undefined) items.push({ class: "PhaserRecipe", index: 1, name: "Effect", fields: { Name: "Effect", Enabled: true, Selection: { class: "Group", index: 31, addr: "14.14.1.6.31", name: "Group name 31" }, Values: null, MAtricks: null, SelectionMode: "Strict", SPEEDX: c.phaser } } as never);
     return { total: items.length, offset: 0, count: items.length, items };
   });
   h.fake.on("cueContents", (a) => {
@@ -42,11 +46,12 @@ async function setup() {
     return {
       sequence: { tracking: "Yes" },
       cue: { name: c.name, trigType: "Go", trigTime: "0.00", release: "No", break: "", note: "", ...(c.props ?? {}) },
-      parts: [{ part: 0, name: c.name, timing: { cueInFade: "0.00", cueInDelay: "0.00", cueOutFade: "InFade", cueOutDelay: "InDelay", snapDelay: "None", transition: "Linear", ...(c.timing ?? {}) }, command: { text: c.command ?? "" }, mib: {}, ownDataPresent: true, recipes: (c.lines ?? []).map((l, i) => ({ index: i + 1, selection: `Group ${String(l.g)}` })) }],
+      parts: [{ part: 0, name: c.name, timing: { cueInFade: "0.00", cueInDelay: "0.00", cueOutFade: "CueTiming", cueOutDelay: "CueTiming", snapDelay: "None", transition: "Linear", trackingDistance: c.distance ?? "", ...(c.timing ?? {}) }, command: { text: c.command ?? "", enabled: !c.commandOff, delay: "0.00" }, mib: {}, ownDataPresent: true, recipes: (c.lines ?? []).map((l, i) => ({ index: i + 1, selection: `Group ${String(l.g)}` })), otherChildren: c.phaser !== undefined ? [{ class: "PhaserRecipe", name: "Effect" }] : [] }],
     };
   });
   h.fake.on("preset.read", (a) => {
     const p = String(a.ref).match(/^Preset ([\d.]+)$/);
+    if (p && state.failPreset) throw new Error("timeout");
     if (p) { const x = presets.get(p[1]); if (!x) throw new Error("no objects found"); return { ref: a.ref, ...x, dependencies: [] }; }
     return { rows: cues.get(Number(String(a.ref).match(/Cue ([\d.]+) Part/)![1]))!.rows ?? [], byFixtures: true };
   });
@@ -65,7 +70,7 @@ test("a sheet names only what is set; names of groups and presets once", async (
     assert.equal(one.transition, "SCurve");
     assert.equal(one.command, "Off Sequence 9");
     assert.deepEqual(one.lines, ["Group 31 < Preset 1.1"]);
-    assert.equal("trigger" in one || "snap_delay" in one || "delay" in one, false);
+    assert.equal(["trigger", "snap_delay", "delay", "out_fade", "out_delay", "tracking_distance"].some((k) => k in one), false, "out times that follow the in times are not named");
     assert.deepEqual(result.cues[1].lines, ["Group 32 < Preset 4.2 MAtricks 3 XBlock=2"]);
     assert.equal(result.cues[1].fade, undefined);
     assert.match(result.cues[2].trigger, /^Follow/);
@@ -91,6 +96,7 @@ test("state follows tracking, a Release and an unreadable cue", async () => {
     const st = async (args: Row) => (await s.sheet({ sequence: 5, state: [101, 201], ...args })).result;
     const all = await st({});
     assert.deepEqual(all.cues.map((c: Row) => (c.state as Row)[101]), ["Dimmer Preset 1.1", "Dimmer ~Preset 1.1; ColorRGB_R,ColorRGB_G Preset 4.2", "Dimmer 2 steps*; ColorRGB_R,ColorRGB_G ~Preset 4.2", "-"]);
+    assert.equal(201 in all.cues[2].state, false, "the same as in the cue before");
     assert.equal(all.cues[3].state[201], "Dimmer 30");
     // A later part of the list still knows what came before.
     assert.equal((await st({ cues: [2] })).cues[0].state[201], "Dimmer ~Preset 1.1");
@@ -159,4 +165,67 @@ test("an incomplete read is never kept; an incomplete comparison says so", async
 
 test("fixture ids in short", () => {
   assert.equal(fixtureRuns(["103", "101", "102", "301", "302", "501.1", "501.2"]), "101 Thru 103 + 301 + 302 + 2 cell(s) of 501");
+});
+
+test("state: the relative layer runs on its own, a tracking distance makes what tracks unknown", async () => {
+  const s = await setup();
+  try {
+    const FRONT = ref(2, 1, "Front");
+    const CIRCLE = ref(21, 3, "Circle");
+    const pan = (x: Row) => s.lamp("101", "Pan", x);
+    const steps = [{ step: 1, relative: -5 }, { step: 2, relative: 5 }];
+    s.cues.clear();
+    s.cues.set(1, { name: "a", rows: [pan({ value: 40, hasAbsolute: true, hasRelative: false, absPreset: FRONT })] });
+    s.cues.set(2, { name: "b", rows: [pan({ value: null, hasAbsolute: false, hasRelative: true, relPreset: CIRCLE, stepCount: 2, steps })] });
+    s.cues.set(3, { name: "c", rows: [pan({ value: 60, hasAbsolute: true, hasRelative: true, relPreset: CIRCLE, stepCount: 2, steps })], distance: "1" });
+    s.cues.set(4, { name: "d" });
+    s.cues.set(5, { name: "e", rows: [pan({ value: 10, mode: "global" })] });
+    const { result } = await s.sheet({ sequence: 5, state: [101] });
+    assert.deepEqual(result.cues.map((c: Row) => (c.state as Row)[101]), [
+      "Pan Preset 2.1",
+      "Pan ~Preset 2.1; Pan relative Preset 21.3*",
+      "Pan 60; Pan relative Preset 21.3*",
+      "Pan ? (tracking distance in cue 3)",
+      "Pan 10; Pan ? (tracking distance in cue 3)",
+    ]);
+    assert.equal(result.cues[2].tracking_distance, "1");
+    assert.match(result.problems.join(), /global or universal values in cue 5/);
+  } finally {
+    await s.h.close();
+  }
+});
+
+test("phaser recipe lines and a switched-off command are shown, and a changed phaser line is found", async () => {
+  const s = await setup();
+  try {
+    s.cues.set(6, { name: "Fx", phaser: 0.5, command: "Off Sequence 9", commandOff: true });
+    const { result } = await s.sheet({ sequence: 5, cues: [6] });
+    assert.match(result.cues[0].lines[0], /^Group 31 .*\(PhaserRecipe\)/);
+    assert.equal(result.cues[0].command, "Off Sequence 9 (off)");
+    assert.equal((await s.snap({ action: "save", name: "x", sequences: [5] })).result.saved, true);
+    s.cues.get(6)!.phaser = 1;
+    assert.deepEqual((await s.snap({ action: "compare", name: "x" })).result.changed, [{ ref: "Sequence 5 Cue 6", name: "Fx", what: ["recipe lines"] }]);
+  } finally {
+    await s.h.close();
+  }
+});
+
+test("a renamed preset is one change; what could not be read or listed is never called removed", async () => {
+  const s = await setup();
+  try {
+    assert.equal((await s.snap({ action: "save", name: "x", sequences: [5], preset_pools: [4] })).result.saved, true);
+    s.presets.get("4.2")!.name = "Crimson";
+    for (const r of s.cues.get(2)!.rows!) r.absPreset = { ...RED, name: "Crimson", addrNative: "P.4.Crimson" };
+    (s.cues.get(2)!.lines![0].p as Row) = { ...RED, name: "Crimson" };
+    assert.deepEqual((await s.snap({ action: "compare", name: "x" })).result.changed, [{ ref: "Preset 4.2", name: "Crimson", what: ["name"] }]);
+    for (const k of ["failPreset", "partList"] as const) {
+      s.state[k] = true;
+      const d = (await s.snap({ action: "compare", name: "x" })).result;
+      assert.equal(d.complete, false, k);
+      assert.equal(d.removed, undefined, k);
+      s.state[k] = false;
+    }
+  } finally {
+    await s.h.close();
+  }
 });

@@ -17,7 +17,8 @@ import { dataPoolShape, inDataPool } from "./datapool.js";
 import { expandFixtures, fixtureRuns } from "./groups.js";
 import { readAllChildren } from "./poolusage.js";
 import { presetId, readPreset, type ObjectRefInfo, type PresetRow } from "./presets.js";
-import { LINE_COLUMN_PROPS, columnUnset, readColumns, readLines, type Line } from "./recipes.js";
+import { readLineDetails } from "./phaserrecipes.js";
+import { LINE_COLUMN_PROPS, columnUnset, readColumns, readLines, targetRef, type Line, type Target } from "./recipes.js";
 import { valueOf } from "./storedvalues.js";
 
 type Row = Record<string, unknown>;
@@ -25,18 +26,21 @@ const MAX_SHEET_CUES = 200;
 const text = (v: unknown) => String(v ?? "").trim();
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+/** How an out time reads that has no value of its own (onPC 2.5.1 writes "CueTiming"): it follows the in time. */
+const INHERITED = /^(cuetiming|infade|indelay|<.*>)$/i;
 /** The times of a part that are not a new cue's: zero, empty and "same as the fade" values are left out. */
 export function timesOf(timing: Row): Row {
   const out: Row = {};
   for (const [name, k] of [["fade", "cueInFade"], ["delay", "cueInDelay"], ["out_fade", "cueOutFade"], ["out_delay", "cueOutDelay"], ["snap_delay", "snapDelay"]] as const) {
     const raw = text(timing[k]);
-    if (!isSet(raw)) continue;
+    if (!isSet(raw) || (name.startsWith("out_") && INHERITED.test(raw))) continue;
     const s = timeToSeconds(raw);
     // A time that is not a plain number (inherited, by name) is shown as the console writes it.
     if (s === null) out[name] = raw;
     else if (s !== 0) out[name] = s;
   }
   if (isSet(timing.transition) && !/^linear$/i.test(text(timing.transition))) out.transition = text(timing.transition);
+  if (isSet(timing.trackingDistance)) out.tracking_distance = text(timing.trackingDistance);
   return out;
 }
 
@@ -73,22 +77,33 @@ export function lineText(l: Line, columns: Row | undefined, names: Names): strin
 }
 
 const presetNo = (r: ObjectRefInfo | null | undefined) => (r && r.valid !== false && r.pool !== undefined && r.no !== undefined ? `${r.pool}.${r.no}` : undefined);
-/** One stored value in short: the preset it comes from, or the value; * marks a phaser. */
-function valueText(r: PresetRow): string {
-  const phaser = (r.stepCount ?? 1) > 1;
-  const p = presetNo(r.absPreset) ?? presetNo(r.relPreset) ?? presetNo(r.steps?.find((s) => s.integrated)?.integrated);
+type Layer = "abs" | "rel";
+/** The layers a row stores. Without the bridge's flags: what has a value, and absolute when nothing says so. */
+export function layersOf(r: PresetRow): Layer[] {
+  const rel = r.hasRelative ?? (typeof r.relative === "number" || presetNo(r.relPreset) !== undefined || !!r.steps?.some((s) => typeof s.relative === "number"));
+  const abs = r.hasAbsolute ?? (!rel || typeof r.value === "number" || presetNo(r.absPreset) !== undefined || !!r.steps?.some((s) => typeof s.absolute === "number"));
+  return [...(abs || !rel ? ["abs" as const] : []), ...(rel ? ["rel" as const] : [])];
+}
+/** One stored layer in short: the preset it comes from, or the value; * marks a phaser. */
+function valueText(r: PresetRow, layer: Layer, both: boolean): string {
+  const key = layer === "abs" ? "absolute" : "relative";
+  // With both layers stored, only the one whose steps hold values is the effect.
+  const phaser = (r.stepCount ?? 1) > 1 && (!both || !r.steps?.length || r.steps.some((s) => typeof s[key] === "number"));
+  const p = presetNo(layer === "abs" ? r.absPreset : r.relPreset) ?? (phaser ? presetNo(r.steps?.find((s) => s.integrated)?.integrated) : undefined);
   const n = (x: number) => String(Math.round(x * 100) / 100);
-  const v = p !== undefined ? `Preset ${p}` : phaser ? `${r.steps?.length ?? "?"} steps` : typeof r.value === "number" ? n(r.value) : typeof r.relative === "number" ? `relative ${n(r.relative)}` : "?";
-  return phaser ? `${v}*` : v;
+  const one = layer === "abs" ? r.value : r.relative;
+  const v = p !== undefined ? `Preset ${p}` : phaser ? `${r.steps?.length ?? "?"} steps` : typeof one === "number" ? n(one) : "?";
+  return `${layer === "rel" ? "relative " : ""}${v}${phaser ? "*" : ""}`;
 }
 
 /**
  * What chosen fixtures do in every cue with tracking counted in: a stored value holds until the attribute is stored
- * again; a cue with Release ends everything before it; a Break or an unread cue makes what was before it unknown.
+ * again, the absolute and the relative layer each on its own; a cue with Release ends everything before it; a Break or
+ * an unread cue makes what was before it unknown, a TrackingDistance what its part stored, from the next cue on.
  * Per cue and fixture: value -> attributes, "~" before what tracks in from an earlier cue.
  */
 export function foldState(cues: CueRead[], fixtures: string[], tracking: boolean): Map<string, Row> {
-  const now = new Map<string, Map<string, { text: string; from: string }>>(fixtures.map((f) => [f, new Map()]));
+  const now = new Map<string, Map<string, { attribute: string; text: string; from: string; distance: boolean }>>(fixtures.map((f) => [f, new Map()]));
   const out = new Map<string, Row>();
   let unsure: string | undefined;
   for (const c of cues) {
@@ -98,12 +113,18 @@ export function foldState(cues: CueRead[], fixtures: string[], tracking: boolean
     for (const p of c.parts) for (const r of p.rows) {
       const [, fid, cell] = r.fixture.match(/^(\d+)(.*)$/) ?? [];
       const f = now.has(r.fixture) ? r.fixture : fid;
-      if (f !== undefined) now.get(f)?.set(f === r.fixture ? r.attribute : `${r.attribute}${cell}`, { text: valueText(r), from: c.cue });
+      if (f === undefined || !now.has(f)) continue;
+      const attribute = f === r.fixture ? r.attribute : `${r.attribute}${cell}`;
+      const layers = layersOf(r);
+      for (const l of layers) now.get(f)!.set(`${attribute}|${l}`, { attribute, text: valueText(r, l, layers.length > 1), from: c.cue, distance: isSet(p.timing.trackingDistance) });
     }
     const row: Row = {};
     for (const f of fixtures) {
       const by = new Map<string, string[]>();
-      for (const [a, x] of now.get(f)!) { const k = `${x.from === c.cue ? "" : "~"}${x.text}`; by.set(k, [...(by.get(k) ?? []), a]); }
+      for (const x of now.get(f)!.values()) {
+        const k = x.from === c.cue ? x.text : x.distance ? `? (tracking distance in cue ${x.from})` : `~${x.text}`;
+        by.set(k, [...(by.get(k) ?? []), x.attribute]);
+      }
       // The cells of one fixture mostly share a value: their attributes are named once.
       row[f] = [...by].map(([k, as]) => `${[...new Set(as.map((a) => a.replace(/\..*$/, "")))].join(",")} ${k}`).join("; ") || (unsure ? "?" : "-");
     }
@@ -151,6 +172,8 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
     const upTo = list.cues.filter((c) => c.no <= pick[pick.length - 1].no);
     const read = await mapAhead(upTo, (c) => readCue(bridge, sequence, c.cue, t));
     for (const c of read) full.set(c.cue, c);
+    const wide = read.filter((c) => c.parts.some((p) => p.rows.some((r) => r.mode === "global" || r.mode === "universal"))).map((c) => c.cue);
+    if (wide.length) problems.push(`state: global or universal values in cue ${wide.slice(0, 10).join(", ")}${wide.length > 10 ? ", ..." : ""} apply to more fixtures than the one they are stored on; they are shown on that one only`);
     tracking = read.every((c) => c.tracking !== false);
     if (read.length && read.every((c) => c.tracking === null)) problems.push("whether the sequence tracks could not be read; tracking was assumed on");
     states = foldState(read, state, tracking);
@@ -159,7 +182,7 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
   const cues = await mapAhead(pick, async (c) => {
     try {
       const own = full.get(c.cue);
-      const cc = own ? { cue: own.props, parts: own.parts } : ((await bridge.request("cueContents", { ref: `Sequence ${sequence} Cue ${c.cue}` }, t)) as { cue?: Row; parts?: Array<{ part?: number | null; timing?: Row; command?: Row; recipes?: unknown[] }> });
+      const cc = own ? { cue: own.props, parts: own.parts } : ((await bridge.request("cueContents", { ref: `Sequence ${sequence} Cue ${c.cue}` }, t)) as { cue?: Row; parts?: Array<{ part?: number | null; timing?: Row; command?: Row; recipes?: unknown[]; otherChildren?: unknown[] }> });
       if (own?.error) throw new Error(own.error);
       const p = cc.cue ?? {};
       const out: Row = { cue: c.cue, name: c.name };
@@ -173,11 +196,13 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
         const no = part.part ?? 0;
         const target = { kind: "part" as const, sequence, cue: c.cue, part: no };
         const cell: Row = timesOf((part.timing ?? {}) as Row);
-        if (text((part.command as Row | undefined)?.text)) cell.command = text((part.command as Row).text);
-        if (part.recipes?.length) {
+        const cmd = (part.command ?? {}) as Row;
+        if (text(cmd.text)) cell.command = `${text(cmd.text)}${cmd.enabled === false ? " (off)" : ""}${isSet(cmd.delay) && timeToSeconds(text(cmd.delay)) !== 0 ? ` (delay ${text(cmd.delay)})` : ""}`;
+        // Phaser recipe lines are among the other children.
+        if (part.recipes?.length || part.otherChildren?.length) {
           const lines = (await readLines(bridge, target, t)) ?? [];
           const cols = await readColumns(bridge, target, LINE_COLUMN_PROPS, t);
-          cell.lines = lines.map((l) => lineText(l, cols.get(l.line), names));
+          if (lines.length) cell.lines = lines.map((l) => lineText(l, cols.get(l.line), names));
         }
         if (no === 0) Object.assign(out, cell);
         else out[`part ${no}`] = cell;
@@ -189,11 +214,20 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
       return { cue: c.cue, name: c.name, unread: true };
     }
   });
+  // A long list mostly repeats itself: a fixture that does the same as in the cue before is left out.
+  let last: Row | undefined;
+  for (const c of cues as Row[]) {
+    const s = c.state as Row | undefined;
+    if (!s) continue;
+    c.state = last ? Object.fromEntries(Object.entries(s).filter(([k, x]) => last![k] !== x)) : s;
+    if (!Object.keys(c.state as Row).length) delete c.state;
+    last = s;
+  }
   return {
     sequence,
     cues,
     ...Object.fromEntries(Object.entries(names).filter(([, m]) => Object.keys(m).length)),
-    ...(states ? { stateLegend: `attributes and their value; ~ tracks in from an earlier cue, * is an effect, - nothing stored, ? not known${tracking ? "" : "; the sequence has Tracking off"}` } : {}),
+    ...(states ? { stateLegend: `attributes and their value; ~ tracks in from an earlier cue, * is an effect, - nothing stored, ? not known; a fixture left out does the same as in the cue listed before${tracking ? "" : "; the sequence has Tracking off"}` } : {}),
     complete: problems.length === 0,
     ...(problems.length ? { problems } : {}),
     ...(next ? { next } : {}),
@@ -227,20 +261,36 @@ const MAX_SNAPSHOTS = 10;
 
 const stable = (x: unknown): unknown => (Array.isArray(x) ? x.map(stable) : x && typeof x === "object" ? Object.fromEntries(Object.entries(x as Row).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, y]) => [k, stable(y)])) : typeof x === "number" ? Math.round(x * 1000) / 1000 : x);
 const hash = (x: unknown) => createHash("sha1").update(JSON.stringify(stable(x)) ?? "").digest("base64").slice(0, 12);
+/** A stored value without the names of its presets: a renamed preset does not change the cues that use it. */
+function unnamed(r: PresetRow): Row {
+  const bare = (x: ObjectRefInfo | null | undefined) => (x ? { valid: x.valid, addr: x.addr, addrNative: x.addr ?? x.addrNative } as ObjectRefInfo : x);
+  const { preset: _p, relPreset: _r, stepPresets: _s, ...rest } = valueOf({ ...r, absPreset: bare(r.absPreset), relPreset: bare(r.relPreset), ...(r.steps ? { steps: r.steps.map((s) => ({ ...s, integrated: bare(s.integrated) })) } : {}) }, { identity: true });
+  return rest;
+}
+/** Every recipe line of a cue part or preset with its own columns and, for phaser lines, steps and speed; without names. */
+async function linesOf(bridge: Gma3Bridge, target: Target, t: number): Promise<unknown[]> {
+  const lines = (await readLines(bridge, target, t)) ?? [];
+  if (!lines.length) return [];
+  const unread = lines.flatMap((l) => l.unread ?? []);
+  if (unread.length) throw new Error(`${[...new Set(unread)].join(", ")} of a line could not be read`);
+  const columns = target.kind === "part" || lines.some((l) => l.class === "StandardRecipe") ? await readColumns(bridge, target, LINE_COLUMN_PROPS, t) : new Map<number, Row>();
+  const phasers = lines.some((l) => l.class === "PhaserRecipe") ? await readLineDetails(bridge, targetRef(target), t) : null;
+  return lines.map((l) => [l.line, l.class, l.enabled, l.selection?.group ?? null, l.values?.addr ?? null, l.matricks?.no ?? null, l.filter, l.selectionMode ?? null, l.selectionFromValue ?? null, columns.get(l.line) ?? null, phasers?.find((p) => p.line === l.line) ?? null]);
+}
 function byFixture(rows: Array<{ part: number | null; row: PresetRow }>): Record<string, string> {
   const by = new Map<string, unknown[]>();
-  for (const { part, row: r } of rows) { const k = r.fixture; by.set(k, [...(by.get(k) ?? []), [part, r.attribute, r.mode ?? null, r.cooked ?? null, r.fade ?? null, r.delay ?? null, valueOf(r, { identity: true })]]); }
+  for (const { part, row: r } of rows) { const k = r.fixture; by.set(k, [...(by.get(k) ?? []), [part, r.attribute, r.mode ?? null, r.cooked ?? null, r.fade ?? null, r.delay ?? null, unnamed(r)]]); }
   return Object.fromEntries([...by].map(([f, xs]) => [f, hash(xs.map((x) => JSON.stringify(stable(x))).sort())]));
 }
 
-function keptCue(c: CueRead, columns: unknown[]): Kept {
+function keptCue(c: CueRead, lines: unknown[]): Kept {
   const { name, note, trigType, trigTime, trigSound, ...other } = c.props;
   return {
     name: c.name,
     aspects: {
       name: hash(name), note: hash(note), trigger: hash([trigType, trigTime, trigSound]), "other cue settings": hash(other),
       times: hash(c.parts.map((p) => [p.part, p.timing])), command: hash(c.parts.map((p) => [p.part, p.command])), MIB: hash(c.parts.map((p) => [p.part, p.mib])),
-      "recipe lines": hash([c.parts.map((p) => [p.part, p.recipes]), columns]),
+      "recipe lines": hash(lines),
     },
     fixtures: byFixture(c.parts.flatMap((p) => p.rows.map((row) => ({ part: p.part, row })))),
   };
@@ -251,37 +301,39 @@ const showName = async (bridge: Gma3Bridge, t: number): Promise<string | null> =
   return typeof r?.current === "string" ? r.current : null;
 };
 
-async function take(ctx: ToolContext, scope: Pick<Snapshot, "sequences" | "pools" | "presets">): Promise<{ items: Map<string, Kept>; problems: string[] }> {
+async function take(ctx: ToolContext, scope: Pick<Snapshot, "sequences" | "pools" | "presets">): Promise<{ items: Map<string, Kept>; problems: string[]; partial: string[] }> {
   const { bridge } = ctx;
   const t = aheadTimeout(ctx.requestTimeoutMs);
   const items = new Map<string, Kept>();
   const problems: string[] = [];
+  /** What could not be listed completely ("Sequence 5 ", "Preset 4."): nothing there is called added or removed. */
+  const partial: string[] = [];
   const unconfirmed = await unconfirmedListings(bridge, t);
   if (unconfirmed) problems.push(unconfirmed);
   for (const s of scope.sequences) {
     const list = await listCues(bridge, s, t);
-    if (!list.complete) problems.push(`Sequence ${s}: ${list.reason ?? "its cues could not be listed"}`);
+    if (!list.complete) { problems.push(`Sequence ${s}: ${list.reason ?? "its cues could not be listed"}`); partial.push(`Sequence ${s} `); }
     await mapAhead(list.cues, async (x) => {
       const c = await readCue(bridge, s, x.cue, t);
       let bad = cueUnread(c);
       if (bad) problems.push(`${c.ref}: ${bad}`);
-      // The lines' own MAtricks columns are not part of the cue read.
-      const columns: unknown[] = [];
-      for (const p of c.parts) if (p.part !== null && p.recipes.length) {
+      // The lines' own MAtricks columns and phaser lines are not part of the cue read.
+      const lines: unknown[] = [];
+      for (const p of c.parts) if (p.part !== null && (p.recipes.length || p.otherChildren?.length)) {
         try {
-          columns.push([p.part, [...(await readColumns(bridge, { kind: "part", sequence: s, cue: x.cue, part: p.part }, LINE_COLUMN_PROPS, t))]]);
+          lines.push([p.part, await linesOf(bridge, { kind: "part", sequence: s, cue: x.cue, part: p.part }, t)]);
         } catch (err) {
           bad = errText(err);
-          problems.push(`${c.ref} part ${p.part}: its recipe columns could not be read: ${errText(err)}`);
+          problems.push(`${c.ref} part ${p.part}: its recipe lines could not be read: ${errText(err)}`);
         }
       }
-      items.set(c.ref, { ...keptCue(c, columns), ...(bad ? { unread: true as const } : {}) });
+      items.set(c.ref, { ...keptCue(c, lines), ...(bad ? { unread: true as const } : {}) });
     });
   }
   const presets = [...scope.presets];
   for (const p of scope.pools) {
     const kids = await readAllChildren(bridge, `DataPool.PresetPools.${p}`, {}, t);
-    if (!kids.complete) problems.push(`preset pool ${p}: ${kids.reason ?? "it could not be listed"}`);
+    if (!kids.complete) { problems.push(`preset pool ${p}: ${kids.reason ?? "it could not be listed"}`); partial.push(`Preset ${p}.`); }
     for (const k of kids.items) if (typeof k?.index === "number" && !presets.includes(`${p}.${k.index}`)) presets.push(`${p}.${k.index}`);
   }
   await mapAhead(presets, async (p) => {
@@ -289,17 +341,21 @@ async function take(ctx: ToolContext, scope: Pick<Snapshot, "sequences" | "pools
       const r = await readPreset(bridge, `Preset ${p}`, t);
       if (!r) return;
       if (r.truncated) problems.push(`Preset ${p} was read only in part`);
-      items.set(`Preset ${p}`, { name: r.name ?? null, aspects: { name: hash(r.name ?? null), mode: hash(r.presetMode ?? null) }, fixtures: byFixture(r.rows.map((row) => ({ part: 0, row }))) });
+      const [pool, number] = p.split(".").map(Number);
+      const lines = await linesOf(bridge, { kind: "preset", pool, number }, t);
+      items.set(`Preset ${p}`, { name: r.name ?? null, aspects: { name: hash(r.name ?? null), mode: hash(r.presetMode ?? null), "recipe lines": hash(lines) }, fixtures: byFixture(r.rows.map((row) => ({ part: 0, row }))), ...(r.truncated ? { unread: true as const } : {}) });
     } catch (err) {
       problems.push(`Preset ${p}: ${errText(err)}`);
+      items.set(`Preset ${p}`, { name: null, aspects: {}, fixtures: {}, unread: true });
     }
   });
-  return { items, problems };
+  return { items, problems, partial };
 }
 
-export function compareKept(before: Map<string, Kept>, after: Map<string, Kept>) {
+export function compareKept(before: Map<string, Kept>, after: Map<string, Kept>, partial: string[] = []) {
   const changed: Row[] = [];
   let same = 0;
+  const listedInPart = (k: string) => partial.some((p) => k.startsWith(p));
   for (const [ref, b] of before) {
     const a = after.get(ref);
     if (!a || a.unread) continue;
@@ -308,7 +364,7 @@ export function compareKept(before: Map<string, Kept>, after: Map<string, Kept>)
     if (!what.length && !fixtures.length) { same++; continue; }
     changed.push({ ref, ...(a.name ? { name: a.name } : {}), ...(what.length ? { what } : {}), ...(fixtures.length ? { values: fixtureRuns(fixtures) } : {}) });
   }
-  return { same, changed, added: [...after.keys()].filter((k) => !before.has(k)), removed: [...before.keys()].filter((k) => !after.has(k)) };
+  return { same, changed, added: [...after.keys()].filter((k) => !before.has(k) && !listedInPart(k)), removed: [...before.keys()].filter((k) => !after.has(k) && !listedInPart(k)) };
 }
 
 export async function snapshot(ctx0: ToolContext, raw: Row, kept: Map<string, Snapshot>): Promise<unknown> {
@@ -342,8 +398,8 @@ export async function snapshot(ctx0: ToolContext, raw: Row, kept: Map<string, Sn
     return { saved: true, name, show, cues: [...items.keys()].filter((k) => k.startsWith("Sequence")).length, presets: [...items.keys()].filter((k) => k.startsWith("Preset")).length, ...(missing.length ? { notInTheShow: missing } : {}) };
   }
   if (old!.show !== show) throw new Error(`the snapshot was taken in show ${JSON.stringify(old!.show)}, now ${JSON.stringify(show)} is loaded`);
-  const { items, problems } = await take(ctx, old!);
-  const d = compareKept(old!.items, items);
+  const { items, problems, partial } = await take(ctx, old!);
+  const d = compareKept(old!.items, items, partial);
   const total = d.changed.length + d.added.length + d.removed.length;
   return {
     name,
@@ -351,9 +407,9 @@ export async function snapshot(ctx0: ToolContext, raw: Row, kept: Map<string, Sn
     complete: problems.length === 0,
     summary: `${total === 0 ? "Nothing changed" : `${d.changed.length} changed, ${d.added.length} added, ${d.removed.length} removed`}; ${d.same} cue(s) and preset(s) are the same${problems.length ? "; NOT everything could be read" : ""}.`,
     ...(d.changed.length ? { changed: d.changed.slice(0, 200) } : {}),
-    ...(d.changed.length > 200 ? { notShown: d.changed.length - 200 } : {}),
-    ...(d.added.length ? { added: d.added } : {}),
-    ...(d.removed.length ? { removed: d.removed } : {}),
+    ...(d.added.length ? { added: d.added.slice(0, 200) } : {}),
+    ...(d.removed.length ? { removed: d.removed.slice(0, 200) } : {}),
+    ...([d.changed, d.added, d.removed].some((x) => x.length > 200) ? { notShown: [d.changed, d.added, d.removed].reduce((n, x) => n + Math.max(0, x.length - 200), 0) } : {}),
     ...(problems.length ? { problems: problems.slice(0, 20) } : {}),
   };
 }
@@ -367,7 +423,7 @@ export const registerCueSheetTools: RegisterTools = (server, ctx) => {
       title: "Many cues of a sequence in one short table",
       description:
         "Read-only. The cues of a sequence (all, cues or from/to; up to 200 per call): name, note, trigger when it is not Go, fade, delay, out times and transition when they are set, the command, and the recipe lines in short (\"Group 31 < Preset 4.2 MAtricks 3 XBlock=2\": group, values, then only what differs from a plain line), with the names of the groups, presets and MAtricks once at the end. " +
-        "state: a few fixtures (up to 12, e.g. one per lamp type): what each of them does in every cue with tracking counted in, as preset or value per attribute; ~ marks what tracks in from an earlier cue, * an effect. It reads every cue from the start of the sequence. It is computed from stored data: a cue with Release ends what was before, after a Break it says unknown, and other running sequences are not seen. " +
+        "state: a few fixtures (up to 12, e.g. one per lamp type): what each of them does in every cue with tracking counted in, as preset or value per attribute; ~ marks what tracks in from an earlier cue, * an effect; the relative layer is named on its own; a fixture that does the same as in the cue listed before is left out. It reads every cue from the start of the sequence. It is computed from stored data: a cue with Release ends what was before, after a Break it says unknown, as for values of a part with a TrackingDistance from the next cue on, and other running sequences are not seen. " +
         "complete: false with problems when something could not be read. Every stored value: gma3_stored_values; the difference of two cues: gma3_cue_diff.",
       inputSchema: {
         ...dataPoolShape,
