@@ -151,7 +151,8 @@ groups into them. The macro holds a pair of lines per shared group, `Copy Group 
 - Every source group must exist, a locked macro is refused, `preview: true` returns the planned edits. The macros are read
   back line by line, an applied group member by member.
 
-Fake console only; not yet run on a console.
+After an edit the answer's table holds only the groups in `add`, and `groupsPerMacro` counts the pairs. Run on a console (onPC
+2.5.1): read, add with `apply`, change and remove in three macros.
 
 ## `gma3_run_macro`
 

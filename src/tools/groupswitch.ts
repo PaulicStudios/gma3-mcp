@@ -96,9 +96,9 @@ export function planSwitch(macro: number, lines: ReadonlyArray<{ line: number; c
 }
 
 /** shared group -> its name and the source group per macro (null: the macro does not fill it). */
-function tableOf(macros: MacroRead[]) {
+function tableOf(macros: MacroRead[], only?: number[]) {
   const per = macros.map((m) => switchPairs(m.lines ?? []));
-  const targets = [...new Set(per.flat().map((p) => p.target))].sort((a, b) => a - b);
+  const targets = [...new Set(per.flat().map((p) => p.target))].filter((g) => !only || only.includes(g)).sort((a, b) => a - b);
   return {
     cols: ["group", "name", ...macros.map((m) => m.ref)],
     rows: targets.map((g) => [g, per.map((ps) => ps.find((p) => p.target === g)?.label).find((x) => x !== undefined) ?? null, ...per.map((ps) => { const p = ps.find((x) => x.target === g); return !p ? null : p.enabled ? p.source : `${p.source} (line off)`; })]),
@@ -200,7 +200,9 @@ export async function groupSwitch(ctx: ToolContext, raw: Record<string, unknown>
       const after: MacroRead[] = [];
       for (const n of macros) after.push(await readMacro(bridge, n, t));
       steps.push(asRead({ name: "read_back", status: "succeeded", op: "children" }));
-      extra.table = tableOf(after);
+      // After an edit only the groups it names; without a change the call returns them all.
+      if (add.length) extra.table = tableOf(after, add.map((a) => a.group));
+      extra.groupsPerMacro = after.map((m) => switchPairs(m.lines ?? []).length);
       if (ok) {
         const wrong = after.flatMap((m, i) => {
           const ps = switchPairs(m.lines ?? []);

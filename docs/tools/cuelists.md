@@ -198,15 +198,16 @@ removed.
 entry's timing wins. A trigger is not a field of an entry. Every listed cue must exist, or nothing is sent.
 
 `transition` (the call's, or one per entry of `edits`) sets the path of the fade: Linear, Slow, Slow+, Fast, Fast+, SCurve,
-Swing-, Swing, Swing+. SCurve was written on a console; how the others read back is not verified.
+Swing-, Swing, Swing+. All nine were written
+and read back on a console (onPC 2.5.1).
 
 ## gma3_cue_sheet
 
 Read-only. Many cues of a sequence in one table: name, note, trigger when it is not Go, the times and the transition that are set,
 the command and each recipe line in short (`Group 31 < Preset 4.2 MAtricks 3 XBlock=2`: only what differs from a plain line).
 Group, preset and MAtricks names are listed once. `state: [fixtures]` adds what up to 12 fixtures do in each cue with tracking
-counted in, computed from stored data (`~` tracks in, `*` is an effect, the relative layer on its own); a fixture that does the
-same as in the cue listed before is left out. A Release cue ends what was before; after a Break or an unread cue, and for values
+counted in, computed from stored data (`~` tracks in, `*` is an effect, the relative layer on its own); the first
+cue shows all of it, the others only what is different from the cue listed before. A Release cue ends what was before; after a Break or an unread cue, and for values
 of a part with a TrackingDistance from the next cue on, it is `?`. That a relative value leaves the tracked absolute one in
 place is assumed, not verified on a console.
 

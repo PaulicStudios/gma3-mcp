@@ -69,9 +69,9 @@ export function lineText(l: Line, columns: Row | undefined, names: Names): strin
   if (l.class !== "StandardRecipe") out.push(`(${l.class})`);
   if (l.enabled === false) out.push("OFF");
   if (l.filter) out.push(`Filter ${JSON.stringify(l.filter)}`);
-  if (l.selectionMode && !/^strict$/i.test(l.selectionMode)) out.push(`mode ${l.selectionMode}`);
+  if (l.selectionMode && !/^normal$/i.test(l.selectionMode)) out.push(`mode ${l.selectionMode}`);
   if (l.unread?.length) out.push(`(not read: ${l.unread.join(", ")})`);
-  const own = LINE_COLUMN_PROPS.filter((p) => columns && !columnUnset(p, columns[p], true)).map((p) => `${p}=${text(columns![p])}`);
+  const own = LINE_COLUMN_PROPS.filter((p) => columns && !columnUnset(p, columns[p], true)).map((p) => `${p}=${text(columns![p]).replace(/^(-?\d+\.\d*?)0+$/, "$1").replace(/\.$/, "")}`);
   if (own.length) out.push(own.join(" "));
   return out.join(" ");
 }
@@ -96,15 +96,36 @@ function valueText(r: PresetRow, layer: Layer, both: boolean): string {
   return `${layer === "rel" ? "relative " : ""}${v}${phaser ? "*" : ""}`;
 }
 
+interface CueState {
+  unsure?: string;
+  /** fixture -> "attribute|layer" -> what holds in the cue. */
+  by: Record<string, Map<string, { attribute: string; text: string; tracked: boolean }>>;
+}
+/** A cue's state in short: value and attributes per fixture; with the state listed before, only what is different now. */
+export function stateRow(s: CueState, last?: CueState): Row | undefined {
+  const row: Row = {};
+  for (const [f, now] of Object.entries(s.by)) {
+    const old = last?.by[f];
+    if (!now.size) { if (!old || old.size || s.unsure !== last?.unsure) row[f] = s.unsure ? "?" : "-"; continue; }
+    const by = new Map<string, string[]>();
+    const put = (k: string, a: string) => by.set(k, [...(by.get(k) ?? []), a]);
+    for (const [k, x] of now) if (old?.get(k)?.text !== x.text) put(`${!last && x.tracked && !x.text.startsWith("?") ? "~" : ""}${x.text}`, x.attribute);
+    for (const [k, x] of old ?? []) if (!now.has(k)) put(`${k.endsWith("|rel") ? "relative " : ""}${s.unsure ? "?" : "-"}`, x.attribute);
+    // The cells of one fixture mostly share a value: their attributes are named once.
+    if (by.size) row[f] = [...by].map(([k, as]) => `${[...new Set(as.map((a) => a.replace(/\..*$/, "")))].join(",")} ${k}`).join("; ");
+  }
+  if (s.unsure && s.unsure !== last?.unsure) row.unsure = `values from before are not known: ${s.unsure}`;
+  return Object.keys(row).length ? row : undefined;
+}
+
 /**
  * What chosen fixtures do in every cue with tracking counted in: a stored value holds until the attribute is stored
  * again, the absolute and the relative layer each on its own; a cue with Release ends everything before it; a Break or
  * an unread cue makes what was before it unknown, a TrackingDistance what its part stored, from the next cue on.
- * Per cue and fixture: value -> attributes, "~" before what tracks in from an earlier cue.
  */
-export function foldState(cues: CueRead[], fixtures: string[], tracking: boolean): Map<string, Row> {
+export function foldState(cues: CueRead[], fixtures: string[], tracking: boolean): Map<string, CueState> {
   const now = new Map<string, Map<string, { attribute: string; text: string; from: string; distance: boolean }>>(fixtures.map((f) => [f, new Map()]));
-  const out = new Map<string, Row>();
+  const out = new Map<string, CueState>();
   let unsure: string | undefined;
   for (const c of cues) {
     const bad = cueUnread(c);
@@ -118,18 +139,10 @@ export function foldState(cues: CueRead[], fixtures: string[], tracking: boolean
       const layers = layersOf(r);
       for (const l of layers) now.get(f)!.set(`${attribute}|${l}`, { attribute, text: valueText(r, l, layers.length > 1), from: c.cue, distance: isSet(p.timing.trackingDistance) });
     }
-    const row: Row = {};
-    for (const f of fixtures) {
-      const by = new Map<string, string[]>();
-      for (const x of now.get(f)!.values()) {
-        const k = x.from === c.cue ? x.text : x.distance ? `? (tracking distance in cue ${x.from})` : `~${x.text}`;
-        by.set(k, [...(by.get(k) ?? []), x.attribute]);
-      }
-      // The cells of one fixture mostly share a value: their attributes are named once.
-      row[f] = [...by].map(([k, as]) => `${[...new Set(as.map((a) => a.replace(/\..*$/, "")))].join(",")} ${k}`).join("; ") || (unsure ? "?" : "-");
-    }
-    if (unsure) row.unsure = `values from before are not known: ${unsure}`;
-    out.set(c.cue, row);
+    out.set(c.cue, {
+      unsure,
+      by: Object.fromEntries(fixtures.map((f) => [f, new Map([...now.get(f)!].map(([k, x]) => [k, { attribute: x.attribute, tracked: x.from !== c.cue, text: x.from !== c.cue && x.distance ? `? (tracking distance in cue ${x.from})` : x.text }]))])),
+    });
   }
   return out;
 }
@@ -165,7 +178,7 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
   if (pick.length > MAX_SHEET_CUES) { next = pick[MAX_SHEET_CUES].cue; pick = pick.slice(0, MAX_SHEET_CUES); problems.push(`the first ${MAX_SHEET_CUES} cues; go on with from: ${next}`); }
 
   // The state needs the values of every cue before the first one asked for, too.
-  let states: Map<string, Row> | undefined;
+  let states: Map<string, CueState> | undefined;
   const full = new Map<string, CueRead>();
   let tracking = true;
   if (state && pick.length) {
@@ -187,7 +200,7 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
       const p = cc.cue ?? {};
       const out: Row = { cue: c.cue, name: c.name };
       const trig = text(p.trigType);
-      if (trig && !/^go$/i.test(trig)) out.trigger = isSet(p.trigTime) ? `${trig} ${text(p.trigTime)}` : trig;
+      if (trig && !/^go$/i.test(trig)) out.trigger = isSet(p.trigTime) && timeToSeconds(text(p.trigTime)) !== 0 ? `${trig} ${text(p.trigTime)}` : trig;
       if (/^(yes|true|on)$/i.test(text(p.release))) out.release = true;
       if (isSet(p.break)) out.break = text(p.break);
       if (text(p.note)) out.note = text(p.note);
@@ -207,27 +220,26 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
         if (no === 0) Object.assign(out, cell);
         else out[`part ${no}`] = cell;
       }
-      if (states) out.state = states.get(c.cue);
       return out;
     } catch (err) {
       problems.push(`cue ${c.cue}: ${errText(err)}`);
       return { cue: c.cue, name: c.name, unread: true };
     }
   });
-  // A long list mostly repeats itself: a fixture that does the same as in the cue before is left out.
-  let last: Row | undefined;
+  // A long list mostly repeats itself: after the first cue only what is different from the cue listed before.
+  let last: CueState | undefined;
   for (const c of cues as Row[]) {
-    const s = c.state as Row | undefined;
-    if (!s) continue;
-    c.state = last ? Object.fromEntries(Object.entries(s).filter(([k, x]) => last![k] !== x)) : s;
-    if (!Object.keys(c.state as Row).length) delete c.state;
-    last = s;
+    const now = states?.get(String(c.cue));
+    if (!now || c.unread) continue;
+    const row = stateRow(now, last);
+    if (row) c.state = row;
+    last = now;
   }
   return {
     sequence,
     cues,
     ...Object.fromEntries(Object.entries(names).filter(([, m]) => Object.keys(m).length)),
-    ...(states ? { stateLegend: `attributes and their value; ~ tracks in from an earlier cue, * is an effect, - nothing stored, ? not known; a fixture left out does the same as in the cue listed before${tracking ? "" : "; the sequence has Tracking off"}` } : {}),
+    ...(states ? { stateLegend: `what each fixture does, tracking counted in: all of it at the first cue (~ tracks in from an earlier one), then only what is different from the cue listed before; * is an effect, - nothing (any more), ? not known${tracking ? "" : "; the sequence has Tracking off"}` } : {}),
     complete: problems.length === 0,
     ...(problems.length ? { problems } : {}),
     ...(next ? { next } : {}),
@@ -423,7 +435,7 @@ export const registerCueSheetTools: RegisterTools = (server, ctx) => {
       title: "Many cues of a sequence in one short table",
       description:
         "Read-only. The cues of a sequence (all, cues or from/to; up to 200 per call): name, note, trigger when it is not Go, fade, delay, out times and transition when they are set, the command, and the recipe lines in short (\"Group 31 < Preset 4.2 MAtricks 3 XBlock=2\": group, values, then only what differs from a plain line), with the names of the groups, presets and MAtricks once at the end. " +
-        "state: a few fixtures (up to 12, e.g. one per lamp type): what each of them does in every cue with tracking counted in, as preset or value per attribute; ~ marks what tracks in from an earlier cue, * an effect; the relative layer is named on its own; a fixture that does the same as in the cue listed before is left out. It reads every cue from the start of the sequence. It is computed from stored data: a cue with Release ends what was before, after a Break it says unknown, as for values of a part with a TrackingDistance from the next cue on, and other running sequences are not seen. " +
+        "state: a few fixtures (up to 12, e.g. one per lamp type): what each of them does in every cue with tracking counted in, as preset or value per attribute; all of it at the first cue listed (~ marks what tracks in from an earlier one), after that only what is different from the cue listed before; * marks an effect, the relative layer is named on its own. It reads every cue from the start of the sequence. It is computed from stored data: a cue with Release ends what was before, after a Break it says unknown, as for values of a part with a TrackingDistance from the next cue on, and other running sequences are not seen. " +
         "complete: false with problems when something could not be read. Every stored value: gma3_stored_values; the difference of two cues: gma3_cue_diff.",
       inputSchema: {
         ...dataPoolShape,
@@ -444,7 +456,7 @@ export const registerCueSheetTools: RegisterTools = (server, ctx) => {
       title: "Remember sequences and presets, then see what an edit changed",
       description:
         "Read-only on the console: it changes nothing there. action save keeps the content of sequences (every cue: name, note, trigger, times, command, recipe lines, stored values) and presets (preset_pools whole, or presets) under a name in this server's memory; compare reads the same objects again and names each cue or preset that is different, with what differs (times, recipe lines, ...; values: the fixtures), what was added or removed, and how many stayed the same. " +
-        "Use it around an edit that must leave the rest alone. For the values themselves: gma3_cue_diff, gma3_stored_values. Numbers are compared to three decimals. Snapshots live until the server restarts (the last 10) and only compare within the same show file; this is no backup and cannot restore anything (gma3_save_show makes one). A large sequence takes a while (about 40 ms per cue).",
+        "Use it around an edit that must leave the rest alone. For the values themselves: gma3_cue_diff, gma3_stored_values. Numbers are compared to three decimals. Snapshots live until the server restarts (the last 10) and only compare within the same show file; this is no backup and cannot restore anything (gma3_save_show makes one). A large sequence takes a while (about 0.2 s per cue).",
       inputSchema: {
         ...dataPoolShape,
         action: z.enum(["save", "compare", "list"]),

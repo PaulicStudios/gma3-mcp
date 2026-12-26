@@ -35,9 +35,9 @@ async function setup() {
     if (!c) throw new Error(`no object found for '${at}'`);
     if (state.failLines) throw new Error("the console is busy");
     const items = (c.lines ?? []).map((l, i) => ({ class: "StandardRecipe", index: i + 1, name: "Recipe", fields: a.asText === false
-      ? { Name: "Recipe", Enabled: true, Selection: { class: "Group", index: l.g, name: `Group name ${String(l.g)}` }, Values: { class: "Preset", ...(l.p as Row) }, MAtricks: l.mtx ? { class: "MAtrick", index: l.mtx, name: "Pairs" } : null, SelectionMode: "Strict", SelectionFromValue: false }
+      ? { Name: "Recipe", Enabled: true, Selection: { class: "Group", index: l.g, name: `Group name ${String(l.g)}` }, Values: { class: "Preset", ...(l.p as Row) }, MAtricks: l.mtx ? { class: "MAtrick", index: l.mtx, name: "Pairs" } : null, SelectionMode: "Normal", SelectionFromValue: false }
       : { XBlock: l.XBlock ?? "None", FadeFromX: "None" } }));
-    if (c.phaser !== undefined) items.push({ class: "PhaserRecipe", index: 1, name: "Effect", fields: { Name: "Effect", Enabled: true, Selection: { class: "Group", index: 31, addr: "14.14.1.6.31", name: "Group name 31" }, Values: null, MAtricks: null, SelectionMode: "Strict", SPEEDX: c.phaser } } as never);
+    if (c.phaser !== undefined) items.push({ class: "PhaserRecipe", index: 1, name: "Effect", fields: { Name: "Effect", Enabled: true, Selection: { class: "Group", index: 31, addr: "14.14.1.6.31", name: "Group name 31" }, Values: null, MAtricks: null, SelectionMode: "Normal", SPEEDX: c.phaser } } as never);
     return { total: items.length, offset: 0, count: items.length, items };
   });
   h.fake.on("cueContents", (a) => {
@@ -95,7 +95,7 @@ test("state follows tracking, a Release and an unreadable cue", async () => {
   try {
     const st = async (args: Row) => (await s.sheet({ sequence: 5, state: [101, 201], ...args })).result;
     const all = await st({});
-    assert.deepEqual(all.cues.map((c: Row) => (c.state as Row)[101]), ["Dimmer Preset 1.1", "Dimmer ~Preset 1.1; ColorRGB_R,ColorRGB_G Preset 4.2", "Dimmer 2 steps*; ColorRGB_R,ColorRGB_G ~Preset 4.2", "-"]);
+    assert.deepEqual(all.cues.map((c: Row) => (c.state as Row)[101]), ["Dimmer Preset 1.1", "ColorRGB_R,ColorRGB_G Preset 4.2", "Dimmer 2 steps*", "-"]);
     assert.equal(201 in all.cues[2].state, false, "the same as in the cue before");
     assert.equal(all.cues[3].state[201], "Dimmer 30");
     // A later part of the list still knows what came before.
@@ -183,10 +183,10 @@ test("state: the relative layer runs on its own, a tracking distance makes what 
     const { result } = await s.sheet({ sequence: 5, state: [101] });
     assert.deepEqual(result.cues.map((c: Row) => (c.state as Row)[101]), [
       "Pan Preset 2.1",
-      "Pan ~Preset 2.1; Pan relative Preset 21.3*",
-      "Pan 60; Pan relative Preset 21.3*",
+      "Pan relative Preset 21.3*",
+      "Pan 60",
       "Pan ? (tracking distance in cue 3)",
-      "Pan 10; Pan ? (tracking distance in cue 3)",
+      "Pan 10",
     ]);
     assert.equal(result.cues[2].tracking_distance, "1");
     assert.match(result.problems.join(), /global or universal values in cue 5/);

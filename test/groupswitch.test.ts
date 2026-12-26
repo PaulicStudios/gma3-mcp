@@ -73,6 +73,7 @@ test("reads the table; adds, renames and removes groups in every macro; apply fi
     assert.deepEqual(s.macros.get(11), ["Off Sequence 1", copy(101, 31), label(31, "Heads"), copy(103, 33), label(33, "Beams"), COOK]);
     assert.deepEqual(s.macros.get(12), ["Off Sequence 1", copy(201, 31), label(31, "Heads"), copy(203, 33), label(33, "Beams"), COOK]);
     assert.deepEqual(r.result.table.rows, [[31, "Heads", 101, 201], [33, "Beams", 103, 203]]);
+    assert.deepEqual(r.result.groupsPerMacro, [2, 2]);
     assert.deepEqual(s.groups.get(33), { name: "Beams", lamps: [13, 113] });
     assert.ok(r.text.length < 2500, `${r.text.length} characters`);
     assert.ok(!s.commands.some((c) => /^(Go|Call|Cook|Macro)/.test(c)));
