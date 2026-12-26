@@ -118,6 +118,8 @@ test("global and universal values are rows of their own and pass the fixtures fi
   assert.deepEqual(g.result.values[0].rows, [{ fixtures: "101", mode: "global", fixtureType: "Spot", R: 100 }, { fixtures: "105", G: 5 }]);
   const other = { ...RED, addr: "14.14.2.4.4.1" };
   assert.equal(valueRows([row("1", "R", 100, { absPreset: RED }), row("2", "R", 100, { absPreset: other })]).length, 2);
+  const types = valueRows([row("1", "R", 5, { mode: "Global", fixtureType: "A|x" }), row("2", "R", 5, { mode: "Global", fixtureType: "A|y" })]);
+  assert.deepEqual(types.map((x) => x.fixtureType), ["A|x", "A|y"]);
   const back = await read({ sequence: 1, from: 10, to: 1 });
   assert.equal(back.isError, true);
   assert.match(back.text, /from 10 is after to 1/);

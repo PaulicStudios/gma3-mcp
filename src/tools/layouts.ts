@@ -450,6 +450,7 @@ export async function storeLayout(ctx: ToolContext, a: StoreLayoutArgs): Promise
       const del = await commandStep(ctx.bridge, "delete_old", `Delete Layout ${a.layout} /NoConfirmation`, t);
       steps.push(del);
       if (del.status !== "succeeded") return buildResult({ operation: op, target, steps, verification: unavailable("the old layout could not be deleted; no element was added"), warnings });
+      warnings.push(`Layout ${a.layout}${existing.name ? ` ${JSON.stringify(existing.name)}` : ""} was replaced: the old one is deleted`);
       try {
         const r = await readObjects(ctx.bridge, `Layout ${a.layout}`, ["Name"], 1);
         const item = r?.items?.[0];

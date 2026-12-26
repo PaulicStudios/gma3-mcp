@@ -58,6 +58,7 @@ class Console {
   dropEvents = false;
   dropTarget = false;
   failAddGroup = false;
+  failDelete = false;
   /** The sounds of the show; a Duration the console does not take. */
   sounds = new Set([2, 3]);
   ignoreDuration = false;
@@ -190,7 +191,7 @@ class Console {
       this.commands.push(c);
       let m: RegExpMatchArray | null;
       if ((m = c.match(/^Store Timecode (\d+) \/NoConfirmation$/))) { this.show(Number(m[1])); return { feedback: "OK" }; }
-      if ((m = c.match(/^Delete Timecode (\d+)\.(\d+) \/NoConfirmation$/))) { this.shows.get(Number(m[1]))!.groups.splice(Number(m[2]) - 1, 1); return { feedback: "OK" }; }
+      if ((m = c.match(/^Delete Timecode (\d+)\.(\d+) \/NoConfirmation$/))) { if (this.failDelete) return { feedback: "Illegal object" }; this.shows.get(Number(m[1]))!.groups.splice(Number(m[2]) - 1, 1); return { feedback: "OK" }; }
       if ((m = c.match(/^Assign Sound (\d+) At Timecode (\d+)\.(\d+)\.(\d+)$/))) { this.shows.get(Number(m[2]))!.groups[Number(m[3]) - 1][Number(m[4]) - 1].sound = Number(m[1]); return { feedback: "OK" }; }
       if ((m = c.match(/^Set Timecode (\d+) Property "Duration" "([^"]+)"$/))) { if (!this.ignoreDuration) this.shows.get(Number(m[1]))!.duration = displaySeconds(m[2])!; return { feedback: "OK" }; }
       if ((m = c.match(/^Go Timecode (\d+)$/))) { const s = this.shows.get(Number(m[1]))!; s.playing = { since: Date.now(), from: s.cursor }; return { feedback: "OK" }; }
@@ -368,6 +369,21 @@ test("a build that fails after the old groups were deleted says that the sound i
   assert.equal(r.result.outcome, "partial", JSON.stringify(r.result.steps));
   assert.deepEqual(r.result.sounds, [{ track: 2, sound: 2, lost: true }]);
   assert.match(r.result.warnings.join(), /NOT back: Sound 2 \(length 0:01:40\.000\)/);
+});
+
+test("a replace that fails says what became of the length, and nothing is called lost when nothing was deleted", async () => {
+  await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: [SHOW[0]], duration: 100 });
+  con.failAddGroup = true;
+  const r = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace", tracks: [SHOW[0]] });
+  assert.equal(r.result.duration.set, false);
+  assert.match(r.result.warnings.join(), /length 0:01:40\.000 was NOT set again/);
+  con.failAddGroup = false;
+  await h.callJson("gma3_build_timecode", { timecode: 902, mode: "create", tracks: [SHOW[0]], sound: 2, duration: 100 });
+  con.failDelete = true;
+  const kept = await h.callJson("gma3_build_timecode", { timecode: 902, mode: "replace", tracks: [SHOW[0]] });
+  assert.equal(kept.result.outcome, "failed", JSON.stringify(kept.result.steps));
+  assert.deepEqual(kept.result.sounds, [{ track: 2, sound: 2, kept: true }]);
+  assert.doesNotMatch(JSON.stringify(kept.result.warnings ?? []), /NOT/);
 });
 
 test("replace refuses a sound track it cannot put back, and a length the console does not take is a mismatch", async () => {

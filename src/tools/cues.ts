@@ -645,7 +645,10 @@ async function deleteCue(ctx: ToolContext, args: DeleteArgs): Promise<OperationR
     return { steps: run.steps, verification };
   });
 
-  return buildResult({ operation: op, target: describeTarget(target), steps: result.steps, verification: result.verification });
+  // What was deleted, by name: it cannot be read any more.
+  const old = (result.steps.find((s) => s.name === "check_target")?.detail as { object?: { name?: unknown } } | undefined)?.object?.name;
+  const deleted = old && result.steps.some((s) => s.name === "delete" && s.status === "succeeded") ? { deleted: old } : {};
+  return buildResult({ operation: op, target: describeTarget(target), steps: result.steps, verification: result.verification, extra: deleted });
 }
 
 // ---------------------------------------------------------------------------

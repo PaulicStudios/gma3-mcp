@@ -54,7 +54,7 @@ export function valueRows(rows: readonly PresetRow[]): Row[] {
   const identity = new Map<string, unknown[]>();
   for (const r of rows) {
     const mode = wideMode(r);
-    const f = `${r.fixture}|${mode ? `${mode}|${r.fixtureType ?? ""}` : ""}`;
+    const f = JSON.stringify([r.fixture, mode ?? null, mode ? (r.fixtureType ?? null) : null]);
     const at = byFixture.get(f) ?? {};
     const id = valueOf(r, { identity: true });
     identity.set(f, [...(identity.get(f) ?? []), [r.attribute, id.presetAddr, id.relPresetAddr, id.stepPresetAddrs]]);
@@ -64,9 +64,9 @@ export function valueRows(rows: readonly PresetRow[]): Row[] {
     byFixture.set(f, at);
   }
   const groups = new Map<string, { ids: string[]; wide: Row; values: Row }>();
-  for (const f of [...byFixture.keys()].sort((a, b) => (sortKey(a.split("|")[0]) < sortKey(b.split("|")[0]) ? -1 : 1))) {
+  for (const f of [...byFixture.keys()].sort((a, b) => (sortKey(String(JSON.parse(a)[0])) < sortKey(String(JSON.parse(b)[0])) ? -1 : 1))) {
     const values = Object.fromEntries(Object.entries(byFixture.get(f)!).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
-    const [fixture, mode, type] = f.split("|");
+    const [fixture, mode, type] = JSON.parse(f) as [string, string | null, string | null];
     const key = JSON.stringify([values, mode, type, identity.get(f)!.map((x) => JSON.stringify(x)).sort()]);
     const g = groups.get(key);
     if (g) g.ids.push(fixture);

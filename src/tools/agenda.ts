@@ -678,6 +678,7 @@ export async function storeAgenda(ctx: ToolContext, raw: StoreAgendaArgs): Promi
         const still = left?.items?.[0] && !left.items[0].invalid;
         if (still) return fail({ name: "check_deleted", kind: "read", status: "failed", op: "objects", error: `${spec.ref} still exists after Delete; nothing more was sent` });
         steps.push({ name: "check_deleted", kind: "read", status: "succeeded", op: "objects" });
+        warnings.push(`${spec.ref}${taken.name ? ` ${JSON.stringify(taken.name)}` : ""} was replaced: the old entry is deleted`);
       } catch (err) {
         return fail(asRead(stepFromError("check_deleted", err, { op: "objects" })));
       }

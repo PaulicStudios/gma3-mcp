@@ -176,8 +176,10 @@ An MCP client keeps every answer and every loaded tool description in the model'
 - `gma3_programmer` gives the scanned fixtures as ranges when the scan was complete; `gma3_layouts` flat rows per element
   (`object`, `objectClass`, `objectAddr` and the properties).
 - Every other write that succeeded and was read back leaves out its steps and what was expected. A step that says something of
-  its own (a lost reply that was settled, something not verified) stays. `gma3_place_fixtures`, `gma3_patch_set`,
-  `gma3_patch_add` and `gma3_patch_move` list each fixture once as it is now; `restore` / `before` keep the old state.
+  its own (a lost reply that was settled, something not verified) stays. What an overwrite or
+  a delete removed is named in `warnings` or `deleted`. `gma3_place_fixtures`, `gma3_patch_set`, `gma3_patch_add` and
+  `gma3_patch_move` list each fixture at most once and may keep a table of their steps; `restore`, `before` or
+  `items` (`[before, after]`) hold the old state.
 - `gma3_cook_recipes` lists cues with the same counts in one row (`Sequence 9 Cue 1-6, 8`).
 - Fixed notes that a tool's description holds are left out (`gma3_speed_masters`, `gma3_feedback`, `gma3_tags`, ...).
 - A refused call (`validationErrors`) gives its reasons once, equal ones merged: `names[4], names[5]: contains ...`.

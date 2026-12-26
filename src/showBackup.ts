@@ -65,6 +65,7 @@ export async function backupShow(src: BackupSource, show: string, label: string 
   const dir = configured ? resolve(configured) : join(src.folder, "backups");
   await mkdir(dir, { recursive: true });
   const to = join(dir, backupName(show, label, opts.now ?? new Date()));
+  if (await stat(to).then(() => true, () => false)) throw new Error(`${to} already exists; nothing was replaced`);
   try {
     await copyFile(from, to, constants.COPYFILE_EXCL);
   } catch (err) {

@@ -225,6 +225,7 @@ test("a taken layout is refused unless overwrite or append; overwrite deletes an
   r = await h.callJson("gma3_store_layout", { layout: 2, overwrite: true, elements: [{ object: "Macro 3" }] });
   assert.equal(r.result.verification.status, "matched", r.text);
   assert.deepEqual(h.fake.commands, ["Delete Layout 2 /NoConfirmation", "Assign Macro 3 At Layout 2"]);
+  assert.match(r.result.warnings.join(), /Layout 2 .*was replaced/);
   assert.deepEqual(c.layouts.get(2)!.elements.map((e) => e.object), ["Macro 3"]);
 
   r = await h.callJson("gma3_store_layout", { layout: 2, overwrite: true, append: true, elements: [{ object: "Macro 3" }] });

@@ -245,7 +245,7 @@ export async function imageAdd(ctx: ToolContext, raw: ImageAddArgs): Promise<Ope
     }
 
     if (taken) {
-      warnings.push(`Image 3.${raw.image} was replaced: appearances and bitmaps that used the old image lose it`);
+      warnings.push(`Image 3.${raw.image}${slot.image?.name ? ` ${JSON.stringify(slot.image.name)}` : ""}${slot.image?.fileName ? ` (file ${slot.image.fileName})` : ""} was replaced: appearances and bitmaps that used the old image lose it`);
       const del = await commandStep(ctx.bridge, "delete_old", `Delete Image 3.${raw.image} /NoConfirmation`, t);
       steps.push(del);
       if (del.status !== "succeeded") return buildResult({ operation: op, target, steps, verification: unavailable("the old image could not be deleted; nothing was imported"), warnings });
@@ -488,6 +488,7 @@ export async function buildBitmap(ctx: ToolContext, a: BuildArgs): Promise<Opera
       const del = await commandStep(ctx.bridge, "delete_old", `Delete Bitmap ${a.bitmap} /NoConfirmation`, t);
       steps.push(del);
       if (del.status !== "succeeded") return buildResult({ operation: op, target, steps, verification: unavailable("the old bitmap could not be deleted; nothing was stored"), warnings });
+      warnings.push(`Bitmap ${a.bitmap}${slot.bitmap?.name ? ` ${JSON.stringify(slot.bitmap.name)}` : ""} was replaced: the old one is deleted`);
     }
     const store = await commandStep(ctx.bridge, "store", `Store Bitmap ${a.bitmap} /NoConfirmation`, t);
     steps.push(store);

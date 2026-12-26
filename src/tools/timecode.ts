@@ -668,10 +668,17 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
       ok = push(await commandStep(bridge, "duration", `Set ${ref} Property "Duration" "${durationText(fromRaw(wantDuration))}"`, t));
       if (ok && raw.verify !== false) await sleep(150);
     }
-    const lost = steps.some((s) => s.name.startsWith("remove_group_")) ? sounds.filter((x, i) => x.kept && !steps.some((s) => s.name === `sound_${ordered.length + i + 1}` && s.status === "succeeded")) : [];
+    // Only a removal that happened, or may have, can have taken something away.
+    const removals = steps.filter((s) => s.name.startsWith("remove_group_") && (s.status === "succeeded" || s.status === "unknown"));
+    const may = removals.length > 0 && removals.every((s) => s.status === "unknown") ? "may be gone" : "are NOT back";
+    const lost = removals.length ? sounds.filter((x, i) => x.kept && !steps.some((s) => s.name === `sound_${ordered.length + i + 1}` && s.status === "succeeded")) : [];
     if (lost.length) {
-      warnings.push(`the sound track(s) the show had are NOT back: ${lost.map((x) => `Sound ${x.sound}`).join(", ")} (length ${formatTime(oldRaw, fps)}); build again with sound and duration`);
+      warnings.push(`the sound track(s) the show had ${may}: ${lost.map((x) => `Sound ${x.sound}`).join(", ")} (length ${formatTime(oldRaw, fps)}); build again with sound and duration`);
       extra.sounds = (extra.sounds as Array<Record<string, unknown>>).map((x, i) => (lost.includes(sounds[i]) ? { track: x.track, sound: x.sound, lost: true } : x));
+    }
+    if (wantDuration !== undefined && !steps.some((s) => s.name === "duration" && s.status === "succeeded")) {
+      extra.duration = { seconds: fromRaw(wantDuration), time: formatTime(wantDuration, fps), set: false };
+      if (removals.length && !lost.length) warnings.push(`the length ${formatTime(wantDuration, fps)} was NOT set${keepLength ? " again (the show had it before)" : ""}: the show may end at its last event; build again with duration`);
     }
 
     let verification: Verification = notRequested();

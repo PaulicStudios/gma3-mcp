@@ -253,7 +253,7 @@ test("gma3_image_add: overwrite deletes the old image first and warns", async ()
     const { result, isError } = await h.callJson("gma3_image_add", { image: 1, file_name: "rainbow.png", content_base64: b64, overwrite: true });
     assert.equal(isError, false, JSON.stringify(result));
     assert.deepEqual(h.fake.commands, ["Delete Image 3.1 /NoConfirmation", 'Import Image 3.1 /File "rainbow.png"']);
-    assert.match(result.warnings.join(" "), /lose it/);
+    assert.match(result.warnings.join(" "), /Image 3\.1 "Old" \(file old\.png\) was replaced: .*lose it/);
     assert.equal(con.images.get(1)?.fileName, "rainbow.png");
   } finally {
     await h.close();
