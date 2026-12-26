@@ -190,7 +190,8 @@ export interface EditTimecodeArgs {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Promise<OperationResult> {
+/** `coming`: cues ("Sequence S Cue C") the caller creates before the real call, so a preview does not miss them. */
+export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, coming: ReadonlySet<string> = new Set()): Promise<OperationResult> {
   const op = "edit_timecode";
   const v = new Validator();
   const n = v.check(() => finiteNumber("timecode", raw.timecode, { integer: true, min: 1, max: 99999 }));
@@ -333,6 +334,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Pro
     const refs = [...new Set([...added.filter((a) => a.cue !== undefined).map((a) => `Sequence ${a.sequence} Cue ${a.cue}`), ...work.filter((p) => p.newCue !== undefined).map((p) => `Sequence ${b.tracks.find((x) => x.group === p.event.group && x.track === p.event.track)!.target!.no} Cue ${p.newCue}`)])];
     const missing: string[] = [];
     for (const r of refs) {
+      if (raw.preview === true && coming.has(r)) continue;
       const e = await exists(bridge, r);
       if (e.exists === "unknown") return refuse("check_cues", `${r} could not be checked: ${e.error}`);
       if (!e.exists) missing.push(r);
@@ -449,6 +451,20 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Pro
 function expectedSubtrack(b: TimecodeRead, group: number, track: number): number {
   const subs = b.subtracks.filter((s) => s.group === group && s.track === track && s.range === 1);
   return subs.find((s) => s.class === "CmdSubTrack")?.subtrack ?? subs.length + 1;
+}
+
+/** The edits that put each cue's one goto event at its time: moved when the track has one, added when it has none. */
+export async function gotoEdits(bridge: Gma3Bridge, timecode: number, sequence: number, cues: Array<{ cue: string; at: number }>, t: number): Promise<{ edits: Array<Record<string, unknown>> } | { error: string }> {
+  const b = await readTimecode(bridge, timecode, t);
+  if (!b) return { error: `Timecode ${timecode} does not exist` };
+  if (b.readErrors || b.truncated) return { error: `Timecode ${timecode} could not be read completely` };
+  const many: string[] = [];
+  const edits = cues.map(({ cue, at }) => {
+    const n = b.events.filter((e) => actionOf(e.token ?? e.name, e.status) === "goto" && eventCue(e) === Number(cue) && e.cue?.sequence === sequence).length;
+    if (n > 1) many.push(cue);
+    return n ? { op: "move", action: "goto", cue, to: at } : { op: "add", action: "goto", cue, at };
+  });
+  return many.length ? { error: `Timecode ${timecode} has several goto events for cue ${many.join(", ")}; move them with gma3_edit_timecode` } : { edits };
 }
 
 const NEW = "add: the new event's";

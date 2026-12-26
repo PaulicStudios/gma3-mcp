@@ -81,6 +81,16 @@ export const TIMING_PROPS = {
 } as const;
 export type TimingKey = keyof typeof TIMING_PROPS;
 
+/** A cue part's Transition: the path of the values during a fade (user manual, Cue Timing). */
+export const TRANSITIONS = ["Linear", "Slow", "Slow+", "Fast", "Fast+", "SCurve", "Swing-", "Swing", "Swing+"] as const;
+export type Transition = (typeof TRANSITIONS)[number];
+export const transitionName = (field: string, value: unknown): Transition | undefined => {
+  if (value === undefined) return undefined;
+  const t = TRANSITIONS.find((x) => typeof value === "string" && x.toLowerCase() === value.trim().toLowerCase());
+  if (!t) throw new ValidationError(`${field} must be one of ${TRANSITIONS.join(", ")}`, field);
+  return t;
+};
+
 const STORED_VALUES_NOTE =
   "Stored fixture values are verified (verify: true, default): the programmer values the store should take are captured first, following the operator's ChannelFilter store preference " +
   "(Active: every active value; Active For Selected: those of the selected fixtures; All / All For Selected likewise with inactive values), then the cue part is read back (GetPresetData) and every one must be stored with the same value or phaser steps (tolerance 0.5 %). " +

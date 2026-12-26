@@ -311,6 +311,7 @@ class Console {
       if (!c) throw new Error(`no object found for '${ref}'`);
       if (prop === "Name") c.name = value;
       else if (prop === "Command") c.part0.Command = value;
+      else if (prop === "Transition") c.part0[prop] = String(value);
       else c.part0[prop] = Number(value).toFixed(2);
     } else if ((m = ref.match(/^Sequence (\d+) Cue ([\d.]+)$/))) {
       const c = this.cue(+m[1], +m[2]);
@@ -1795,4 +1796,19 @@ test("stored values: relative values, phaser step layers and missing step absolu
   assert.equal(v.status, "unavailable");
   assert.match(v.detail!, /1 expected value\(s\) could not be compared/);
   assert.deepEqual([v.storedValues!.expected, v.storedValues!.compared, v.storedValues!.notCompared], [1, 0, 1]);
+});
+
+test("edit_cues transition: for the call and per cue, any spelling, read back; an unknown one is refused", async () => {
+  const { h, c } = await setup();
+  try {
+    for (const n of [1, 2, 3]) { c.addCue(22, n); c.cue(22, n)!.part0.Transition = "Linear"; }
+    const r = await h.callJson("gma3_edit_cues", { sequence: 22, transition: "scurve", edits: [{ cue: 1 }, { cue: 2, transition: "Slow+", fade: 2 }] });
+    assert.equal(r.isError, false, JSON.stringify(r.result).slice(0, 1500));
+    assert.equal(r.result.verification.status, "matched");
+    assert.deepEqual([1, 2, 3].map((n) => c.cue(22, n)!.part0.Transition), ["SCurve", "Slow+", "Linear"]);
+    const bad = await h.callJson("gma3_edit_cues", { sequence: 22, all: true, transition: "Bouncy" });
+    assert.match(bad.result.validationErrors.join(" "), /transition/);
+  } finally {
+    await h.close();
+  }
 });

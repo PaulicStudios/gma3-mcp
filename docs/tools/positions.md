@@ -106,6 +106,21 @@ returned whole, and so is a success with `detail: true`; `preview` always return
 214 KB before (104 KB without the indentation); the compact form is about 18 KB, about half of it `restore`
 (roughly 95 characters a fixture, kept because it is the only undo).
 
+## gma3_aim
+
+Read-only. Where moving heads point, and the Pan/Tilt values for a direction. Directions are in the stage: azimuth 0 towards
+the audience (-Y), positive towards stage left (+X); elevation 0 level, positive up.
+
+- `presets: ["2.1", "2.4"]`: a table fixture x preset with `azimuth/elevation` in degrees; an effect reads `phaser`.
+- `wanted: [{fixtures, azimuth, elevation} | {fixtures, point: {x, y, z}}]`, optional `near: "2.1"`: Pan and Tilt in percent as
+  the `table` that `gma3_store_preset` takes. A direction has up to six solutions; `near` picks the one closest to that
+  preset, so that a move between the two does not flip, otherwise the one nearest to the middle of the pan range.
+
+The model, with P and T half the pan and tilt range: `a = -P + 2P * pan%`, `b = T - 2T * tilt%`, beam in the fixture's axes
+`(sin b sin a, -sin b cos a, -cos b)`, rotated by the fixture's quaternion. The formula was compared with the console's 3D view
+for several head types, standing, hanging and turned. It does not know mirrored meshes, rotated grouping fixtures or DMX
+inversion.
+
 ## Cell layouts (SU-08)
 
 `gma3_layout_cells`, `gma3_assign_cell_layout`. Bridge 0.29.0 (`patch.cellLayout`, `patch.cellLayoutWrite`,

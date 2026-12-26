@@ -47,6 +47,7 @@ import { z } from "zod";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { readObjects } from "./common.js";
 import { resolveCellLists } from "./cellorder.js";
+import { aheadTimeout, mapAhead } from "../ahead.js";
 import { HeldLock } from "../mutations.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
@@ -409,6 +410,44 @@ function gridOf(items: ReadItem[]): GridItem[] {
 // ---------------------------------------------------------------------------
 // gma3_selection_grid (read-only)
 // ---------------------------------------------------------------------------
+
+/** "101 Thru 106 + 301": ids in order, runs of whole fixtures joined. */
+export function fixtureRuns(ids: string[]): string {
+  const whole = ids.filter((x) => /^\d+$/.test(x)).map(Number).sort((a, b) => a - b);
+  const out: string[] = [];
+  for (let i = 0; i < whole.length; ) {
+    let j = i;
+    while (whole[j + 1] === whole[j] + 1) j++;
+    out.push(j - i > 1 ? `${whole[i]} Thru ${whole[j]}` : whole.slice(i, j + 1).join(" + "));
+    i = j + 1;
+  }
+  const cells = new Map<string, number>();
+  for (const x of ids) if (!/^\d+$/.test(x)) { const f = x.replace(/\.[\d.]+$/, ""); cells.set(f, (cells.get(f) ?? 0) + 1); }
+  for (const [f, n] of cells) out.push(`${n} cell(s) of ${f}`);
+  return out.join(" + ");
+}
+
+/** Members of several groups, one line each: who is in which group, without the grid cells. */
+export async function groupMembers(ctx: ToolContext, raw: unknown): Promise<unknown> {
+  const v = new Validator();
+  if (!Array.isArray(raw) || !raw.length || raw.length > 200) v.fail("groups must list 1 to 200 group numbers");
+  const nos = Array.isArray(raw) ? [...new Set(raw.map((g, i) => v.check(() => objectNumber(`groups[${i}]`, g))))] : [];
+  if (!v.ok) throw new ValidationError(v.errors.join("; "), "groups");
+  const missing: number[] = [];
+  const incomplete: number[] = [];
+  const rows = await mapAhead(nos as number[], async (group) => {
+    try {
+      const res = (await ctx.bridge.request("group.read", { ref: `Group ${group}` }, aheadTimeout(ctx.requestTimeoutMs))) as GroupRead;
+      if (res.truncated || res.unreadable) incomplete.push(group);
+      return [group, res.name ?? null, res.count, fixtureRuns(res.items.filter((it) => !it.unreadable).map((it) => it.fixture ?? `?${it.sfIndex}`))];
+    } catch (err) {
+      if (!(err instanceof BridgeError && /no objects? found/i.test(err.message))) throw err;
+      missing.push(group);
+      return null;
+    }
+  });
+  return { groups: { cols: ["group", "name", "count", "fixtures"], rows: rows.filter((r) => r !== null) }, ...(missing.length ? { missing } : {}), ...(incomplete.length ? { incomplete } : {}), note: "fixtures in number order; the order and grid cells of one group: group" };
+}
 
 export async function selectionGrid(ctx: ToolContext, raw: { group?: number }): Promise<unknown> {
   const t = ctx.requestTimeoutMs;
@@ -1188,13 +1227,16 @@ export const registerGroupTools: RegisterTools = (server, ctx) => {
       title: "Read a group's or the selection's grid",
       description:
         "Read-only. With group: the stored fixtures of Group <n> (in the console's stored order, which is patch order) with their selection-grid X/Y/Z cells, PreserveGridPositions, lock, shared cells, bounds and gap count, read from the group's stored data (nothing is selected). " +
-        "Without group: the current selection in the order it was selected, with its grid cells (MAtricks-transformed when MAtricks is active). Distributions follow the cells, not the list order. Fixture ids are FIDs or dotted cell ids (\"501.1\"). " +
+        "groups: a list of group numbers: name and members of each as one short line (no cells). " +
+        "Without either: the current selection in the order it was selected, with its grid cells (MAtricks-transformed when MAtricks is active). Distributions follow the cells, not the list order. Fixture ids are FIDs or dotted cell ids (\"501.1\"). " +
         "Grid cells are the selection grid MAtricks and phasers use, not physical stage positions. Needs bridge 0.21.0.",
-      inputSchema: { ...dataPoolShape, group: z.number().optional().describe("Group number; omit to read the current selection.") },
+      inputSchema: { ...dataPoolShape, group: z.number().optional().describe("Group number; omit to read the current selection."), groups: z.array(z.number()).optional().describe("Several groups: only their names and members.") },
     },
     async (args) => {
       try {
-        return json(await selectionGrid(inDataPool(ctx, args), args as { group?: number }));
+        const a = args as { group?: number; groups?: unknown };
+        if (a.groups !== undefined && a.group !== undefined) throw new Error("give group or groups, not both");
+        return json(a.groups !== undefined ? await groupMembers(inDataPool(ctx, args), a.groups) : await selectionGrid(inDataPool(ctx, args), a));
       } catch (err) {
         return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
       }

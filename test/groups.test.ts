@@ -903,3 +903,16 @@ test("#102 review of #115: a listing with enumerationError or a name in fieldErr
     con.groups.delete(906);
   }
 });
+
+test("selection_grid groups: names and members of several groups in short, nothing selected", async () => {
+  const cell = (id: string) => ({ id, x: 0, y: 0, z: 0 });
+  con.groups.set(7, { name: "All", lock: "", preserve: "Yes", cells: ["401", "402"].map(cell) });
+  con.groups.set(9, { name: "One", lock: "", preserve: "Yes", cells: ["402"].map(cell) });
+  const g = await h.callJson("gma3_selection_grid", { groups: [7, 9, 88] });
+  assert.equal(g.isError, false, g.text);
+  assert.deepEqual(g.result.groups.rows, [[7, "All", 2, "401 + 402"], [9, "One", 1, "402"]]);
+  assert.deepEqual(g.result.missing, [88]);
+  assert.equal(mutations().length, 0);
+  assert.equal((await h.callJson("gma3_selection_grid", { groups: [7], group: 7 })).isError, true);
+  assert.equal((await h.callJson("gma3_selection_grid", { groups: [0] })).isError, true);
+});

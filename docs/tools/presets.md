@@ -153,6 +153,10 @@ On bridge 0.30.0 the programmer scan of all fixtures misses subfixture index 0 (
 show has no Universal fixture), so a scope that includes it is refused with "has no programmer value". The bridge fix
 is a separate change.
 
+Values that differ from fixture to fixture (positions) go in `table` instead of `looks`: `{attributes: ["Pan", "Tilt"], unit:
+"percent_fine", rows: [[101, 47.2, 79.1], ["102 Thru 104", 50, null]]}`. Rows with the same values become one look, `null`
+leaves the attribute out, a fixture may appear once. A preset takes up to 64 looks (a cue 16).
+
 ## `gma3_preset`
 
 - `{ preset: "4.12" }`:
@@ -181,7 +185,7 @@ Which fixture stores which value, for up to 60 presets (`presets: ["4.1", "4.2"]
 
 `values` has one entry per preset or cue part with data, and in it one row per set of fixtures that store exactly the same:
 `{"fixtures": "101-110", "Dimmer": 50, "ColorRGB_R": "100 = Preset 4.1 \"Red\""}`. A plain number is the value in
-percent; `value = Preset` comes from a preset; anything else (phaser steps, relative values, fades, delays) is an object with
+percent; `value = Preset` comes from a preset, `50 = Preset 2.1 "Left", relative 0 = Preset 21.3 "Circle"` has a relative layer too; anything else (phaser steps, a relative value alone, fades, delays) is an object with
 the fields that are there. A global or universal value is a row of its own with `mode` (and `fixtureType`): one fixture holds it, but it applies to the
 whole type or to every fixture, so the `fixtures` filter never removes it. `fromRecipes` / `notFromRecipes` count the values.
 

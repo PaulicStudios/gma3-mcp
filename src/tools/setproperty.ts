@@ -15,8 +15,10 @@
  *   line's Command and Wait, Tags, durations and other display-converted values. The read-back is returned with the
  *   typed tool that checks it.
  */
-import type { Gma3Bridge } from "../bridge.js";
+import { BridgeError, type Gma3Bridge } from "../bridge.js";
+import { stepFromError } from "../results.js";
 import { readFields } from "./common.js";
+import { fixtureRuns } from "./groups.js";
 
 const LOCK_FIELDS = ["Lock", "SystemLocked"];
 
@@ -154,4 +156,98 @@ export async function setPropertyChecked(bridge: Gma3Bridge, args: SetPropertyAr
       ? `${property} of ${ref} reads ${JSON.stringify(got)} after the write (it was ${JSON.stringify(old)}), not ${JSON.stringify(value)}: the console put its own value in place of one it does not accept`
       : `${property} of ${ref} reads ${JSON.stringify(got)} after the write, not ${JSON.stringify(value)}; the value before could not be read, so whether the console applied it is unknown`;
   return { result: { ...base, verification: "failed", verified: false, error }, failed: true };
+}
+
+const MAX_WRITES = 300;
+
+/** "Fixture 101 Thru 104" as its objects; anything else is one object. The range is only read where the last word is a number. */
+export function expandRefs(refs: unknown): string[] {
+  if (!Array.isArray(refs) || !refs.length) throw new Error('refs must be a non-empty list ("Fixture 101 Thru 106", "Page 1.113")');
+  const out: string[] = [];
+  for (const r of refs) {
+    if (typeof r !== "string" || !r.trim() || /[+;\u0000-\u001f]/.test(r)) throw new Error(`refs: ${JSON.stringify(r)} is not one object or "<object> a Thru b"`);
+    const s = r.trim();
+    const m = s.match(/^((?:.*\s)?[A-Za-z]+\s+(?:\d+\.)?)(\d+)\s+thru\s+(\d+)$/i);
+    if (!m) {
+      if (/\bthru\b/i.test(s)) throw new Error(`refs: ${JSON.stringify(r)}: a range needs whole numbers ("Fixture 101 Thru 106")`);
+      out.push(s);
+      continue;
+    }
+    const [a, b] = [Number(m[2]), Number(m[3])];
+    if (b < a || b - a >= MAX_WRITES) throw new Error(`refs: ${JSON.stringify(r)} is not a range of 1 to ${MAX_WRITES} objects`);
+    for (let n = a; n <= b; n++) out.push(`${m[1]}${n}`);
+  }
+  return [...new Set(out)];
+}
+
+/** The reverse of expandRefs: "Fixture 107 Thru 112 + 301". */
+function compactRefs(refs: string[]): string {
+  const by = new Map<string, string[]>();
+  for (const r of refs) { const m = r.match(/^(.*\D)(\d+)$/); by.set(m ? m[1] : r, [...(by.get(m ? m[1] : r) ?? []), ...(m ? [m[2]] : [])]); }
+  return [...by].map(([p, ns]) => (ns.length ? `${p}${fixtureRuns(ns)}` : p)).join("; ");
+}
+
+/**
+ * The same properties on many objects: every object is read first (a missing one refuses the call), then each write runs
+ * and is checked as in the single form. Independent writes go on after a refused one; an unknown outcome stops the rest.
+ */
+export async function setPropertyMany(bridge: Gma3Bridge, raw: { refs?: unknown; property?: string; value?: string | number | boolean; properties?: Record<string, string | number | boolean>; detail?: boolean }): Promise<{ result: Record<string, unknown>; failed: boolean }> {
+  const refs = expandRefs(raw.refs);
+  if (raw.properties !== undefined && (raw.property !== undefined || raw.value !== undefined)) throw new Error("give property and value, or properties, not both");
+  const props = raw.properties ? Object.entries(raw.properties) : raw.property !== undefined && raw.value !== undefined ? [[raw.property, raw.value] as [string, string | number | boolean]] : [];
+  if (!props.length) throw new Error("give property and value, or properties {name: value}");
+  if (refs.length * props.length > MAX_WRITES) throw new Error(`${refs.length * props.length} writes; at most ${MAX_WRITES} per call`);
+  const missing: string[] = [];
+  for (const ref of refs) {
+    const there = await readFields(bridge, ref, ["Name"]).catch((err: unknown) => {
+      if (err instanceof BridgeError && /no objects? found|no object at address|path not found/i.test(err.message)) return null;
+      throw err;
+    });
+    if (there === null) missing.push(ref);
+  }
+  if (missing.length) return { result: { verification: "failed", error: `not in the show: ${missing.join(", ")}; nothing was written` }, failed: true };
+  const problems: Array<Record<string, unknown>> = [];
+  let verified = 0;
+  let already = 0;
+  let unverified = 0;
+  let sent = 0;
+  const all: Array<Record<string, unknown>> = [];
+  let stopped: string | undefined;
+  const was = new Map<string, string[]>();
+  outer: for (const [property, value] of props) for (const ref of refs) {
+    sent++;
+    try {
+      const { result: r, failed } = await setPropertyChecked(bridge, { ref, property, value });
+      if (raw.detail === true) all.push({ ref, property, before: r.before ?? null, reads: r.value ?? null, verification: r.verification });
+      if (failed) problems.push({ ref, property, reads: r.value ?? null, error: r.error });
+      else if (r.verified === true) {
+        verified++;
+        const b = String(r.before ?? "");
+        if (text(r.before) === text(r.value)) already++;
+        else was.set(`${property}: ${JSON.stringify(b)}`, [...(was.get(`${property}: ${JSON.stringify(b)}`) ?? []), ref]);
+      } else {
+        unverified++;
+        problems.push({ ref, property, reads: r.value ?? null, unverified: r.note, ...(r.hint ? { hint: r.hint } : {}) });
+      }
+    } catch (err) {
+      const step = stepFromError("set", err, { op: "set" });
+      problems.push({ ref, property, error: step.error, outcome: step.status });
+      if (step.status === "unknown") { stopped = `${ref} ${property}: no answer, so whether it was applied is unknown; the writes after it were not sent`; break outer; }
+    }
+  }
+  const total = refs.length * props.length;
+  const bad = problems.length - unverified;
+  return {
+    result: {
+      verification: bad || stopped ? "failed" : unverified ? "unverified" : "verified",
+      summary: `${verified} of ${total} write(s) read back as requested${already ? ` (${already} had the value before)` : ""}${unverified ? `, ${unverified} not judged` : ""}${bad ? `, ${bad} failed` : ""}${sent < total ? `, ${total - sent} not sent` : ""}.`,
+      // What was there before, so that a change can be taken back.
+      ...(was.size ? { before: Object.fromEntries([...was].map(([k, r]) => [k, compactRefs(r)])) } : {}),
+      ...(problems.length ? { problems: problems.slice(0, 40) } : {}),
+      ...(problems.length > 40 ? { notShown: problems.length - 40 } : {}),
+      ...(stopped ? { stopped } : {}),
+      ...(all.length ? { writes: all } : {}),
+    },
+    failed: bad > 0 || stopped !== undefined,
+  };
 }

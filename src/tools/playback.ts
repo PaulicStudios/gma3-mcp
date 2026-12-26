@@ -953,7 +953,7 @@ export const registerPlaybackTools: RegisterTools = (server, ctx) => {
       title: "Inspect an executor and its sequence's playback settings",
       description:
         "Read-only. For Page <p>.<e>: the assigned object; the executor's key, MA-key, fader and encoder functions, Fix and Lock; the page lock; " +
-        "for a sequence executor also the allowed function choices, the sequence's playback settings (wrap_around, priority, restart_mode, release_first_cue, auto_start/stop, master_go_mode, protect flags, ...), its Lock, whether it has active playback, " +
+        "for a sequence executor also the sequence's playback settings (wrap_around, priority, restart_mode, release_first_cue, auto_start/stop, master_go_mode, protect flags, ...), its Lock, whether it has active playback, " +
         "which object owns each protection setting, and every executor in the current data pool that references the same sequence (sequence settings apply to all of them). " +
         "The sequence is read by the address the executor reports, so a sequence from another data pool is reported as such (dataPool: other, ref: null). A value that could not be read is null and listed in unreadable. Sends no command and changes nothing.",
       inputSchema: {

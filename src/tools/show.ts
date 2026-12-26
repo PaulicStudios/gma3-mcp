@@ -138,6 +138,7 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
   }
   if (raw.overwrite !== undefined && typeof raw.overwrite !== "boolean") errors.push("overwrite must be true or false");
   const timeoutMs = raw.timeout_ms === undefined ? 20000 : typeof raw.timeout_ms === "number" && raw.timeout_ms >= 2000 && raw.timeout_ms <= 120000 ? raw.timeout_ms : (errors.push("timeout_ms must be 2000-120000"), 20000);
+  const waitS = raw.wait_seconds === undefined ? 0 : typeof raw.wait_seconds === "number" && raw.wait_seconds >= 0 && raw.wait_seconds <= 120 ? raw.wait_seconds : (errors.push("wait_seconds must be 0-120"), 0);
   if (raw.exclusive !== true) errors.push("exclusive must be true: the show file is written (an existing file is replaced) and the console's current show name may change; nobody else may load or save shows while it runs");
   const target = { name: name ?? "current show", overwrite: raw.overwrite === true };
   if (errors.length) return validationFailure(op, target, errors);
@@ -148,6 +149,11 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
     let before: ShowFiles;
     try {
       before = await readShowFiles(ctx.bridge, t);
+      // Someone may have a settings popup open: wait for them to close it; it is never answered or closed here.
+      for (const until = Date.now() + waitS * 1000; before.modal && Date.now() < until; ) {
+        await sleep(Math.min(1000, Math.max(50, until - Date.now())));
+        before = await readShowFiles(ctx.bridge, t);
+      }
       steps.push(asRead({ name: "read_show_files", status: "succeeded", op: "show.files", detail: { current: before.current, files: before.files.length } }));
     } catch (err) {
       steps.push(asRead(stepFromError("read_show_files", err, { op: "show.files" })));
@@ -158,7 +164,7 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
       return buildResult({ operation: op, target, steps, verification: unavailable("nothing was saved"), extra: { current: before.current ?? null, ...extra } });
     };
     if (before.modalKnown === false) return refuse(`whether a dialog is open cannot be read (${before.modalError ?? "unknown"})`);
-    if (before.modal) return refuse(`a dialog is open on the console (${before.modal.title ?? before.modal.name ?? before.modal.class}); close it first`, { modal: before.modal });
+    if (before.modal) return refuse(`a dialog is open on the console (${before.modal.title ?? before.modal.name ?? before.modal.class}); close it first${waitS ? ` (waited ${waitS} s)` : " (wait_seconds waits for that)"}`, { modal: before.modal });
     if (!before.current) return refuse("the console's current show name cannot be read");
     if (!before.listed) return refuse("the shows folder cannot be listed, so an existing file cannot be ruled out");
     const to = name ?? before.current;
@@ -672,6 +678,7 @@ export const registerShowTools: RegisterTools = (server, ctx) => {
         overwrite: z.boolean().optional().describe("Replace an existing file of another show with this name (default false: refuse)."),
         backup: z.union([z.boolean(), z.string()]).optional().describe("After the save, keep a dated copy of the file; a string is its label (\"before the rebuild\")."),
         timeout_ms: z.number().optional().describe("How long to wait for the save (2000-120000, default 20000)."),
+        wait_seconds: z.number().optional().describe("Wait up to this long (0-120, default 0) for an open dialog or popup to be closed by its user, then save; other changes wait too."),
         exclusive: z.boolean().optional(),
       },
     },

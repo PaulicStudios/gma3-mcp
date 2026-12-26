@@ -564,3 +564,15 @@ test("backupShow: an existing copy is never replaced, GMA3_BACKUP_DIR names the 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("save_show wait_seconds: waits for an open popup to be closed, then saves; still open: nothing is saved", async () => {
+  con.foreignModal = "3D Viewer Settings";
+  const no = await h.callJson("gma3_save_show", { exclusive: true, wait_seconds: 0.2 });
+  assert.match(no.text, /waited 0.2 s/);
+  assert.deepEqual(sent(), []);
+  setTimeout(() => (con.foreignModal = null), 150);
+  const r = await h.callJson("gma3_save_show", { exclusive: true, wait_seconds: 5 });
+  assert.equal(r.result.outcome, "succeeded", r.text);
+  assert.ok(!h.fake.requests.some((x) => x.op === "show.answer"));
+  assert.equal((await h.callJson("gma3_save_show", { exclusive: true, wait_seconds: 500 })).isError, true);
+});

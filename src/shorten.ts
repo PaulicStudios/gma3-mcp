@@ -179,8 +179,15 @@ function executors(r: Json): Json {
   const rows = r.executors.map((e) => {
     if (!isObject(e)) return e;
     const { assigned, addr: _a, ...rest } = e;
+    // The fader's percent is said twice.
+    if (typeof rest.faderMaster === "number" && typeof rest.faderText === "string" && Math.abs(Number.parseFloat(rest.faderText) - rest.faderMaster) < 1.01) delete rest.faderMaster;
     if (!isObject(assigned)) return { ...rest, assigned };
-    return { ...rest, assigned: without(assigned, "addr", "addrNative", "childCount") };
+    const { class: cls, index, name, currentCue, lastCue, hasActivePlayback, ...more } = without(assigned, "addr", "addrNative", "childCount");
+    if (typeof cls !== "string" || typeof index !== "number" || Object.keys(more).length) return { ...rest, assigned: without(assigned, "addr", "addrNative", "childCount") };
+    if (rest.name === name) delete rest.name;
+    const cue = (c: unknown): unknown => (isObject(c) ? (c.no === null || c.no === undefined ? c.name : `${String(c.no)} ${String(c.name ?? "")}`.trim()) : c);
+    // An idle object says nothing about playback; lastCue is the cue it stopped in.
+    return { ...rest, assigned: `${cls} ${index}${name ? ` ${JSON.stringify(name)}` : ""}`, ...(hasActivePlayback === false ? {} : { active: hasActivePlayback ?? null, currentCue: cue(currentCue ?? null) }), ...(lastCue !== undefined && lastCue !== null ? { lastCue: cue(lastCue) } : {}) };
   });
   return { ...r, ...(isObject(r.page) ? { page: without(r.page, "addr", "addrNative", "childCount") } : {}), executors: rows };
 }
@@ -394,7 +401,7 @@ function write(r: Json): Json {
 /** Said by every programmer tool on every call, and in its description. */
 const SERIALISED = "Commands are serialised against other mutations from this MCP server only;";
 /** A step that says something of its own: a lost reply that was settled, something not verified, why it was skipped. */
-const SPEAKS = /"(?:note|reason|replyLost|unclearFeedback|confirmedBy\w*|setErrors|sendErrors)":(?!0\b|\[\]|null|false)|unverified/;
+const SPEAKS = /"(?:note|reason|replyLost|unclearFeedback|confirmedBy\w*|setErrors|sendErrors)":(?!0\b|""|\[\]|null|false)|unverified/;
 
 /**
  * Any other write. The fixed warning goes, and when everything succeeded and was read back: the steps that only say so,
@@ -484,16 +491,8 @@ function cookRecipes(r: Json): Json {
 
 /** Functions with the same choices share one list; the fixed explanations of the locks are in the description. */
 function executorSettings(r: Json): Json {
-  const out = { ...r };
-  if (isObject(r.allowedFunctions)) {
-    const lists = new Map<string, { names: string[]; list: unknown }>();
-    for (const [k, v] of Object.entries(r.allowedFunctions)) {
-      const g = lists.get(text(v));
-      if (g) g.names.push(k);
-      else lists.set(text(v), { names: [k], list: v });
-    }
-    out.allowedFunctions = Object.fromEntries([...lists.values()].map((g) => [g.names.join(", "), g.list]));
-  }
+  // The functions a key can have are in gma3_configure_executor's parameters (and in its refusal).
+  const out = without(r, "allowedFunctions");
   if (isObject(r.protection)) out.protection = mapValues(r.protection, (p) => (isObject(p) ? without(p, "protects", "note", "property") : p));
   return out;
 }
@@ -589,8 +588,31 @@ function buildTimecode(r: Json): Json {
 }
 
 /** The scanned fixtures as ranges when the scan was complete; an incomplete one is kept whole. */
+/** A preset reference's address, whose last part is its name, said once. */
+function presetText(v: unknown): unknown {
+  if (!isObject(v) || typeof v.name !== "string" || typeof v.addrNative !== "string" || Object.keys(v).some((k) => k !== "name" && k !== "addrNative")) return v;
+  const m = v.addrNative.match(/^ShowData\.DataPools\.([^.]+)\.PresetPools\.(.+)$/);
+  if (!m || !m[2].endsWith(`.${v.name}`)) return v;
+  return `${m[1] === "Default" ? "" : `DataPool ${m[1]} `}${m[2].slice(0, -v.name.length - 1)} ${JSON.stringify(v.name)}`;
+}
+
+/** Types without what says nothing: one break whose channels are the footprint, no cells, a short name equal to the name. */
+function patchTypes(r: Json): Json {
+  if (!Array.isArray(r.types)) return r;
+  return {
+    ...r,
+    types: r.types.map((t) => {
+      if (!isObject(t)) return t;
+      const out = without(t, "guid", ...(t.shortName === t.name ? ["shortName"] : []));
+      if (Array.isArray(t.modes)) out.modes = t.modes.map((m) => (isObject(m) ? without(m, ...(m.breaks === 1 ? ["breaks", "breakChannels"] : []), ...(m.cells === 0 ? ["cells"] : [])) : m));
+      return out;
+    }),
+  };
+}
+
 function programmer(r: Json): Json {
   const out = without(r, "tool", "note", "notes");
+  if (Array.isArray(r.rows)) out.rows = r.rows.map((x) => (isObject(x) ? { ...x, ...("absPreset" in x ? { absPreset: presetText(x.absPreset) } : {}), ...("relPreset" in x ? { relPreset: presetText(x.relPreset) } : {}) } : x));
   const c = r.coverage;
   const scanned = r.scannedFixtures;
   if (!isObject(c) || c.complete !== true || r.fixturesTruncated === true || !Array.isArray(scanned) || !scanned.every(isObject)) return out;
@@ -664,7 +686,7 @@ export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
   gma3_selection_grid: { first: (r) => without(r, "note"), group: false },
   gma3_macros: { first: (r) => without(r, "about") },
   gma3_patch_list: {},
-  gma3_patch_types: {},
+  gma3_patch_types: { first: patchTypes },
   gma3_patch_library: {},
   gma3_patch_type_structure: { first: typeStructure, decimals: 5 },
   gma3_fixture_output: { first: (r) => without(r, "tool", "note", "notes") },
@@ -680,6 +702,10 @@ export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
   gma3_store_macro: { first: storeMacro },
   gma3_store_recipe_cues: { first: storeRecipeCues },
   gma3_edit_cues: { first: editCues },
+  gma3_group_switch: { first: operation() },
+  gma3_aim: { first: (r) => without(operation()(r), "operation", "outcome", "verification") },
+  gma3_cue_sheet: {},
+  gma3_snapshot: {},
   gma3_build_timecode: { first: buildTimecode },
   gma3_stored_values: { group: false },
   gma3_layouts: { first: layouts, decimals: 5 },

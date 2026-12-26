@@ -1,0 +1,162 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { startHarness } from "./helpers/tool-harness.ts";
+import { registerCueSheetTools } from "../src/tools/cuesheet.ts";
+import { fixtureRuns } from "../src/tools/groups.ts";
+
+type Row = Record<string, unknown>;
+const ref = (pool: number, no: number, name: string) => ({ valid: true, addr: `14.14.1.5.${pool}.${no}`, addrNative: `P.${pool}.${no}`, name, pool, no });
+const FULL = ref(1, 1, "Full");
+const RED = ref(4, 2, "Red");
+interface Cue { name: string; props?: Row; timing?: Row; command?: string; lines?: Row[]; rows?: Row[]; fail?: boolean }
+
+async function setup() {
+  const h = await startHarness(registerCueSheetTools);
+  const lamp = (f: string, attribute: string, x: Row): Row => ({ fixture: f, attribute, value: 0, stepCount: 1, mode: "selective", ...x });
+  const cues = new Map<number, Cue>([
+    [1, { name: "Start", timing: { cueInFade: "2.00", transition: "SCurve" }, command: "Off Sequence 9", lines: [{ g: 31, p: FULL }], rows: [lamp("101", "Dimmer", { value: 100, absPreset: FULL }), lamp("201", "Dimmer", { value: 100, absPreset: FULL })] }],
+    [2, { name: "Red", lines: [{ g: 32, p: RED, mtx: 3, XBlock: "2" }], rows: [lamp("101", "ColorRGB_R", { value: 100, absPreset: RED }), lamp("101", "ColorRGB_G", { value: 0, absPreset: RED })] }],
+    [2.5, { name: "Wave", props: { trigType: "Follow", note: "breakdown" }, rows: [lamp("101", "Dimmer", { value: null, stepCount: 2, steps: [{ step: 1, absolute: 0 }, { step: 2, absolute: 100 }] })] }],
+    [3, { name: "End", props: { release: "Yes" }, rows: [lamp("201", "Dimmer", { value: 30.001 })] }],
+  ]);
+  const presets = new Map<string, { name: string; rows: Row[] }>([["4.2", { name: "Red", rows: [lamp("101", "ColorRGB_R", { value: 100 }), lamp("102", "ColorRGB_R", { value: 100 }), lamp("103", "ColorRGB_R", { value: 100 })] }]]);
+  const state = { show: "demo", failLines: false };
+  h.fake.on("ping", () => ({ bridgeVersion: "0.62.0" }));
+  h.fake.on("show.files", () => ({ current: state.show }));
+  h.fake.on("children", (a) => {
+    const at = String(a.ref);
+    if (at === "Sequence 5") { const items = [...cues].map(([no, c], i) => ({ name: c.name, class: "Cue", index: i + 3, fields: { No: Math.round(no * 1000) } })); return { total: items.length, offset: 0, count: items.length, items }; }
+    if (at === "DataPool.PresetPools.4") { const items = [...presets].map(([k, p]) => ({ name: p.name, class: "Preset", index: Number(k.split(".")[1]) })); return { total: items.length, offset: 0, count: items.length, items }; }
+    const m = at.match(/^Sequence 5 Cue ([\d.]+) Part 0$/);
+    const c = m && cues.get(Number(m[1]));
+    if (!c) throw new Error(`no object found for '${at}'`);
+    if (state.failLines) throw new Error("the console is busy");
+    const items = (c.lines ?? []).map((l, i) => ({ class: "StandardRecipe", index: i + 1, name: "Recipe", fields: a.asText === false
+      ? { Name: "Recipe", Enabled: true, Selection: { class: "Group", index: l.g, name: `Group name ${String(l.g)}` }, Values: { class: "Preset", ...(l.p as Row) }, MAtricks: l.mtx ? { class: "MAtrick", index: l.mtx, name: "Pairs" } : null, SelectionMode: "Strict", SelectionFromValue: false }
+      : { XBlock: l.XBlock ?? "None", FadeFromX: "None" } }));
+    return { total: items.length, offset: 0, count: items.length, items };
+  });
+  h.fake.on("cueContents", (a) => {
+    const c = cues.get(Number(String(a.ref).match(/Cue ([\d.]+)$/)![1]))!;
+    if (c.fail) throw new Error("timeout");
+    return {
+      sequence: { tracking: "Yes" },
+      cue: { name: c.name, trigType: "Go", trigTime: "0.00", release: "No", break: "", note: "", ...(c.props ?? {}) },
+      parts: [{ part: 0, name: c.name, timing: { cueInFade: "0.00", cueInDelay: "0.00", cueOutFade: "InFade", cueOutDelay: "InDelay", snapDelay: "None", transition: "Linear", ...(c.timing ?? {}) }, command: { text: c.command ?? "" }, mib: {}, ownDataPresent: true, recipes: (c.lines ?? []).map((l, i) => ({ index: i + 1, selection: `Group ${String(l.g)}` })) }],
+    };
+  });
+  h.fake.on("preset.read", (a) => {
+    const p = String(a.ref).match(/^Preset ([\d.]+)$/);
+    if (p) { const x = presets.get(p[1]); if (!x) throw new Error("no objects found"); return { ref: a.ref, ...x, dependencies: [] }; }
+    return { rows: cues.get(Number(String(a.ref).match(/Cue ([\d.]+) Part/)![1]))!.rows ?? [], byFixtures: true };
+  });
+  return { h, cues, presets, state, lamp, sheet: (args: Row) => h.callJson("gma3_cue_sheet", args), snap: (args: Row) => h.callJson("gma3_snapshot", args) };
+}
+
+test("a sheet names only what is set; names of groups and presets once", async () => {
+  const s = await setup();
+  try {
+    const { result, isError, text } = await s.sheet({ sequence: 5 });
+    assert.equal(isError, false, text);
+    assert.equal(result.complete, true, text);
+    assert.deepEqual(result.cues.map((c: Row) => c.cue), ["1", "2", "2.5", "3"]);
+    const one = result.cues[0];
+    assert.equal(one.fade, 2);
+    assert.equal(one.transition, "SCurve");
+    assert.equal(one.command, "Off Sequence 9");
+    assert.deepEqual(one.lines, ["Group 31 < Preset 1.1"]);
+    assert.equal("trigger" in one || "snap_delay" in one || "delay" in one, false);
+    assert.deepEqual(result.cues[1].lines, ["Group 32 < Preset 4.2 MAtricks 3 XBlock=2"]);
+    assert.equal(result.cues[1].fade, undefined);
+    assert.match(result.cues[2].trigger, /^Follow/);
+    assert.equal(result.cues[2].note, "breakdown");
+    assert.equal(result.cues[3].release, true);
+    assert.deepEqual(result.groups, { 31: "Group name 31", 32: "Group name 32" });
+    assert.deepEqual(result.presets, { "1.1": "Full", "4.2": "Red" });
+    assert.deepEqual(result.matricks, { 3: "Pairs" });
+    // The stored values are only read for state.
+    assert.equal(s.h.fake.requests.some((r) => r.op === "preset.read"), false);
+    assert.deepEqual((await s.sheet({ sequence: 5, from: 2, to: 2.9 })).result.cues.map((c: Row) => c.cue), ["2", "2.5"]);
+    const some = (await s.sheet({ sequence: 5, cues: [3, 9] })).result;
+    assert.equal(some.complete, false);
+    assert.match(some.problems[0], /cue 9/);
+  } finally {
+    await s.h.close();
+  }
+});
+
+test("state follows tracking, a Release and an unreadable cue", async () => {
+  const s = await setup();
+  try {
+    const st = async (args: Row) => (await s.sheet({ sequence: 5, state: [101, 201], ...args })).result;
+    const all = await st({});
+    assert.deepEqual(all.cues.map((c: Row) => (c.state as Row)[101]), ["Dimmer Preset 1.1", "Dimmer ~Preset 1.1; ColorRGB_R,ColorRGB_G Preset 4.2", "Dimmer 2 steps*; ColorRGB_R,ColorRGB_G ~Preset 4.2", "-"]);
+    assert.equal(all.cues[3].state[201], "Dimmer 30");
+    // A later part of the list still knows what came before.
+    assert.equal((await st({ cues: [2] })).cues[0].state[201], "Dimmer ~Preset 1.1");
+    s.cues.get(2)!.fail = true;
+    const bad = await st({});
+    assert.equal(bad.complete, false);
+    assert.equal(bad.cues[2].state[201], "?");
+    assert.match(bad.cues[2].state.unsure, /cue 2 could not be read/);
+    assert.equal(bad.cues[3].state.unsure, undefined, "a Release cue starts afresh");
+  } finally {
+    await s.h.close();
+  }
+});
+
+test("a snapshot finds exactly what changed", async () => {
+  const s = await setup();
+  try {
+    const saved = await s.snap({ action: "save", name: "before", sequences: [5], preset_pools: [4] });
+    assert.deepEqual(saved.result, { saved: true, name: "before", show: "demo", cues: 4, presets: 1 });
+    const same = (await s.snap({ action: "compare", name: "before" })).result;
+    assert.match(same.summary, /^Nothing changed; 5 /);
+    // Rounding noise is no change.
+    s.cues.get(3)!.rows![0].value = 30.0011;
+    assert.match((await s.snap({ action: "compare", name: "before" })).result.summary, /^Nothing changed/);
+    s.cues.get(1)!.timing!.cueInFade = "3.00";
+    s.cues.get(2)!.lines![0].XBlock = "4";
+    s.cues.delete(2.5);
+    s.cues.set(4, { name: "New" });
+    for (const r of s.presets.get("4.2")!.rows) r.value = 50;
+    const d = (await s.snap({ action: "compare", name: "before" })).result;
+    assert.deepEqual(d.changed, [
+      { ref: "Sequence 5 Cue 1", name: "Start", what: ["times"] },
+      { ref: "Sequence 5 Cue 2", name: "Red", what: ["recipe lines"] },
+      { ref: "Preset 4.2", name: "Red", values: "101 Thru 103" },
+    ]);
+    assert.deepEqual(d.added, ["Sequence 5 Cue 4"]);
+    assert.deepEqual(d.removed, ["Sequence 5 Cue 2.5"]);
+    assert.equal((await s.snap({ action: "list" })).result.snapshots.length, 1);
+    s.state.show = "other";
+    assert.equal((await s.snap({ action: "compare", name: "before" })).isError, true);
+    assert.deepEqual(s.h.fake.commands, []);
+  } finally {
+    await s.h.close();
+  }
+});
+
+test("an incomplete read is never kept; an incomplete comparison says so", async () => {
+  const s = await setup();
+  try {
+    assert.equal((await s.snap({ action: "compare", name: "x" })).isError, true);
+    assert.equal((await s.snap({ action: "save", name: "x" })).isError, true);
+    s.state.failLines = true;
+    const no = (await s.snap({ action: "save", name: "x", sequences: [5] })).result;
+    assert.equal(no.saved, false);
+    s.state.failLines = false;
+    assert.equal((await s.snap({ action: "save", name: "x", sequences: [5] })).result.saved, true);
+    s.cues.get(2)!.fail = true;
+    const d = (await s.snap({ action: "compare", name: "x" })).result;
+    assert.equal(d.complete, false);
+    assert.match(d.summary, /NOT everything could be read/);
+    assert.equal(d.changed, undefined, "a cue that could not be read is not called changed");
+  } finally {
+    await s.h.close();
+  }
+});
+
+test("fixture ids in short", () => {
+  assert.equal(fixtureRuns(["103", "101", "102", "301", "302", "501.1", "501.2"]), "101 Thru 103 + 301 + 302 + 2 cell(s) of 501");
+});

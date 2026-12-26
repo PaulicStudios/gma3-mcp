@@ -1,0 +1,403 @@
+/**
+ * gma3_cue_sheet: many cues of a sequence in one short table (name, times, trigger, recipe lines, and on request what
+ * chosen fixtures do with tracking counted in).
+ * gma3_snapshot: the contents of sequences and presets kept in this server's memory, and later compared with the
+ * console: what an edit changed, and that everything else stayed.
+ * Both only read the console.
+ */
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import type { Gma3Bridge } from "../bridge.js";
+import { aheadTimeout, mapAhead } from "../ahead.js";
+import { timeToSeconds } from "../results.js";
+import { ValidationError, Validator, cueNumber, objectName, objectNumber, oneOf } from "../validate.js";
+import { cueUnread, isSet, listCues, readCue, unconfirmedListings, type CueRead } from "./analysis.js";
+import { json, type RegisterTools, type ToolContext } from "./context.js";
+import { dataPoolShape, inDataPool } from "./datapool.js";
+import { expandFixtures, fixtureRuns } from "./groups.js";
+import { readAllChildren } from "./poolusage.js";
+import { presetId, readPreset, type ObjectRefInfo, type PresetRow } from "./presets.js";
+import { LINE_COLUMN_PROPS, columnUnset, readColumns, readLines, type Line } from "./recipes.js";
+import { valueOf } from "./storedvalues.js";
+
+type Row = Record<string, unknown>;
+const MAX_SHEET_CUES = 200;
+const text = (v: unknown) => String(v ?? "").trim();
+const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** The times of a part that are not a new cue's: zero, empty and "same as the fade" values are left out. */
+export function timesOf(timing: Row): Row {
+  const out: Row = {};
+  for (const [name, k] of [["fade", "cueInFade"], ["delay", "cueInDelay"], ["out_fade", "cueOutFade"], ["out_delay", "cueOutDelay"], ["snap_delay", "snapDelay"]] as const) {
+    const raw = text(timing[k]);
+    if (!isSet(raw)) continue;
+    const s = timeToSeconds(raw);
+    // A time that is not a plain number (inherited, by name) is shown as the console writes it.
+    if (s === null) out[name] = raw;
+    else if (s !== 0) out[name] = s;
+  }
+  if (isSet(timing.transition) && !/^linear$/i.test(text(timing.transition))) out.transition = text(timing.transition);
+  return out;
+}
+
+interface Names {
+  groups: Record<string, string>;
+  presets: Record<string, string>;
+  matricks: Record<string, string>;
+}
+
+/** A recipe line in short: "Group 31 < Preset 4.2", its MAtricks, own columns and whatever is not normal. */
+export function lineText(l: Line, columns: Row | undefined, names: Names): string {
+  const out: string[] = [];
+  if (l.selection) {
+    out.push(`Group ${l.selection.group}`);
+    if (l.selection.name) names.groups[l.selection.group] = l.selection.name;
+  } else out.push("no group");
+  // A preset's address ends in its pool and number.
+  const at = l.values?.addr?.match(/^\d+(?:\.\d+){3}\.(\d+)\.(\d+)$/);
+  const preset = at ? `${at[1]}.${at[2]}` : undefined;
+  if (preset && l.values?.name) names.presets[preset] = l.values.name;
+  out.push(l.values ? `< Preset ${preset ?? JSON.stringify(l.values.name ?? "?")}` : "< no values");
+  if (l.matricks) {
+    out.push(`MAtricks ${l.matricks.no ?? "?"}`);
+    if (l.matricks.no !== undefined && l.matricks.name) names.matricks[l.matricks.no] = l.matricks.name;
+  }
+  if (l.class !== "StandardRecipe") out.push(`(${l.class})`);
+  if (l.enabled === false) out.push("OFF");
+  if (l.filter) out.push(`Filter ${JSON.stringify(l.filter)}`);
+  if (l.selectionMode && !/^strict$/i.test(l.selectionMode)) out.push(`mode ${l.selectionMode}`);
+  if (l.unread?.length) out.push(`(not read: ${l.unread.join(", ")})`);
+  const own = LINE_COLUMN_PROPS.filter((p) => columns && !columnUnset(p, columns[p], true)).map((p) => `${p}=${text(columns![p])}`);
+  if (own.length) out.push(own.join(" "));
+  return out.join(" ");
+}
+
+const presetNo = (r: ObjectRefInfo | null | undefined) => (r && r.valid !== false && r.pool !== undefined && r.no !== undefined ? `${r.pool}.${r.no}` : undefined);
+/** One stored value in short: the preset it comes from, or the value; * marks a phaser. */
+function valueText(r: PresetRow): string {
+  const phaser = (r.stepCount ?? 1) > 1;
+  const p = presetNo(r.absPreset) ?? presetNo(r.relPreset) ?? presetNo(r.steps?.find((s) => s.integrated)?.integrated);
+  const n = (x: number) => String(Math.round(x * 100) / 100);
+  const v = p !== undefined ? `Preset ${p}` : phaser ? `${r.steps?.length ?? "?"} steps` : typeof r.value === "number" ? n(r.value) : typeof r.relative === "number" ? `relative ${n(r.relative)}` : "?";
+  return phaser ? `${v}*` : v;
+}
+
+/**
+ * What chosen fixtures do in every cue with tracking counted in: a stored value holds until the attribute is stored
+ * again; a cue with Release ends everything before it; a Break or an unread cue makes what was before it unknown.
+ * Per cue and fixture: value -> attributes, "~" before what tracks in from an earlier cue.
+ */
+export function foldState(cues: CueRead[], fixtures: string[], tracking: boolean): Map<string, Row> {
+  const now = new Map<string, Map<string, { text: string; from: string }>>(fixtures.map((f) => [f, new Map()]));
+  const out = new Map<string, Row>();
+  let unsure: string | undefined;
+  for (const c of cues) {
+    const bad = cueUnread(c);
+    if (!tracking || /^(yes|true|on)$/i.test(text(c.props.release))) { for (const m of now.values()) m.clear(); unsure = undefined; }
+    if (bad || isSet(c.props.break)) { for (const m of now.values()) m.clear(); unsure = bad ? `cue ${c.cue} could not be read` : `cue ${c.cue} has a Break`; }
+    for (const p of c.parts) for (const r of p.rows) {
+      const [, fid, cell] = r.fixture.match(/^(\d+)(.*)$/) ?? [];
+      const f = now.has(r.fixture) ? r.fixture : fid;
+      if (f !== undefined) now.get(f)?.set(f === r.fixture ? r.attribute : `${r.attribute}${cell}`, { text: valueText(r), from: c.cue });
+    }
+    const row: Row = {};
+    for (const f of fixtures) {
+      const by = new Map<string, string[]>();
+      for (const [a, x] of now.get(f)!) { const k = `${x.from === c.cue ? "" : "~"}${x.text}`; by.set(k, [...(by.get(k) ?? []), a]); }
+      // The cells of one fixture mostly share a value: their attributes are named once.
+      row[f] = [...by].map(([k, as]) => `${[...new Set(as.map((a) => a.replace(/\..*$/, "")))].join(",")} ${k}`).join("; ") || (unsure ? "?" : "-");
+    }
+    if (unsure) row.unsure = `values from before are not known: ${unsure}`;
+    out.set(c.cue, row);
+  }
+  return out;
+}
+
+export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
+  const v = new Validator();
+  const sequence = v.check(() => objectNumber("sequence", raw.sequence));
+  const from = v.check(() => cueNumber("from", raw.from, { optional: true }));
+  const to = v.check(() => cueNumber("to", raw.to, { optional: true }));
+  let only: string[] | undefined;
+  if (raw.cues !== undefined) {
+    if (!Array.isArray(raw.cues) || !raw.cues.length || from !== undefined || to !== undefined) v.fail("cues must be a non-empty list, without from/to");
+    else only = raw.cues.map((c, i) => String(Number(v.check(() => cueNumber(`cues[${i}]`, c)))));
+  }
+  let state: string[] | undefined;
+  if (raw.state !== undefined) {
+    if (!Array.isArray(raw.state) || !raw.state.length) v.fail('state must list fixture ids or "a Thru b" ranges');
+    else state = [...new Set(raw.state.flatMap((f, i) => v.check(() => expandFixtures(`state[${i}]`, f)) ?? []))];
+    if (state && state.length > 12) v.fail(`state: ${state.length} fixtures; at most 12 (one per lamp type or group is usually enough)`);
+  }
+  const ctx = v.check(() => inDataPool(ctx0, raw as { data_pool?: number }));
+  if (!v.ok || sequence === undefined || !ctx) throw new ValidationError(v.errors.join("; "), "input");
+  const { bridge } = ctx;
+  const t = aheadTimeout(ctx.requestTimeoutMs);
+  const problems: string[] = [];
+  const list = await listCues(bridge, sequence, t);
+  if (!list.answered && !list.cues.length) throw new Error(`Sequence ${sequence} could not be read: ${list.reason ?? "no answer"}`);
+  if (!list.complete) problems.push(`the cue listing is incomplete: ${list.reason}`);
+  let pick = list.cues.filter((c) => (only ? only.includes(c.cue) : (from === undefined || c.no >= Number(from) - 1e-9) && (to === undefined || c.no <= Number(to) + 1e-9)));
+  const gone = only?.filter((c) => !pick.some((p) => p.cue === c)) ?? [];
+  if (gone.length) problems.push(`not in Sequence ${sequence}: cue ${gone.join(", ")}`);
+  let next: string | undefined;
+  if (pick.length > MAX_SHEET_CUES) { next = pick[MAX_SHEET_CUES].cue; pick = pick.slice(0, MAX_SHEET_CUES); problems.push(`the first ${MAX_SHEET_CUES} cues; go on with from: ${next}`); }
+
+  // The state needs the values of every cue before the first one asked for, too.
+  let states: Map<string, Row> | undefined;
+  const full = new Map<string, CueRead>();
+  let tracking = true;
+  if (state && pick.length) {
+    const upTo = list.cues.filter((c) => c.no <= pick[pick.length - 1].no);
+    const read = await mapAhead(upTo, (c) => readCue(bridge, sequence, c.cue, t));
+    for (const c of read) full.set(c.cue, c);
+    tracking = read.every((c) => c.tracking !== false);
+    if (read.length && read.every((c) => c.tracking === null)) problems.push("whether the sequence tracks could not be read; tracking was assumed on");
+    states = foldState(read, state, tracking);
+  }
+  const names: Names = { groups: {}, presets: {}, matricks: {} };
+  const cues = await mapAhead(pick, async (c) => {
+    try {
+      const own = full.get(c.cue);
+      const cc = own ? { cue: own.props, parts: own.parts } : ((await bridge.request("cueContents", { ref: `Sequence ${sequence} Cue ${c.cue}` }, t)) as { cue?: Row; parts?: Array<{ part?: number | null; timing?: Row; command?: Row; recipes?: unknown[] }> });
+      if (own?.error) throw new Error(own.error);
+      const p = cc.cue ?? {};
+      const out: Row = { cue: c.cue, name: c.name };
+      const trig = text(p.trigType);
+      if (trig && !/^go$/i.test(trig)) out.trigger = isSet(p.trigTime) ? `${trig} ${text(p.trigTime)}` : trig;
+      if (/^(yes|true|on)$/i.test(text(p.release))) out.release = true;
+      if (isSet(p.break)) out.break = text(p.break);
+      if (text(p.note)) out.note = text(p.note);
+      const parts = cc.parts ?? [];
+      for (const part of parts) {
+        const no = part.part ?? 0;
+        const target = { kind: "part" as const, sequence, cue: c.cue, part: no };
+        const cell: Row = timesOf((part.timing ?? {}) as Row);
+        if (text((part.command as Row | undefined)?.text)) cell.command = text((part.command as Row).text);
+        if (part.recipes?.length) {
+          const lines = (await readLines(bridge, target, t)) ?? [];
+          const cols = await readColumns(bridge, target, LINE_COLUMN_PROPS, t);
+          cell.lines = lines.map((l) => lineText(l, cols.get(l.line), names));
+        }
+        if (no === 0) Object.assign(out, cell);
+        else out[`part ${no}`] = cell;
+      }
+      if (states) out.state = states.get(c.cue);
+      return out;
+    } catch (err) {
+      problems.push(`cue ${c.cue}: ${errText(err)}`);
+      return { cue: c.cue, name: c.name, unread: true };
+    }
+  });
+  return {
+    sequence,
+    cues,
+    ...Object.fromEntries(Object.entries(names).filter(([, m]) => Object.keys(m).length)),
+    ...(states ? { stateLegend: `attributes and their value; ~ tracks in from an earlier cue, * is an effect, - nothing stored, ? not known${tracking ? "" : "; the sequence has Tracking off"}` } : {}),
+    complete: problems.length === 0,
+    ...(problems.length ? { problems } : {}),
+    ...(next ? { next } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// gma3_snapshot
+// ---------------------------------------------------------------------------
+
+/** What is kept of one cue or preset: a hash per aspect and per fixture. */
+interface Kept {
+  name: string | null;
+  aspects: Record<string, string>;
+  fixtures: Record<string, string>;
+  /** It could not be read completely: neither the same nor changed. */
+  unread?: true;
+}
+interface Snapshot {
+  name: string;
+  show: string | null;
+  taken: string;
+  sequences: number[];
+  pools: number[];
+  presets: string[];
+  dataPool?: number;
+  /** "Sequence 5 Cue 2" / "Preset 4.1" -> its content. */
+  items: Map<string, Kept>;
+}
+const MAX_SNAPSHOTS = 10;
+
+const stable = (x: unknown): unknown => (Array.isArray(x) ? x.map(stable) : x && typeof x === "object" ? Object.fromEntries(Object.entries(x as Row).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, y]) => [k, stable(y)])) : typeof x === "number" ? Math.round(x * 1000) / 1000 : x);
+const hash = (x: unknown) => createHash("sha1").update(JSON.stringify(stable(x)) ?? "").digest("base64").slice(0, 12);
+function byFixture(rows: Array<{ part: number | null; row: PresetRow }>): Record<string, string> {
+  const by = new Map<string, unknown[]>();
+  for (const { part, row: r } of rows) { const k = r.fixture; by.set(k, [...(by.get(k) ?? []), [part, r.attribute, r.mode ?? null, r.cooked ?? null, r.fade ?? null, r.delay ?? null, valueOf(r, { identity: true })]]); }
+  return Object.fromEntries([...by].map(([f, xs]) => [f, hash(xs.map((x) => JSON.stringify(stable(x))).sort())]));
+}
+
+function keptCue(c: CueRead, columns: unknown[]): Kept {
+  const { name, note, trigType, trigTime, trigSound, ...other } = c.props;
+  return {
+    name: c.name,
+    aspects: {
+      name: hash(name), note: hash(note), trigger: hash([trigType, trigTime, trigSound]), "other cue settings": hash(other),
+      times: hash(c.parts.map((p) => [p.part, p.timing])), command: hash(c.parts.map((p) => [p.part, p.command])), MIB: hash(c.parts.map((p) => [p.part, p.mib])),
+      "recipe lines": hash([c.parts.map((p) => [p.part, p.recipes]), columns]),
+    },
+    fixtures: byFixture(c.parts.flatMap((p) => p.rows.map((row) => ({ part: p.part, row })))),
+  };
+}
+
+const showName = async (bridge: Gma3Bridge, t: number): Promise<string | null> => {
+  const r = (await bridge.request("show.files", {}, t).catch(() => null)) as { current?: unknown } | null;
+  return typeof r?.current === "string" ? r.current : null;
+};
+
+async function take(ctx: ToolContext, scope: Pick<Snapshot, "sequences" | "pools" | "presets">): Promise<{ items: Map<string, Kept>; problems: string[] }> {
+  const { bridge } = ctx;
+  const t = aheadTimeout(ctx.requestTimeoutMs);
+  const items = new Map<string, Kept>();
+  const problems: string[] = [];
+  const unconfirmed = await unconfirmedListings(bridge, t);
+  if (unconfirmed) problems.push(unconfirmed);
+  for (const s of scope.sequences) {
+    const list = await listCues(bridge, s, t);
+    if (!list.complete) problems.push(`Sequence ${s}: ${list.reason ?? "its cues could not be listed"}`);
+    await mapAhead(list.cues, async (x) => {
+      const c = await readCue(bridge, s, x.cue, t);
+      let bad = cueUnread(c);
+      if (bad) problems.push(`${c.ref}: ${bad}`);
+      // The lines' own MAtricks columns are not part of the cue read.
+      const columns: unknown[] = [];
+      for (const p of c.parts) if (p.part !== null && p.recipes.length) {
+        try {
+          columns.push([p.part, [...(await readColumns(bridge, { kind: "part", sequence: s, cue: x.cue, part: p.part }, LINE_COLUMN_PROPS, t))]]);
+        } catch (err) {
+          bad = errText(err);
+          problems.push(`${c.ref} part ${p.part}: its recipe columns could not be read: ${errText(err)}`);
+        }
+      }
+      items.set(c.ref, { ...keptCue(c, columns), ...(bad ? { unread: true as const } : {}) });
+    });
+  }
+  const presets = [...scope.presets];
+  for (const p of scope.pools) {
+    const kids = await readAllChildren(bridge, `DataPool.PresetPools.${p}`, {}, t);
+    if (!kids.complete) problems.push(`preset pool ${p}: ${kids.reason ?? "it could not be listed"}`);
+    for (const k of kids.items) if (typeof k?.index === "number" && !presets.includes(`${p}.${k.index}`)) presets.push(`${p}.${k.index}`);
+  }
+  await mapAhead(presets, async (p) => {
+    try {
+      const r = await readPreset(bridge, `Preset ${p}`, t);
+      if (!r) return;
+      if (r.truncated) problems.push(`Preset ${p} was read only in part`);
+      items.set(`Preset ${p}`, { name: r.name ?? null, aspects: { name: hash(r.name ?? null), mode: hash(r.presetMode ?? null) }, fixtures: byFixture(r.rows.map((row) => ({ part: 0, row }))) });
+    } catch (err) {
+      problems.push(`Preset ${p}: ${errText(err)}`);
+    }
+  });
+  return { items, problems };
+}
+
+export function compareKept(before: Map<string, Kept>, after: Map<string, Kept>) {
+  const changed: Row[] = [];
+  let same = 0;
+  for (const [ref, b] of before) {
+    const a = after.get(ref);
+    if (!a || a.unread) continue;
+    const what = Object.keys(b.aspects).filter((k) => a.aspects[k] !== b.aspects[k]);
+    const fixtures = [...new Set([...Object.keys(b.fixtures), ...Object.keys(a.fixtures)])].filter((f) => a.fixtures[f] !== b.fixtures[f]);
+    if (!what.length && !fixtures.length) { same++; continue; }
+    changed.push({ ref, ...(a.name ? { name: a.name } : {}), ...(what.length ? { what } : {}), ...(fixtures.length ? { values: fixtureRuns(fixtures) } : {}) });
+  }
+  return { same, changed, added: [...after.keys()].filter((k) => !before.has(k)), removed: [...before.keys()].filter((k) => !after.has(k)) };
+}
+
+export async function snapshot(ctx0: ToolContext, raw: Row, kept: Map<string, Snapshot>): Promise<unknown> {
+  const v = new Validator();
+  const action = v.check(() => oneOf("action", raw.action, ["save", "compare", "list"] as const));
+  if (action === "list") return { snapshots: [...kept.values()].map((s) => ({ name: s.name, taken: s.taken, show: s.show, items: s.items.size })) };
+  const name = v.check(() => objectName("name", raw.name));
+  const listOf = <T>(field: string, one: (f: string, x: unknown) => T): T[] => {
+    if (raw[field] === undefined) return [];
+    if (!Array.isArray(raw[field]) || !(raw[field] as unknown[]).length) return v.fail(`${field} must be a non-empty list`), [];
+    return [...new Set((raw[field] as unknown[]).map((x, i) => v.check(() => one(`${field}[${i}]`, x))).filter((x) => x !== undefined) as T[])];
+  };
+  const sequences = listOf("sequences", (f, x) => objectNumber(f, x)!);
+  const pools = listOf("preset_pools", (f, x) => objectNumber(f, x)!);
+  const presets = listOf("presets", (f, x) => { const p = presetId(f, x); return `${p.pool}.${p.number}`; });
+  const any = sequences.length + pools.length + presets.length > 0;
+  if (action === "save" && !any && v.ok) v.fail("save needs sequences, preset_pools and/or presets");
+  if (action === "compare" && (any || raw.data_pool !== undefined)) v.fail("compare reads what the snapshot holds: give only its name");
+  const old = name === undefined ? undefined : kept.get(name);
+  if (action === "compare" && v.ok && !old) v.fail(`no snapshot ${JSON.stringify(name)} (there are: ${[...kept.keys()].join(", ") || "none"}; they are kept until the server restarts)`);
+  if (!v.ok || !name) throw new ValidationError(v.errors.join("; "), "input");
+  const ctx = inDataPool(ctx0, { data_pool: action === "compare" ? old!.dataPool : (raw.data_pool as number | undefined) });
+  const show = await showName(ctx0.bridge, ctx.requestTimeoutMs);
+  if (action === "save") {
+    const { items, problems } = await take(ctx, { sequences, pools, presets });
+    if (problems.length) return { saved: false, problems: problems.slice(0, 20), summary: "Nothing was kept: not everything could be read, so a later comparison would prove nothing." };
+    const missing = presets.filter((p) => !items.has(`Preset ${p}`));
+    kept.delete(name);
+    kept.set(name, { name, show, taken: new Date().toISOString(), sequences, pools, presets, ...(raw.data_pool !== undefined ? { dataPool: raw.data_pool as number } : {}), items });
+    while (kept.size > MAX_SNAPSHOTS) kept.delete(kept.keys().next().value!);
+    return { saved: true, name, show, cues: [...items.keys()].filter((k) => k.startsWith("Sequence")).length, presets: [...items.keys()].filter((k) => k.startsWith("Preset")).length, ...(missing.length ? { notInTheShow: missing } : {}) };
+  }
+  if (old!.show !== show) throw new Error(`the snapshot was taken in show ${JSON.stringify(old!.show)}, now ${JSON.stringify(show)} is loaded`);
+  const { items, problems } = await take(ctx, old!);
+  const d = compareKept(old!.items, items);
+  const total = d.changed.length + d.added.length + d.removed.length;
+  return {
+    name,
+    taken: old!.taken,
+    complete: problems.length === 0,
+    summary: `${total === 0 ? "Nothing changed" : `${d.changed.length} changed, ${d.added.length} added, ${d.removed.length} removed`}; ${d.same} cue(s) and preset(s) are the same${problems.length ? "; NOT everything could be read" : ""}.`,
+    ...(d.changed.length ? { changed: d.changed.slice(0, 200) } : {}),
+    ...(d.changed.length > 200 ? { notShown: d.changed.length - 200 } : {}),
+    ...(d.added.length ? { added: d.added } : {}),
+    ...(d.removed.length ? { removed: d.removed } : {}),
+    ...(problems.length ? { problems: problems.slice(0, 20) } : {}),
+  };
+}
+
+const failed = (err: unknown) => ({ content: [{ type: "text" as const, text: errText(err) }], isError: true });
+
+export const registerCueSheetTools: RegisterTools = (server, ctx) => {
+  server.registerTool(
+    "gma3_cue_sheet",
+    {
+      title: "Many cues of a sequence in one short table",
+      description:
+        "Read-only. The cues of a sequence (all, cues or from/to; up to 200 per call): name, note, trigger when it is not Go, fade, delay, out times and transition when they are set, the command, and the recipe lines in short (\"Group 31 < Preset 4.2 MAtricks 3 XBlock=2\": group, values, then only what differs from a plain line), with the names of the groups, presets and MAtricks once at the end. " +
+        "state: a few fixtures (up to 12, e.g. one per lamp type): what each of them does in every cue with tracking counted in, as preset or value per attribute; ~ marks what tracks in from an earlier cue, * an effect. It reads every cue from the start of the sequence. It is computed from stored data: a cue with Release ends what was before, after a Break it says unknown, and other running sequences are not seen. " +
+        "complete: false with problems when something could not be read. Every stored value: gma3_stored_values; the difference of two cues: gma3_cue_diff.",
+      inputSchema: {
+        ...dataPoolShape,
+        sequence: z.number(),
+        cues: z.array(z.union([z.number(), z.string()])).optional(),
+        from: z.union([z.number(), z.string()]).optional(),
+        to: z.union([z.number(), z.string()]).optional(),
+        state: z.array(z.union([z.number(), z.string()])).optional().describe("Fixtures whose tracked state is shown per cue."),
+      },
+    },
+    async (args) => { try { return json(await cueSheet(ctx, args as Row)); } catch (err) { return failed(err); } },
+  );
+
+  const kept = new Map<string, Snapshot>();
+  server.registerTool(
+    "gma3_snapshot",
+    {
+      title: "Remember sequences and presets, then see what an edit changed",
+      description:
+        "Read-only on the console: it changes nothing there. action save keeps the content of sequences (every cue: name, note, trigger, times, command, recipe lines, stored values) and presets (preset_pools whole, or presets) under a name in this server's memory; compare reads the same objects again and names each cue or preset that is different, with what differs (times, recipe lines, ...; values: the fixtures), what was added or removed, and how many stayed the same. " +
+        "Use it around an edit that must leave the rest alone. For the values themselves: gma3_cue_diff, gma3_stored_values. Numbers are compared to three decimals. Snapshots live until the server restarts (the last 10) and only compare within the same show file; this is no backup and cannot restore anything (gma3_save_show makes one). A large sequence takes a while (about 40 ms per cue).",
+      inputSchema: {
+        ...dataPoolShape,
+        action: z.enum(["save", "compare", "list"]),
+        name: z.string().optional(),
+        sequences: z.array(z.number()).optional(),
+        preset_pools: z.array(z.number()).optional().describe("Whole preset pools by number (2 = Position, 4 = Color)."),
+        presets: z.array(z.string()).optional(),
+      },
+    },
+    async (args) => { try { return json(await snapshot(ctx, args as Row, kept)); } catch (err) { return failed(err); } },
+  );
+};

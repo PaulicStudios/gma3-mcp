@@ -29,13 +29,17 @@ const DEFAULT_ROWS = 400;
 
 /**
  * One stored value as short as it can be said: a number (percent) for a plain value, `50 = Preset 4.1 "Red"` for one
- * that comes from a preset, otherwise the fields that are there (phaser steps, relative, fade, delay, ...).
+ * that comes from a preset, `50 = Preset 2.1 "Left", relative 0 = Preset 21.3 "Circle"` with a relative layer, otherwise the fields that are there (phaser steps, relative, fade, delay, ...).
  */
 export function valueCell(r: PresetRow): unknown {
   const { cooked: _cooked, ...v } = valueOf(r);
   const keys = Object.keys(v);
   if (keys.length === 1 && keys[0] === "value") return v.value;
   if (keys.length === 2 && typeof v.value === "number" && typeof v.preset === "string") return `${v.value} = ${v.preset}`;
+  // An absolute and a relative layer, each with or without its preset.
+  if (keys.every((k) => ["value", "relative", "preset", "relPreset"].includes(k)) && typeof v.value === "number" && typeof v.relative === "number") {
+    return `${v.value}${v.preset ? ` = ${String(v.preset)}` : ""}, relative ${v.relative}${v.relPreset ? ` = ${String(v.relPreset)}` : ""}`;
+  }
   return v;
 }
 

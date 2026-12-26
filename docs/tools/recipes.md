@@ -111,6 +111,12 @@ the same, as presets they are preset 20 and preset 2. A string with quotes insid
 
 ## `gma3_store_recipe_cues`
 
+Per cue it also takes `fade`, `delay`, `out_fade`, `out_delay`, `snap_delay`, `transition` (part 0) and `at`, the time of the cue in
+the timecode show named by the call's `timecode` (with `fps` for a frame count). The lines are written first; then the times go
+through `gma3_edit_cues` and the goto events through `gma3_edit_timecode` (the cue's one event is moved, or a new one is added),
+each with its own checks and read-back. The timecode show is checked before anything is sent, and neither step runs when the
+lines did not arrive.
+
 `{sequence, mode: "replace" | "append", cues: [{cue, part?, name?, note?, lines: [line, ...]}], create_missing?, cook?, replace_uncooked?,
 verify_cook?, preview?, stop_on_failure?, detail?}`. A line is `{selection, values, matricks?, name?, enabled?,
 selection_mode?, x?, y?, z?}` with the fields of `gma3_edit_recipe` add. `x`, `y`, `z` are the line's own MAtricks columns:

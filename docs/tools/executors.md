@@ -95,6 +95,8 @@ current page.
 Result extras: `previous` and `resulting` (`{ empty, name, object: { name, class, addr, index } }`),
 `alreadyAssigned`, `replaced`, `command`, `sequenceName` (before), `sequenceNameAfter` (with label).
 
+`macro: <n>` instead of `sequence` assigns a macro (`Assign Macro <n> At Page <p>.<e>`), also per item of the batch form.
+
 ### Batch form (SU-12)
 
 `assignments: [{sequence, page, executor, replace, label}]` assigns several sequences; `page` (and `replace`, `verify`)

@@ -10,7 +10,7 @@ the live test procedure on a disposable show.
 | Fixture programming (FR-03) | `gma3_select`, `gma3_set_attribute`, `gma3_set_color`, `gma3_set_position`, `gma3_clear_programmer` | [fixtures.md](fixtures.md) |
 | Looks, presets and release (SU-05; preset read-back needs bridge 0.27.0) | `gma3_set_attributes`, `gma3_apply_preset`, `gma3_release_attributes` | [fixtures.md](fixtures.md) |
 | Cue storage and editing (FR-04, FR-05) | `gma3_store_cue`, `gma3_store_cue_part`, `gma3_set_cue_timing`, `gma3_set_cue_trigger`, `gma3_goto_cue`, `gma3_delete_cue` | [cues.md](cues.md) |
-| Cue lists and chases in batches (SU-06; built in Preview, needs `exclusive: true`; preset read-back needs bridge 0.27.0) | `gma3_store_cues`, `gma3_edit_cues`, `gma3_build_chase` | [cuelists.md](cuelists.md) |
+| Cue lists and chases in batches (SU-06; built in Preview, needs `exclusive: true`; preset read-back needs bridge 0.27.0) | `gma3_store_cues`, `gma3_edit_cues`, `gma3_build_chase`, `gma3_cue_sheet`, `gma3_snapshot` | [cuelists.md](cuelists.md) |
 | Executors (FR-06) | `gma3_assign_to_executor`, `gma3_label_executor` | [executors.md](executors.md) |
 | Structured inspection (FR-07 .. FR-10) | `gma3_fixture_attributes`, `gma3_programmer`, `gma3_fixture_output`, `gma3_dmx`, `gma3_cue_contents` | [inspection.md](inspection.md) |
 | Console input (KB-05, opt-in on the console) | `gma3_input_interaction`, `gma3_hardkey`, `gma3_keyboard`, `gma3_type`, `gma3_input_sequence`, `gma3_hardkeys_status`, `gma3_hardkeys_release_all` | [input.md](input.md) |
@@ -23,7 +23,7 @@ the live test procedure on a disposable show.
 | MVR import: patch and place a rig from a venue plan (#149, bridge 0.58.0; changes need `exclusive: true`) | `gma3_patch_import_mvr` | [mvr.md](mvr.md) |
 | Console dialogs (KB-27 in part, bridge 0.42.0; pressing needs `exclusive: true`) | `gma3_dialog` | [dialog.md](dialog.md) |
 | Fixture-type structure (SU-07, bridge 0.28.0; read-only) | `gma3_patch_type_structure` (and cell counts in `gma3_patch_types`, `gma3_patch_list`) | [patch.md](patch.md) |
-| Fixture positions in 3D (SU-04; no undo, refused while the patch copy is open) | `gma3_fixture_positions`, `gma3_place_fixtures` | [positions.md](positions.md) |
+| Fixture positions in 3D (SU-04; no undo, refused while the patch copy is open) | `gma3_fixture_positions`, `gma3_place_fixtures`, `gma3_aim` | [positions.md](positions.md) |
 | Cell layouts (SU-08, bridge 0.29.0; no undo, need `exclusive: true`) | `gma3_layout_cells`, `gma3_assign_cell_layout` | [positions.md](positions.md#cell-layouts-su-08) |
 | Bitmaps: images mapped onto pixels (#143, bridge 0.57.0; apply and store unverified) | `gma3_image_add`, `gma3_build_bitmap`, `gma3_bitmaps` | [bitmaps.md](bitmaps.md) |
 | Layout views: touch layouts of pool objects (#146; no bridge change, unverified on a console) | `gma3_store_layout`, `gma3_layouts` | [layouts.md](layouts.md) |
@@ -35,7 +35,7 @@ the live test procedure on a disposable show.
 | Phasers and effect distributions (SB-04, bridge 0.23.0; building needs `exclusive: true`) | `gma3_build_phaser`, `gma3_phaser_release` | [phasers.md](phasers.md) |
 | Recipes and cooking (SB-05, bridge 0.24.0; phaser recipes 0.52.1) | `gma3_recipes`, `gma3_edit_recipe`, `gma3_store_recipe_cues`, `gma3_cook_recipes`, `gma3_edit_phaser_recipe` | [recipes.md](recipes.md) |
 | Shared speed and synchronisation (SB-06; sequence links through `gma3_configure_sequence`) | `gma3_speed_masters`, `gma3_configure_speed_master`, `gma3_speed_master_action`, `gma3_observe_tempo` | [speed.md](speed.md) |
-| Macros as show actions (SB-07; authoring never runs a macro) | `gma3_macros`, `gma3_store_macro`, `gma3_edit_macro_line`, `gma3_run_macro` | [macros.md](macros.md) |
+| Macros as show actions (SB-07; authoring never runs a macro) | `gma3_macros`, `gma3_store_macro`, `gma3_edit_macro_line`, `gma3_group_switch`, `gma3_run_macro` | [macros.md](macros.md) |
 | Timecode shows (SB-08, bridge 0.25.0; building never plays or records) | `gma3_timecodes`, `gma3_build_timecode`, `gma3_edit_timecode` (bridge 0.62.0), `gma3_timecode_transport` | [timecode.md](timecode.md) |
 | Pool objects: copy, move, delete, rename with checks (#141, no bridge change) | `gma3_pool_objects` | [pool-objects.md](pool-objects.md) |
 | Filters, worlds, appearances, views (#148, no bridge change; writes unverified on a console) | `gma3_pool_details`, `gma3_store_filter`, `gma3_set_appearance` | [worlds-filters.md](worlds-filters.md) |

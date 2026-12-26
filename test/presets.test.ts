@@ -821,3 +821,18 @@ test("#102 review of #115: a pool listing with enumerationError or an unreadable
     assert.equal(con.presets.has("4.101"), false, fault);
   }
 });
+
+test("store_preset batch: a table of values per fixture becomes looks; equal rows share one; errors refuse the call", async () => {
+  const { result, isError, text } = await store({ mode: "selective", presets: [{ preset: "23.2", table: { attributes: ["Dimmer", "ColorRGB_B"], unit: "percent", rows: [[401, 30, null], ["402 Thru 403", 60, 40]] } }] });
+  assert.equal(isError, false, text);
+  assert.deepEqual(con.presets.get("23.2")!.rows.map((r) => `${r.fixture} ${r.attribute}=${r.value}`).sort(), ["401 Dimmer=30", "402 ColorRGB_B=40", "402 Dimmer=60", "403 ColorRGB_B=40", "403 Dimmer=60"]);
+  assert.equal(result.items[0].verification, "matched");
+  const sent = con.commands.length;
+  for (const table of [{ attributes: [], rows: [[401]] }, { attributes: ["Dimmer"], rows: [] }, { attributes: ["Dimmer"], rows: [[401, 1, 2]] }, { attributes: ["Dimmer"], rows: [[401, "x"]] }, { attributes: ["Dimmer"], rows: [[401, 1], ["400 Thru 402", 2]] }, { attributes: ["Dimmer"], rows: [[401, null]] }, { attributes: ["Dimmer", "dimmer"], rows: [[401, 1, 2]] }, { attributes: ["Dimmer"], rows: [[401, 1]], units: "percent" }]) {
+    const no = await store({ mode: "selective", presets: [{ preset: "23.3", table }] });
+    assert.equal(no.isError, true, JSON.stringify(table));
+  }
+  const both = await store({ mode: "selective", presets: [{ preset: "23.3", intensity: 5, table: { attributes: ["Dimmer"], rows: [[401, 1]] } }] });
+  assert.match(both.text, /not both/);
+  assert.equal(con.commands.length, sent);
+});

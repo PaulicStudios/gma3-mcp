@@ -81,6 +81,9 @@ Verification:
 
 A new name makes it the current show. The result warns that later saves without a name write the new file.
 
+`wait_seconds` (0-120): when a dialog or settings popup is open, wait for its user to close it, then save. It is never closed or
+answered by the tool.
+
 ### Backup copy
 
 With `backup`, a `matched` save is followed by a copy of exactly the file it wrote:

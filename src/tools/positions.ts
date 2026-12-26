@@ -70,6 +70,15 @@ export function quatFromEuler(r: Vec3): Quat {
   return quatMul(quatMul(ax(r.z, 2), ax(r.y, 1)), ax(r.x, 0));
 }
 
+/** A vector turned by a unit quaternion. */
+export function quatRotate(q: Quat, v: Vec3): Vec3 {
+  const [x, y, z, w] = q;
+  const tx = 2 * (y * v.z - z * v.y);
+  const ty = 2 * (z * v.x - x * v.z);
+  const tz = 2 * (x * v.y - y * v.x);
+  return { x: v.x + w * tx + y * tz - z * ty, y: v.y + w * ty + z * tx - x * tz, z: v.z + w * tz + x * ty - y * tx };
+}
+
 /** Same rotation (q and -q are the same rotation), within the display's 6 decimals. */
 export function quatEquivalent(a: Quat, b: Quat, tol = 2e-4): boolean {
   const same = a.every((v, i) => Math.abs(v - b[i]) <= tol);

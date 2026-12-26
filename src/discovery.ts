@@ -9,30 +9,27 @@
 
 /** Setup and show tasks, each with the tools that do it (the first one is usually the one to start with). */
 export const TASK_TOOLS: ReadonlyArray<{ task: string; tools: readonly string[] }> = [
-  { task: "import fixture types", tools: ["gma3_patch_library", "gma3_patch_import", "gma3_patch_library_add", "gma3_patch_types", "gma3_patch_remove_type"] },
+  { task: "fixture types: import, modes, channels", tools: ["gma3_patch_type_structure", "gma3_patch_library", "gma3_patch_import", "gma3_patch_library_add", "gma3_patch_types", "gma3_patch_remove_type"] },
   { task: "patch fixtures, stages, MVR", tools: ["gma3_patch_add", "gma3_patch_set", "gma3_patch_remove", "gma3_patch_batch", "gma3_patch_list", "gma3_patch_move", "gma3_patch_retype", "gma3_patch_stages", "gma3_patch_import_mvr"] },
-  { task: "fixture type modes, cells, channels", tools: ["gma3_patch_type_structure"] },
-  { task: "place fixtures in 3D", tools: ["gma3_place_fixtures", "gma3_fixture_positions"] },
+  { task: "place fixtures in 3D, aim heads", tools: ["gma3_place_fixtures", "gma3_fixture_positions", "gma3_aim"] },
   { task: "cell layouts, bitmaps, layout views", tools: ["gma3_layout_cells", "gma3_assign_cell_layout", "gma3_build_bitmap", "gma3_image_add", "gma3_store_layout"] },
   { task: "select fixtures, set a look", tools: ["gma3_select", "gma3_set_attributes", "gma3_set_color", "gma3_set_position", "gma3_set_attribute", "gma3_clear_programmer"] },
   { task: "presets", tools: ["gma3_apply_preset", "gma3_store_preset", "gma3_preset", "gma3_clone_fixtures", "gma3_release_attributes"] },
-  { task: "groups, MAtricks", tools: ["gma3_store_group", "gma3_selection_grid", "gma3_configure_matricks", "gma3_matricks"] },
+  { task: "groups, groups per location, MAtricks", tools: ["gma3_store_group", "gma3_group_switch", "gma3_selection_grid", "gma3_configure_matricks", "gma3_matricks"] },
   { task: "phasers (movement, colour)", tools: ["gma3_build_phaser", "gma3_phaser_release"] },
-  { task: "cues and cue lists", tools: ["gma3_store_cues", "gma3_edit_cues", "gma3_store_cue", "gma3_set_cue_timing", "gma3_set_cue_trigger", "gma3_cue_contents", "gma3_delete_cue"] },
-  { task: "chases", tools: ["gma3_build_chase"] },
-  { task: "executors and sequence playback", tools: ["gma3_assign_to_executor", "gma3_configure_executor", "gma3_configure_sequence", "gma3_playback", "gma3_goto_cue", "gma3_set_fader"] },
-  { task: "speed masters and tempo", tools: ["gma3_configure_speed_master", "gma3_speed_master_action", "gma3_speed_masters"] },
+  { task: "cues, cue lists, chases", tools: ["gma3_store_cues", "gma3_edit_cues", "gma3_build_chase", "gma3_store_cue", "gma3_set_cue_timing", "gma3_set_cue_trigger", "gma3_cue_contents", "gma3_delete_cue"] },
+  { task: "executors, playback", tools: ["gma3_assign_to_executor", "gma3_configure_executor", "gma3_configure_sequence", "gma3_playback", "gma3_goto_cue", "gma3_set_fader"] },
+  { task: "speed masters, tempo sync", tools: ["gma3_configure_speed_master", "gma3_speed_master_action", "gma3_speed_masters", "gma3_tempo_sync_status", "gma3_configure_tempo_sync"] },
   { task: "recipes, many cues per call", tools: ["gma3_recipes", "gma3_edit_recipe", "gma3_store_recipe_cues", "gma3_cook_recipes", "gma3_edit_phaser_recipe"] },
-  { task: "macros and their dialogs", tools: ["gma3_store_macro", "gma3_edit_macro_line", "gma3_run_macro", "gma3_macros", "gma3_dialog"] },
+  { task: "macros, dialogs", tools: ["gma3_store_macro", "gma3_edit_macro_line", "gma3_run_macro", "gma3_macros", "gma3_dialog"] },
   { task: "console variables ($name)", tools: ["gma3_variables", "gma3_set_variable"] },
-  { task: "tags, kill types, tagged objects", tools: ["gma3_tags", "gma3_assign_tag", "gma3_store_tag", "gma3_delete_tag", "gma3_configure_tag", "gma3_playback"] },
+  { task: "tags, kill types, tagged objects", tools: ["gma3_tags", "gma3_assign_tag", "gma3_store_tag", "gma3_delete_tag", "gma3_configure_tag"] },
   { task: "timecode shows, agenda", tools: ["gma3_build_timecode", "gma3_edit_timecode", "gma3_timecode_transport", "gma3_timecodes", "gma3_store_agenda", "gma3_agenda"] },
   { task: "DMX output, Art-Net, sACN", tools: ["gma3_dmx_output", "gma3_configure_dmx_output", "gma3_dmx", "gma3_fixture_output", "gma3_network_output"] },
   { task: "OSC", tools: ["gma3_osc", "gma3_configure_osc", "gma3_test_osc_input"] },
-  { task: "save, load, list shows; undo tool calls", tools: ["gma3_save_show", "gma3_load_show", "gma3_show_files", "gma3_undo"] },
-  { task: "tempo sync, ReSync", tools: ["gma3_tempo_sync_status", "gma3_configure_tempo_sync"] },
-  { task: "stored values, usage, cue diffs, leaks", tools: ["gma3_stored_values", "gma3_preset_usage", "gma3_cue_diff", "gma3_tracking_leaks"] },
-  { task: "pool objects: copy, move, delete, rename; filters, appearances", tools: ["gma3_pool_objects", "gma3_store_filter", "gma3_set_appearance", "gma3_pool_details"] },
+  { task: "save, load, list shows; undo", tools: ["gma3_save_show", "gma3_load_show", "gma3_show_files", "gma3_undo"] },
+  { task: "cue sheet, stored values, usage, what changed", tools: ["gma3_cue_sheet", "gma3_stored_values", "gma3_preset_usage", "gma3_snapshot", "gma3_cue_diff", "gma3_tracking_leaks"] },
+  { task: "pool objects, filters, appearances", tools: ["gma3_pool_objects", "gma3_store_filter", "gma3_set_appearance", "gma3_pool_details"] },
   { task: "read show data, live state", tools: ["gma3_objects", "gma3_get_object", "gma3_list_children", "gma3_programmer", "gma3_fixture_attributes", "gma3_cues", "gma3_sequences", "gma3_pool_usage"] },
 ];
 
@@ -60,6 +57,7 @@ export const BATCH_TOOLS: ReadonlyArray<{ tool: string; list: string }> = [
   { tool: "gma3_assign_tag", list: "assignments" },
   { tool: "gma3_configure_tag", list: "tags" },
   { tool: "gma3_pool_objects", list: "objects" },
+  { tool: "gma3_set_property", list: "refs" },
 ];
 
 const BATCH_NOTE = `Many objects at once: ${BATCH_TOOLS.map((b) => `${b.tool} (${b.list})`).join(", ")} take a list per call (per-item checks, read-back, one line each); never loop over them in Lua.`;

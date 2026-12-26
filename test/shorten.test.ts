@@ -298,10 +298,31 @@ test("cues from looks say once what was checked per cue; cooked cues with the sa
   assert.deepEqual((shortForm("gma3_cook_recipes", wrote({ affected: [at(1, 2), at(2, 2), at(3, 5), at(4, 2)] })) as any).affected, [{ target: "Sequence 9 Cue 1-2, 4", lines: 1, expectedCooked: 2 }, { target: "Sequence 9 Cue 3", lines: 1, expectedCooked: 5 }]);
 });
 
-test("reads: equal choice lists are given once, fixed notes go, a scan's own limits stay, a variable is not rounded", () => {
+test("reads: choice lists that are in a schema go, fixed notes go, a scan's own limits stay, a variable is not rounded", () => {
   const e: any = shortForm("gma3_executor_settings", { allowedFunctions: { a: ["Go+", "Off"], b: ["Go+", "Off"], c: ["X"] }, protection: { page: { property: "Lock", locked: true, protects: "..." } } });
-  assert.deepEqual(e, { allowedFunctions: { "a, b": ["Go+", "Off"], c: ["X"] }, protection: { page: { locked: true } } });
+  assert.deepEqual(e, { protection: { page: { locked: true } } });
   assert.deepEqual(shortForm("gma3_preset_usage", { complete: false, limitations: ["executors are those of every page of the data pool whose assigned object is the sequence", "part 3 was not read"] }), { complete: false, limitations: ["part 3 was not read"] });
   assert.equal((shortForm("gma3_tags", { note: "n", tags: [{ protectUnreadable: true }] }) as any).note, "n");
   assert.equal((shortForm("gma3_variables", { variables: [{ value: 1.23456789 }] }) as any).variables[0].value, 1.23456789);
+});
+
+test("executors: the assigned object in one text, playback only when it plays", () => {
+  const e = (x: object) => ({ name: "Main", number: 101, faderMaster: 99.976, faderText: "99%", Key: "Go+", assigned: { name: "Main", class: "Sequence", index: 22, addr: "1.2", hasActivePlayback: false, currentCue: null, ...x } });
+  const [idle, on, other] = [{ lastCue: { no: 5, name: "End" } }, { hasActivePlayback: true, currentCue: { no: 2, name: "Red" } }, { observedCue: 3 }].map((x) => (shortForm("gma3_executors", { executors: [e(x)] }) as any).executors[0]);
+  assert.deepEqual(idle, { number: 101, faderText: "99%", Key: "Go+", assigned: 'Sequence 22 "Main"', lastCue: "5 End" });
+  assert.deepEqual([on.active, on.currentCue], [true, "2 Red"]);
+  assert.equal(other.assigned.observedCue, 3, "anything unknown stays as it was");
+});
+
+test("types, programmer references, timecode steps: only what says something", () => {
+  const types: any = shortForm("gma3_patch_types", { types: [{ no: 1, name: "Par", shortName: "Par", guid: "AA", modes: [{ no: 1, name: "8ch", breaks: 1, breakChannels: [8], cells: 0, footprint: 8 }] }, { no: 2, name: "Bar", shortName: "B", guid: "BB", modes: [{ no: 1, name: "x", breaks: 2, breakChannels: [8, 4], cells: 12, footprint: 12 }] }] });
+  assert.deepEqual(types.types[0], { no: 1, name: "Par", modes: [{ no: 1, name: "8ch", footprint: 8 }] });
+  assert.deepEqual(types.types[1].modes[0].breakChannels, [8, 4]);
+  assert.equal(types.types[1].shortName, "B");
+  const p: any = shortForm("gma3_programmer", { rows: [{ fid: "1", value: 100, absPreset: { name: "Full", addrNative: "ShowData.DataPools.Default.PresetPools.Dimmer.Full" } }, { fid: "2", value: 1, absPreset: { name: "A", addrNative: "elsewhere" } }] });
+  assert.equal(p.rows[0].absPreset, 'Dimmer "Full"');
+  assert.deepEqual(p.rows[1].absPreset, { name: "A", addrNative: "elsewhere" });
+  const added = { name: "add", status: "succeeded", detail: { added: [{ time: 1, note: "", cue: 3 }] } };
+  assert.equal((shortForm("gma3_edit_timecode", wrote({ steps: [added] })) as any).steps, undefined);
+  assert.equal((shortForm("gma3_edit_timecode", wrote({ steps: [{ ...added, note: "said" }] })) as any).steps.length, 1);
 });

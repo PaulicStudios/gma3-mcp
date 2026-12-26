@@ -22,6 +22,7 @@ interface Exec {
 
 class World {
   sequences = new Map<number, Seq>();
+  macros = new Map<number, Seq>();
   pages = new Map<number, Map<number, Exec>>();
   assignFeedback: string | typeof SILENT = "OK";
   labelFeedback: string | typeof SILENT = "OK";
@@ -45,6 +46,7 @@ class World {
   }
 
   private seqSummary(s: Seq) {
+    if (this.macros.get(s.index) === s) return { name: s.name, class: "Macro", addr: `14.14.1.9.${s.index}`, index: s.index };
     return { name: s.name, class: "Sequence", addr: `14.14.1.7.${s.index}`, addrNative: `ShowData.DataPools.Default.Sequences.${s.name}`, index: s.index, childCount: 1 };
   }
 
@@ -54,7 +56,10 @@ class World {
     const fields = (args.fields as string[]) ?? [];
     let item: Record<string, unknown> | null = null;
     let m: RegExpMatchArray | null;
-    if ((m = ref.match(/^Sequence (\d+)$/))) {
+    if ((m = ref.match(/^Macro (\d+)$/))) {
+      const s = this.macros.get(Number(m[1]));
+      if (s) item = { ...this.seqSummary(s), fields: pick({ Name: s.name }, fields) };
+    } else if ((m = ref.match(/^Sequence (\d+)$/))) {
       const s = this.sequences.get(Number(m[1]));
       if (s) item = { ...this.seqSummary(s), fields: pick({ Name: s.name, No: s.index }, fields) };
     } else if ((m = ref.match(/^Page (\d+)$/))) {
@@ -82,10 +87,10 @@ class World {
     this.commandsSeen++;
     const command = String(args.command);
     let m: RegExpMatchArray | null;
-    if ((m = command.match(/^Assign Sequence (\d+) At Page (\d+)\.(\d+)$/))) {
+    if ((m = command.match(/^Assign (?:Sequence|Macro) (\d+) At Page (\d+)\.(\d+)$/))) {
       if (this.assignFeedback === SILENT) return SILENT;
       if (this.assignFeedback === "OK") {
-        const s = this.sequences.get(Number(m[1]));
+        const s = (/^Assign Macro/.test(command) ? this.macros : this.sequences).get(Number(m[1]));
         if (!s) return { command, feedback: "Illegal Object" };
         this.page(Number(m[2]));
         this.pages.get(Number(m[2]))!.set(Number(m[3]), { object: s });
@@ -567,4 +572,16 @@ test("assign batch (review round 1): a partial item with an unanswered label sto
   assert.match(result.items[1].summary, /item 1 .* has a step without a reply that may have changed the console/);
   assert.equal(result.steps[0].status, "unknown", "the item's uncertainty is kept in its step");
   assert.deepEqual(h.fake.commands, ["Assign Sequence 5 At Page 1.201", 'Label Page 1.201 "Front"'], "Page 1.202 was never assigned");
+});
+
+test("a macro instead of a sequence, alone and in the batch form; both or neither are refused", async () => {
+  world.macros.set(15, { index: 15, name: "Play" });
+  const r = await h.callJson("gma3_assign_to_executor", { macro: 15, page: 1, executor: 113 });
+  assert.equal(r.isError, false, r.text);
+  assert.equal(r.result.verification.status, "matched");
+  assert.equal(r.result.macroName, "Play");
+  assert.deepEqual(h.fake.commands, ["Assign Macro 15 At Page 1.113"]);
+  const b = await h.callJson("gma3_assign_to_executor", { page: 1, assignments: [{ macro: 15, executor: 114 }, { sequence: 5, executor: 115 }, { macro: 99, executor: 116 }] });
+  assert.deepEqual(b.result.items.map((i: any) => `${i.target}:${i.outcome}`), ["Macro 15 -> Page 1.114:succeeded", "Sequence 5 -> Page 1.115:succeeded", "Macro 99 -> Page 1.116:failed"]);
+  for (const args of [{ page: 1, executor: 117 }, { sequence: 5, macro: 15, page: 1, executor: 117 }]) assert.equal((await h.callJson("gma3_assign_to_executor", args)).isError, true);
 });

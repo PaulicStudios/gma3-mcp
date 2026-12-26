@@ -15,6 +15,9 @@ import { dataPoolShape, scopedBridge } from "./tools/datapool.js";
 import { registerFixtureTools } from "./tools/fixtures.js";
 import { COMMAND_FALLBACK_NOTE, LUA_FALLBACK_NOTE, serverInstructions } from "./discovery.js";
 import { registerCueTools } from "./tools/cues.js";
+import { registerAimTools } from "./tools/aim.js";
+import { registerCueSheetTools } from "./tools/cuesheet.js";
+import { registerGroupSwitchTools } from "./tools/groupswitch.js";
 import { registerExecutorTools } from "./tools/executors.js";
 import { registerInspectionTools } from "./tools/inspection.js";
 import { registerInputTools } from "./tools/input.js";
@@ -45,7 +48,7 @@ import { registerVariableTools } from "./tools/variables.js";
 import { registerOscTools } from "./tools/osc.js";
 import { registerShowTools } from "./tools/show.js";
 import { registerTagTools, tagPlayback, tagTarget } from "./tools/tags.js";
-import { setPropertyChecked } from "./tools/setproperty.js";
+import { setPropertyChecked, setPropertyMany } from "./tools/setproperty.js";
 import { registerTempoSyncTools, resyncPlayback, RESYNC_NOTE } from "./tools/temposync.js";
 import { annotatePlayback, readTargetState, registerLiveStateTools, stateAfterFrame } from "./tools/livestate.js";
 import { registerPoolUsageTools, shapeListing } from "./tools/poolusage.js";
@@ -485,16 +488,22 @@ server.registerTool(
       "The property and the object's Lock and SystemLocked are read before the write; the console keeps the old value without an error when it does not take one. " +
       "The result's verification is 'verified' only for plain values that read back as requested: Yes/No (its spellings only on a Yes/No property), enums, numbers (by the raw value), and text compared exactly, spaces included. " +
       "'failed' (an error): the value is still the old one (naming the lock, Unlock then set then Lock again, or saying the lock state is unknown), another plain value, or the read-back failed. " +
-      "'unverified' (not an error): object references (Appearance, ...), a macro line's Command and Wait, Tags, durations and other values the console reformats are not judged; the read-back is returned with a hint naming the typed tool that checks it (gma3_get_object, gma3_macros / gma3_edit_macro_line, gma3_tags).",
+      "'unverified' (not an error): object references (Appearance, ...), a macro line's Command and Wait, Tags, durations and other values the console reformats are not judged; the read-back is returned with a hint naming the typed tool that checks it (gma3_get_object, gma3_macros / gma3_edit_macro_line, gma3_tags). " +
+      "Batch form: refs (objects or number ranges, \"Fixture 107 Thru 112\", \"Page 1.113\") with property and value or properties {name: value}: a missing object refuses the call, each write is checked the same way, and the answer counts them, says what was there before and lists only what did not work.",
     inputSchema: {
-      ref: refSchema,
-      property: z.string(),
-      value: z.union([z.string(), z.number(), z.boolean()]),
+      ref: refSchema.optional(),
+      refs: z.array(z.string()).optional(),
+      property: z.string().optional(),
+      value: z.union([z.string(), z.number(), z.boolean()]).optional(),
+      detail: z.boolean().optional().describe("With refs: list every write (default: only what did not work)."),
+      properties: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
     },
   },
-  async ({ ref, property, value }) => {
+  async ({ ref, refs, property, value, properties, detail }) => {
     try {
-      const { result, failed } = await mutations.run(() => setPropertyChecked(bridge, { ref, property, value }));
+      if ((ref === undefined) === (refs === undefined)) throw new Error("give ref (one object) or refs (several)");
+      if (ref !== undefined && (property === undefined || value === undefined || properties !== undefined)) throw new Error("with ref, give property and value");
+      const { result, failed } = await mutations.run(() => (ref !== undefined ? setPropertyChecked(bridge, { ref, property: property!, value: value! }) : setPropertyMany(bridge, { refs, property, value, properties, detail })));
       return failed ? { ...text(result), isError: true } : text(result);
     } catch (err) {
       return errorResult(err);
@@ -770,8 +779,10 @@ registerRecipeTools(server, toolContext);
 registerPhaserRecipeTools(server, toolContext);
 registerSpeedTools(server, toolContext);
 registerMacroTools(server, toolContext);
+registerGroupSwitchTools(server, toolContext);
 registerTimecodeTools(server, toolContext);
 registerPositionTools(server, toolContext);
+registerAimTools(server, toolContext);
 registerCueListTools(server, toolContext);
 registerTypeStructureTools(server, toolContext);
 registerCellLayoutTools(server, toolContext);
@@ -788,6 +799,7 @@ registerTempoSyncTools(server, toolContext);
 registerPoolUsageTools(server, toolContext);
 registerAnalysisTools(server, toolContext);
 registerStoredValueTools(server, toolContext);
+registerCueSheetTools(server, toolContext);
 registerPoolObjectTools(server, toolContext);
 registerBitmapTools(server, toolContext);
 registerLayoutTools(server, toolContext);
