@@ -131,11 +131,12 @@ rebuilt, so other events, tracks, the sound and the settings are never touched.
 | --- | --- |
 | `move` | which event(s), and `to` (a time, one event) or `by` (seconds, negative = earlier) |
 | `remove` | which event(s) |
-| `change` | which `goto` event(s), and `new_cue` |
+| `change` | which event(s) with a cue, and `new_cue` |
 | `add` | `at`, `action`, `cue` for goto, as in `gma3_build_timecode` |
 
 - **Which event:** `cue` (of a goto event), `at` (its time now, within 5 ms, or half a frame with `fps`) and / or `action`.
-  Exactly one event must match; otherwise the call is refused and names the matches or the nearest events. `from` / `until`
+  Exactly one event must match (`nth` picks one of several, in time order); otherwise the call is refused and names the
+  matches or the nearest events. `from` / `until`
   mean every event in that range, both ends included: `{op: "move", from: 90, by: 0.25}` moves the rest of a song.
 - All edits refer to the show as it is before the call. One event can be moved and changed in one call, not named twice for the
   same thing. At most 500 edits and 2000 events per call.
@@ -145,13 +146,17 @@ rebuilt, so other events, tracks, the sound and the settings are never touched.
   releases that no longer pair up (`allow_unpaired: true`), an older bridge. The bridge checks every event against what was
   read; a show that changed in between is refused.
 - Order: changes, new events, removals, at most 100 events per request. A length longer than the last event (a song's) is
-  written again only when the console let it follow the events.
+  written again only when the console let it follow the events, after a failed step too. Event times count from the start of
+  their time range; when a range with events has its own start, offset or speed, the length is left to the console and a
+  warning says so.
 - Verification compares the whole show with the plan: the edited events, and that every other event, track, target and time
   range reads as before. After a failed step the show is read too, and `verification` says what differs from the plan.
-- There is no undo. `edits` in the result has the old time and cue of each event; removed events are listed in full.
+- Not checked: locks on groups and tracks, the length of time ranges, fader values and the settings of the show.
+- There is no undo. `edits` in the result has the old time and cue of each event; removed and changed events are listed one by one with
+  the exact time (`raw`, seconds x 2^24) and their own settings.
 
 Setting the time and the cue of an event is what building does on a new event. Doing it on an existing event, and removing one
-(Lua `Remove` on the subtrack, checked by the count), are **not verified on a console yet**; `test/live/timecode.live.ts`
+(Lua `Delete` on the subtrack, checked by the count), are **not verified on a console yet**; `test/live/timecode.live.ts`
 does.
 
 ## `gma3_timecode_transport`

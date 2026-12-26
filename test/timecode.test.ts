@@ -64,6 +64,9 @@ class Console {
   failRemove = false;
   ignoreMove = false;
   lengthFollows = false;
+  /** What somebody else does between the check and the write. */
+  afterCheck?: () => void;
+  failFrom = Infinity;
   /** The sounds of the show; a Duration the console does not take. */
   sounds = new Set([2, 3]);
   ignoreDuration = false;
@@ -150,10 +153,11 @@ class Console {
         if (a.count !== t.events.length) throw new Error(`[changed] the subtrack has ${t.events.length} events, ${a.count} expected`);
         for (const x of [...(a.changes ?? []), ...(a.removes ?? [])]) {
           const e = t.events[x.index - 1];
-          if (!e || e.raw !== x.was.raw || e.token !== x.was.token) throw new Error(`[changed] event ${x.index} is not what was read before`);
+          if (!e || e.raw !== x.was.raw || e.token !== x.was.token || e.status !== x.was.status || x.was.cue !== (e.cue ? `cue.${e.cue.seq}.${e.cue.no}` : "")) throw new Error(`[changed] event ${x.index} is not what was read before`);
         }
-        if (a.check) { this.edits.pop(); return { checked: true }; }
+        if (a.check) { this.afterCheck?.(); this.edits.pop(); return { checked: true }; }
         if (this.failRemove && a.removes) throw new Error("[partial] event was not removed");
+        if (this.edits.length >= this.failFrom) throw new Error("[busy] input is active");
         for (const x of a.changes ?? []) {
           const e = t.events[x.index - 1];
           if (x.raw !== undefined && !this.ignoreMove) e.raw = x.raw;
@@ -612,7 +616,7 @@ test("edit: move, change, remove and add in one call, each on the show as it was
   ] });
   assert.equal(result.verification?.status, "matched", JSON.stringify(result));
   assert.deepEqual(eventsOf(), ["Goto 1@1", "Goto 2@2", "Goto 2@2.5", "Goto 3@6"]);
-  assert.deepEqual(result.edits[2], { edit: 2, op: "remove", sequence: 908, action: "goto", cue: 1, at: "0:00:04.000" });
+  assert.deepEqual(result.edits[2], { edit: 2, op: "remove", sequence: 908, action: "goto", cue: 1, at: "0:00:04.000", raw: 4 * RAW_PER_SECOND });
   assert.deepEqual(con.commands, [], "the length stayed, so it is not written");
 });
 
@@ -668,7 +672,7 @@ test("edit: preview sends nothing; a move the console drops is a mismatch; a fai
   const start = eventsOf();
   const p = await h.callJson("gma3_edit_timecode", { timecode: 901, preview: true, edits: [{ op: "move", cue: 2, to: 3 }] });
   assert.equal(p.result.preview, true);
-  assert.deepEqual(p.result.edits, [{ edit: 0, op: "move", sequence: 908, action: "goto", cue: 2, at: "0:00:02.000", to: "0:00:03.000" }]);
+  assert.deepEqual(p.result.edits, [{ edit: 0, op: "move", sequence: 908, action: "goto", cue: 2, at: "0:00:02.000", raw: 2 * RAW_PER_SECOND, to: "0:00:03.000" }]);
   assert.match(p.result.warnings.join(), /several events of one track at 0:00:03\.000/);
   assert.deepEqual([eventsOf(), con.edits], [start, []]);
   const same = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "move", cue: 2, to: 2 }] });
@@ -684,4 +688,52 @@ test("edit: preview sends nothing; a move the console drops is a mismatch; a fai
   assert.equal(half.result.outcome, "partial", half.text);
   assert.match(half.result.warnings.join(), /some of the edits may be stored/);
   assert.match(half.result.verification.detail, /has 5 event\(s\), 4 expected/);
+});
+
+test("edit: a time range with its own start leaves the length to the console; without one it is put back after a failed step too", async () => {
+  await song({ sound: undefined, duration: 65 });
+  con.shows.get(901)!.groups[0][0].rawStart = 60 * RAW_PER_SECOND;
+  const moved = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "move", action: "off", to: 15 }] });
+  assert.equal(moved.result.verification.status, "matched", moved.text);
+  assert.deepEqual(con.commands, []);
+  assert.match(moved.result.warnings.join(), /length of the show is left to the console/);
+
+  con.shows.delete(901);
+  const events = Array.from({ length: 150 }, (_, i) => ({ at: i + 1, action: "goto", cue: 1 }));
+  await song({ tracks: [{ sequence: 908, events }], duration: 400 });
+  con.lengthFollows = true;
+  con.failFrom = 2;
+  const half = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "move", from: 0, by: 0.25 }] });
+  assert.equal(half.result.outcome, "partial", half.text);
+  assert.deepEqual(con.commands, ['Set Timecode 901 Property "Duration" "6m40"']);
+  assert.equal(half.result.show.durationSeconds, 400);
+});
+
+test("edit: a cue changed since the read is not removed; old cues are listed; a new stuck press is refused though another went", async () => {
+  await song();
+  con.afterCheck = () => { con.shows.get(901)!.groups[0][0].events[1].cue!.no = 3; };
+  const raced = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "remove", cue: 2 }] });
+  assert.equal(raced.isError, true);
+  assert.equal(eventsOf().length, 5);
+  con.afterCheck = undefined;
+  const all = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "change", from: 1, until: 4, new_cue: 3 }] });
+  assert.equal(all.result.verification.status, "matched", all.text);
+  assert.deepEqual(all.result.edits[0].before.map((x: any) => x.cue), [1, 3, 3, 1]);
+  assert.equal(all.result.counts.changed, 2);
+
+  con.shows.delete(901);
+  await song({ tracks: [{ sequence: 909, events: [{ at: 1, action: "flash_press" }, { at: 5, action: "flash_press" }, { at: 6, action: "flash_release" }] }], allow_unpaired: true });
+  const stuck = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "remove", at: 1 }, { op: "remove", at: 6 }] });
+  assert.match(stuck.result.summary, /flash_press at 0:00:05\.000 is never released/);
+});
+
+test("edit: nth picks one of two equal events; no event moves past the console's limit", async () => {
+  await song({ tracks: [{ sequence: 908, events: [{ at: 1, action: "go" }, { at: 1, action: "go" }, { at: 2, action: "off" }] }] });
+  const both = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "remove", at: 1 }] });
+  assert.match(both.result.summary, /2 events match .*nth/);
+  const one = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "remove", at: 1, nth: 2 }] });
+  assert.equal(one.result.verification.status, "matched", one.text);
+  assert.deepEqual(eventsOf(), ["Go+@1", "Off@2"]);
+  const far = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "move", at: 1, by: 921599 }] });
+  assert.match(far.result.summary, /beyond 255h59m59s/);
 });

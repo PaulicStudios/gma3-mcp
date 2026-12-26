@@ -8296,10 +8296,15 @@ ops["timecode.read"] = function(args)
 end
 
 -- edit_events (0.62.0): move events, give them another cue, or remove them, and leave every other event as it is.
--- args: { range?, subtrack, count, changes? = [ { index, was = { raw, token }, raw?, cue? } ], removes? = [ { index, was } ],
+-- args: { range?, subtrack, count, changes? = [ { index, was = { raw, token, status?, cue }, raw?, cue? } ], removes? = [ { index, was } ],
 -- check? }. index is the storage position; `count` and `was` say what the caller read there: anything else means that
 -- the track changed since, and nothing is touched. check = true validates only. Everything is checked before the first
--- write; removals run last and from the end, so that no index moves under a later one.
+-- write (was.cue: the address of its cue, "" without one, "invalid"); removals run last and from the end, so that no index moves under a later one.
+local function tcCueKey(c)
+  if not c then return "" end
+  return c.invalid and "invalid" or tostring(c.addr or "")
+end
+
 local function tcEditEvents(args, t)
   local r = tcNth(t, "TimeRange", args.range or 1, "time range")
   local st = tcNth(r, nil, args.subtrack, "subtrack")
@@ -8317,8 +8322,8 @@ local function tcEditEvents(args, t)
     local e = st:Ptr(index)
     if not isHandle(e) or safeCall(e, "GetClass") ~= "CmdEvent" then raise(string.format("[not-found] event %d is not a command event", index)) end
     local now = tcEvent(e, index)
-    if type(x.was) ~= "table" or now.raw == nil or now.raw ~= tonumber(x.was.raw) or now.token ~= x.was.token then
-      raise(string.format("[changed] event %d is %s at %s, not what was read before", index, tostring(now.token), tostring(now.raw)))
+    if type(x.was) ~= "table" or now.raw == nil or now.raw ~= tonumber(x.was.raw) or now.token ~= x.was.token or now.status ~= x.was.status or tcCueKey(now.cue) ~= x.was.cue then
+      raise(string.format("[changed] event %d is %s at %s (cue %s), not what was read before", index, tostring(now.token), tostring(now.raw), tcCueKey(now.cue)))
     end
     return e, index
   end
@@ -8352,8 +8357,8 @@ local function tcEditEvents(args, t)
     if not okS then raise({ code = "partial", message = string.format("event %d could not be changed: %s", p.index, tostring(err)), changed = i - 1, removed = 0 }) end
   end
   for i, index in ipairs(drop) do
-    local okR, err = pcall(st.Remove, st, index)
-    -- Remove() returns nothing: the count says whether the event went. No second try: it could take the next event.
+    local okR, err = pcall(st.Delete, st, index)
+    -- The count, not the return value, says whether the event went. No second try: it could take the next event.
     local left = st:Count()
     if not okR or left ~= before - i then
       raise({ code = "partial", message = string.format("event %d was not removed (%d events, %d expected)%s", index, left, before - i, okR and "" or ": " .. tostring(err)), changed = #plan, removed = i - 1 })

@@ -14,6 +14,7 @@ import { exists } from "./common.js";
 import type { ToolContext } from "./context.js";
 import {
   ACTIONS,
+  MAX_SECONDS,
   TC_EVENTS_PER_REQUEST,
   actionOf,
   changeRefusal,
@@ -37,9 +38,9 @@ import {
 const OPS = ["move", "remove", "change", "add"] as const;
 type Op = (typeof OPS)[number];
 const FIELDS: Record<Op, readonly string[]> = {
-  move: ["cue", "at", "action", "from", "until", "to", "by"],
-  remove: ["cue", "at", "action", "from", "until"],
-  change: ["cue", "at", "action", "from", "until", "new_cue"],
+  move: ["cue", "at", "action", "from", "until", "nth", "to", "by"],
+  remove: ["cue", "at", "action", "from", "until", "nth"],
+  change: ["cue", "at", "action", "from", "until", "nth", "new_cue"],
   add: ["cue", "at", "action"],
 };
 const MAX_EDITS = 500;
@@ -56,6 +57,8 @@ interface Edit {
   action?: Action;
   from?: number;
   until?: number;
+  /** The n-th of the matching events, in time order. */
+  nth?: number;
   to?: number;
   /** Raw offset, may be negative. */
   by?: number;
@@ -71,7 +74,7 @@ export function parseEdit(field: string, raw: unknown, fps: Fps | undefined): Ed
   if (!op) throw new ValidationError(`${field}.op must be one of ${OPS.join(", ")}`, `${field}.op`);
   for (const k of Object.keys(o)) if (!["op", "sequence", "group", "track", ...FIELDS[op]].includes(k)) throw new ValidationError(`${field}.${k} does not go with op ${op}`, `${field}.${k}`);
   const out: Edit = { op };
-  for (const k of ["sequence", "group", "track"] as const) if (o[k] !== undefined) out[k] = finiteNumber(`${field}.${k}`, o[k], { integer: true, min: 1, max: 99999 });
+  for (const k of ["sequence", "group", "track", "nth"] as const) if (o[k] !== undefined) out[k] = finiteNumber(`${field}.${k}`, o[k], { integer: true, min: 1, max: 99999 });
   if (o.action !== undefined) {
     if (typeof o.action !== "string" || !(o.action in ACTIONS)) throw new ValidationError(`${field}.action must be one of ${Object.keys(ACTIONS).join(", ")}`, `${field}.action`);
     out.action = o.action as Action;
@@ -252,7 +255,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Pro
       const command = new Set(b.subtracks.filter((s) => s.class === "CmdSubTrack").map(placeOf));
       const here = b.events.filter((x) => x.group === tr.group && x.track === tr.track && command.has(placeOf(x)) && x.raw !== null).sort((x, y) => x.raw! - y.raw! || x.index - y.index);
       const range = e.from !== undefined || e.until !== undefined;
-      const hits = here.filter(
+      let hits = here.filter(
         (x) =>
           (e.cue === undefined || eventCue(x) === e.cue) &&
           (e.action === undefined || actionOf(x.token ?? x.name, x.status) === e.action) &&
@@ -266,7 +269,11 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Pro
         const uncued = e.cue !== undefined && !here.some((x) => eventCue(x) !== null) ? " (its events name no cue, they are Go and the like: use at)" : "";
         return void errors.push(`${f}: no event of Sequence ${sequence} matches${uncued}${near.length ? `; the nearest: ${names(near)}` : ""}`);
       }
-      if (hits.length > 1 && !range) return void errors.push(`${f}: ${hits.length} events match (${names(hits)}); add at, or from / until to mean all of them`);
+      if (e.nth !== undefined) {
+        if (e.nth > hits.length) return void errors.push(`${f}: nth ${e.nth}, but ${hits.length} event(s) match`);
+        hits = [hits[e.nth - 1]];
+      }
+      if (hits.length > 1 && !range) return void errors.push(`${f}: ${hits.length} events match (${names(hits)}); add at, or nth (1 = the first of them), or from / until to mean all of them`);
       for (const x of hits) {
         const p = planned.get(x) ?? { event: x, by: new Set<Op>() };
         if (p.by.has(e.op) || p.remove || (e.op === "remove" && p.by.size)) return void errors.push(`${f}: ${describe(x, fps)} is already named by another edit`);
@@ -274,10 +281,11 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Pro
         if (e.op === "remove") p.remove = true;
         if (e.op === "move") {
           p.raw = e.to ?? x.raw! + e.by!;
+          if (p.raw > toRaw(MAX_SECONDS)) return void errors.push(`${f}: ${describe(x, fps)} would move beyond 255h59m59s`);
           if (p.raw < 0) return void errors.push(`${f}: ${describe(x, fps)} would move before the start of the show`);
         }
         if (e.op === "change") {
-          if (actionOf(x.token ?? x.name, x.status) !== "goto") return void errors.push(`${f}: ${describe(x, fps)} names no cue; remove it and add a goto`);
+          if (actionOf(x.token ?? x.name, x.status) !== "goto" && eventCue(x) === null) return void errors.push(`${f}: ${describe(x, fps)} names no cue; remove it and add a goto`);
           if (x.cue && !x.cue.invalid && x.cue.sequence !== sequence) return void errors.push(`${f}: ${describe(x, fps)} names a cue of Sequence ${x.cue.sequence}, not of the track's sequence; change it by hand`);
           p.newCue = e.newCue;
         }
@@ -285,11 +293,12 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Pro
       }
       const one = hits[0];
       const who = (x: RawEvent) => ({ action: actionOf(x.token ?? x.name, x.status) ?? x.token, ...(eventCue(x) !== null ? { cue: eventCue(x) } : {}), at: formatTime(x.raw!, fps) });
+      // What the edit overwrites or deletes cannot be read any more: every such event, with its exact time and own settings.
+      const old = (x: RawEvent) => ({ ...who(x), raw: x.raw, ...(x.executeCommand && !/^yes$/i.test(x.executeCommand) ? { executeCommand: x.executeCommand } : {}), ...(x.fadeOverride ? { fadeOverride: x.fadeOverride } : {}), ...(x.note ? { note: x.note } : {}) });
       const row: Record<string, unknown> = { edit: i, op: e.op, sequence };
-      // What is removed is listed in full: it cannot be read any more.
-      if (e.op === "remove") Object.assign(row, hits.length === 1 ? who(one) : { events: hits.length, removed: hits.map(who) });
+      if (e.op === "remove") Object.assign(row, hits.length === 1 ? old(one) : { events: hits.length, removed: hits.map(old) });
       else {
-        Object.assign(row, hits.length === 1 ? who(one) : { events: hits.length, first: who(one), last: who(hits[hits.length - 1]) });
+        Object.assign(row, hits.length === 1 ? { ...who(one), raw: one.raw } : e.op === "change" ? { events: hits.length, before: hits.map(old) } : { events: hits.length, first: who(one), last: who(hits[hits.length - 1]) });
         if (e.op === "move") Object.assign(row, hits.length === 1 ? { to: formatTime(planned.get(one)!.raw!, fps) } : { bySeconds: fromRaw(e.by!) });
         else row.newCue = e.newCue;
       }
@@ -307,9 +316,11 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Pro
     const wanted = [...expected.values()].flat();
     for (const k of trackKeys) {
       const now = problemsOf(onTrack(wanted, k));
-      if (now.length > problemsOf(onTrack(b.events, k)).length) {
-        if (raw.allow_unpaired !== true) return refuse("plan", `the edits leave ${now.join("; ")} (pass allow_unpaired: true to store it anyway)`);
-        warnings.push(`unpaired press/release accepted: ${now.join("; ")}`);
+      const was = new Set(problemsOf(onTrack(b.events, k)));
+      const fresh = now.filter((x) => !was.has(x));
+      if (fresh.length) {
+        if (raw.allow_unpaired !== true) return refuse("plan", `the edits leave ${fresh.join("; ")} (pass allow_unpaired: true to store it anyway)`);
+        warnings.push(`unpaired press/release accepted: ${fresh.join("; ")}`);
       }
       const touched = new Set([...work.filter((p) => !p.remove && p.raw !== undefined).map((p) => p.raw!), ...added.map((a) => a.raw)]);
       const times = onTrack(wanted, k).filter((x) => x.raw !== null && touched.has(x.raw)).map((x) => x.raw!);
@@ -333,7 +344,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Pro
       const mine = work.filter((p) => placeOf(p.event) === k);
       const { group, track, range, subtrack } = mine[0].event;
       const sequence = b.tracks.find((x) => x.group === group && x.track === track)!.target!.no;
-      const was = (p: Planned) => ({ index: p.event.index, was: { raw: p.event.raw, token: p.event.token } });
+      const was = (p: Planned) => ({ index: p.event.index, was: { raw: p.event.raw, token: p.event.token, ...(p.event.status !== undefined ? { status: p.event.status } : {}), cue: p.event.cue ? (p.event.cue.invalid ? "invalid" : String(p.event.cue.addr ?? "")) : "" } });
       return {
         at: { timecode: n, action: "edit_events", group, track, range, subtrack },
         count: b.events.filter((x) => placeOf(x) === k).length,
@@ -356,11 +367,15 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Pro
     const last = (xs: RawEvent[]) => Math.max(0, ...xs.map((x) => x.raw ?? 0));
     const newLast = last(wanted);
     // A length of its own (longer than the last event, as with a song) stays; the console may let it follow the events.
-    const ownLength = typeof oldRaw === "number" && fromRaw(oldRaw) - fromRaw(last(b.events)) > 0.01;
+    // Event times count from the start of their time range: with a start, an offset or a speed the end of the show is not
+    // simply the last stored time, and the length is left to the console.
+    const plain = b.ranges.every((x) => x.rawStart === 0 && displaySeconds(x.offset) === 0 && Number(x.speedFactor) === 1 || !b.events.some((ev) => ev.group === x.group && ev.track === x.track && ev.range === x.range) && !added.some((a) => a.group === x.group && a.track === x.track));
+    const ownLength = plain && typeof oldRaw === "number" && fromRaw(oldRaw) - fromRaw(last(b.events)) > 0.01;
     const keep = ownLength && newLast <= (oldRaw as number) ? (oldRaw as number) : undefined;
     if (typeof oldRaw !== "number") warnings.push(`the length of ${ref} could not be read, so whether it stayed the same is not checked`);
+    else if (!plain) warnings.push("a time range with events has its own start, offset or speed (or could not be read): the length of the show is left to the console; check it");
     else if (ownLength && keep === undefined) warnings.push(`the last event is now at ${formatTime(newLast, fps)}, after the show's length of ${formatTime(oldRaw, fps)}`);
-    const counts = { moved: work.filter((p) => !p.remove && p.raw !== undefined && p.raw !== p.event.raw).length, changed: work.filter((p) => p.newCue !== undefined).length, removed: work.filter((p) => p.remove).length, added: added.length };
+    const counts = { moved: work.filter((p) => !p.remove && p.raw !== undefined && p.raw !== p.event.raw).length, changed: work.filter((p) => p.newCue !== undefined && p.newCue !== eventCue(p.event)).length, removed: work.filter((p) => p.remove).length, added: added.length };
     const said = `${counts.moved} moved, ${counts.changed} given another cue, ${counts.removed} removed, ${counts.added} added`;
     const untouched = b.eventCount - work.length;
     const extra: Record<string, unknown> = { edits: report, counts: { ...counts, untouched } };
@@ -392,13 +407,16 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Pro
     let verification: Verification = notRequested();
     try {
       let after: TimecodeRead | null = null;
-      if (ok && keep !== undefined) {
-        // The console moves the end to the last event a frame later (probe SB-08).
-        await sleep(150);
+      // The console moves the end to the last event a frame later (probe SB-08).
+      if (raw.verify !== false || !ok || keep !== undefined) await sleep(150);
+      // After a failed step too: the part that is stored may have moved the end.
+      if (keep !== undefined) {
         after = await readTimecode(bridge, n, t);
         const got = after?.settings.RawDuration;
-        if (typeof got !== "number" || Math.abs(fromRaw(got) - fromRaw(keep)) > 0.01) {
-          push(await commandStep(bridge, "duration", `Set ${ref} Property "Duration" "${durationText(fromRaw(keep))}"`, t));
+        if (after && last(after.events) <= keep && (typeof got !== "number" || Math.abs(fromRaw(got) - fromRaw(keep)) > 0.01)) {
+          const set = await commandStep(bridge, "duration", `Set ${ref} Property "Duration" "${durationText(fromRaw(keep))}"`, t);
+          steps.push(set);
+          if (set.status !== "succeeded") ok = false;
           await sleep(150);
           after = null;
         }
@@ -411,9 +429,9 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs): Pro
         const problems = after ? compareEdited(after, b, expected, addedPer) : [`${ref} does not exist any more`];
         if (after && keep !== undefined) {
           const got = after.settings.RawDuration;
-          if (typeof got !== "number" || Math.abs(fromRaw(got) - fromRaw(keep)) > 0.01) problems.push(`the show's length reads ${typeof got === "number" ? formatTime(got, fps) : "nothing"}, it was ${formatTime(keep, fps)}`);
+          if (typeof got !== "number" || Math.abs(fromRaw(got) - fromRaw(keep)) > 0.01) problems.unshift(`the show's length reads ${typeof got === "number" ? formatTime(got, fps) : "nothing"}, it was ${formatTime(keep, fps)}`);
         }
-        const checked = `the whole ${ref} against the plan: the edited events, and every other event, track, target and time range unchanged${keep !== undefined ? ", the length too" : ""}`;
+        const checked = `the whole ${ref} against the plan: the edited events, every other event, and that the tracks, targets, sounds and the start, offset and speed of the time ranges are unchanged${keep !== undefined ? ", the length too" : ""}`;
         verification = problems.length ? { status: "mismatched", checked, detail: `${problems.slice(0, 12).join("; ")}${problems.length > 12 ? `; and ${problems.length - 12} more` : ""}` } : { status: "matched", checked };
         if (after) extra.show = { eventCount: after.eventCount, durationSeconds: typeof after.settings.RawDuration === "number" ? fromRaw(after.settings.RawDuration) : null };
       }
@@ -443,6 +461,7 @@ export const editTimecodeSchema = () => ({
       cue: z.union([z.number(), z.string()]).optional().describe(`Cue of a goto event; ${NEW} cue`),
       at: timeSchema.optional().describe(`The event's time now; ${NEW} time`),
       action: z.enum(Object.keys(ACTIONS) as [Action, ...Action[]]).optional(),
+      nth: z.number().optional().describe("Of several matching events the n-th, in time order"),
       from: timeSchema.optional(),
       until: timeSchema.optional(),
       to: timeSchema.optional().describe("move: the new time"),

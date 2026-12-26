@@ -77,8 +77,8 @@ local function handle(def)
 end
 function methods.Count(u) return #registry[u].kids end
 function methods.Ptr(u, i) return registry[u].kids[i] end
--- As the console's Remove: returns nothing. `stuck`: it keeps the child.
-function methods.Remove(u, i) if not registry[u].stuck then table.remove(registry[u].kids, i) end end
+-- As the console's Delete. `stuck`: it keeps the child.
+function methods.Delete(u, i) if not registry[u].stuck then table.remove(registry[u].kids, i) end end
 function methods.HasActivePlayback(u) return registry[u].playing == true end
 function methods.Set(u, name, v)
   local def = registry[u]
@@ -258,12 +258,14 @@ do
     for _, e in ipairs(registry[st].kids) do out[#out + 1] = registry[e].props.rawtime end
     return table.concat(out, ",")
   end
-  local function was(i) local e = request("timecode.read", { timecode = 901 }).result.events[i]; return { raw = e.raw, token = e.token } end
+  local function was(i) local e = request("timecode.read", { timecode = 901 }).result.events[i]; return { raw = e.raw, token = e.token, status = e.status, cue = e.cue and e.cue.addr or "" } end
   local start = raws()
   local w1, w2, w6 = was(1), was(2), was(6)
   for _, b in ipairs({
     { { changes = { { index = 1, was = w1, raw = 5 }, { index = 9, was = w1, raw = 5 } } }, "index must be 1 to 6" },
     { { changes = { { index = 1, was = w2, raw = 5 } } }, "not what was read before" },
+    { { removes = { { index = 3, was = { raw = was(3).raw, token = was(3).token, cue = "14.14.1.7.908.9000" } } } }, "not what was read before" },
+    { { removes = { { index = 4, was = { raw = was(4).raw, token = was(4).token, status = "Off", cue = "" } } } }, "not what was read before" },
     { { changes = { { index = 1, was = w1, raw = 5 } }, removes = { { index = 1, was = w1 } } }, "named twice" },
     { { changes = { { index = 1, was = w1, raw = 5 }, { index = 2, was = w2, raw = -1 } } }, "raw must be a non-negative integer" },
     { { changes = { { index = 1, was = w1, raw = 5 }, { index = 2, was = w2, cue = "Sequence 908 Cue 9" } } }, "is not a cue" },
@@ -278,7 +280,7 @@ do
   check("edit_events check writes nothing", r.ok and r.result.checked == 2 and raws() == start, J(r))
   r = edit({ changes = { { index = 1, was = w1, raw = 41943040 } }, removes = { { index = 2, was = w2 }, { index = 6, was = w6 } } })
   check("edit_events moves one event and removes two, last first", r.ok and r.result.changed == 1 and r.result.removed == 2 and r.result.count == 4 and raws() == "41943040,50331648,8388608,25165824", J({ r, raws() }))
-  r = edit({ changes = { { index = 2, was = { raw = 50331648, token = was(2).token }, cue = "Sequence 908 Cue 2" } } })
+  r = edit({ changes = { { index = 2, was = was(2), cue = "Sequence 908 Cue 2" } } })
   check("edit_events gives an event another cue and keeps its time", r.ok and raws() == "41943040,50331648,8388608,25165824", J(r))
   registry[st].stuck = true
   r = edit({ removes = { { index = 1, was = was(1) } } })
