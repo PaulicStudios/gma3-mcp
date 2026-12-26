@@ -501,11 +501,14 @@ export function soundTracksOf(r: TimecodeRead): { tracks: SoundTrack[]; problems
     else if (ranges.length !== 1) problems.push(`${at} has ${ranges.length} time ranges`);
     else {
       const { rawStart, offset, speedFactor, duration } = ranges[0];
-      const unread = [typeof rawStart !== "number" ? "start" : "", displaySeconds(offset) === null || displaySeconds(offset) === undefined ? "offset" : "", !/^\s*\d+(\.\d+)?\s*$/.test(String(speedFactor ?? "")) ? "speed factor" : ""].filter(Boolean);
+      // The time range of a sound has no speed factor: the console does not list the property there and ignores a write
+      // to it (docs/tools/timecode.md), so a missing one is normal speed, not a failed read.
+      const hasSpeed = speedFactor !== undefined && speedFactor !== null;
+      const unread = [typeof rawStart !== "number" ? "start" : "", displaySeconds(offset) === null || displaySeconds(offset) === undefined ? "offset" : "", hasSpeed && !/^\s*\d+(\.\d+)?\s*$/.test(String(speedFactor)) ? "speed factor" : ""].filter(Boolean);
       if (unread.length) problems.push(`the ${unread.join(", ")} of ${at} could not be read`);
       else if (rawStart !== 0) problems.push(`${at} starts at ${formatTime(rawStart!)}`);
       else if (displaySeconds(offset) !== 0) problems.push(`${at} has an offset of ${offset}`);
-      else if (Number(speedFactor) !== 1) problems.push(`${at} plays at speed factor ${speedFactor}`);
+      else if (hasSpeed && Number(speedFactor) !== 1) problems.push(`${at} plays at speed factor ${speedFactor}`);
       else tracks.push({ sound: no, kept: { offset, speedFactor, name: tr.name, duration, play: tr.play, rec: tr.rec } });
     }
   }
@@ -620,8 +623,8 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
     const keepLength = !duration && ownLength && sound !== false && oldRaw > lastRaw;
     const wantDuration = duration?.raw ?? (keepLength ? oldRaw : undefined);
     if (wantDuration !== undefined) extra.duration = { seconds: fromRaw(wantDuration), time: formatTime(wantDuration, fps), ...(keepLength ? { kept: true } : {}) };
-    if (!duration && ownLength && sound === false) warnings.push(`the show was ${formatTime(oldRaw, fps)} long; without its sound and without a duration it ends at its last event`);
-    if (mode === "replace" && !duration && typeof b?.settings.RawDuration !== "number") warnings.push(`the length of ${ref} could not be read; without a duration it ends at its last event`);
+    if (!duration && ownLength && sound === false) warnings.push(`the show was ${formatTime(oldRaw, fps)} long; the console keeps a length that was set, so it stays that long without its sound: give duration for another length`);
+    if (mode === "replace" && !duration && typeof b?.settings.RawDuration !== "number") warnings.push(`the length of ${ref} could not be read; a length that was set stays, otherwise the show ends at its last event`);
     if (duration && duration.raw < lastRaw) warnings.push(`the duration ${formatTime(duration.raw, fps)} is before the last event at ${formatTime(lastRaw, fps)}`);
     if (typeof sound === "number" && wantDuration === undefined) warnings.push("no duration given: the show may end at its last event, before the sound does; give duration (the length of the song)");
     if (mode === "replace" && sound === false && b!.tracks.some((tr) => tr.target?.class === "Sound")) warnings.push("the sound track the show had is removed (sound: false)");

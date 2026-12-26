@@ -252,6 +252,9 @@ test("comparePlain: Yes/No only on a Yes/No property, numbers by raw value or nu
   assert.equal(comparePlain("On", "on", "Request"), "match");
   assert.equal(comparePlain("2.500", 2.5), "match");
   assert.equal(comparePlain("60.00 BPM", 60), "match");
+  assert.equal(comparePlain("2.000000", 2, "Offset", 33554432), "match", "a time stored as seconds x 2^24");
+  assert.equal(comparePlain("1.000000", 2, "Offset", 16777216), "differs");
+  assert.equal(comparePlain("1.000000", 1, "SpeedFromX", 60), "differs", "the raw value decides, not the display");
   assert.equal(comparePlain("1.000000", 60, "SpeedFromX", 60), "match");
   assert.equal(comparePlain("1.000000", 1, "SpeedFromX", 60), "differs");
   assert.equal(comparePlain("1h00m00.00", 3600), "reformatted");

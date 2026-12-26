@@ -78,15 +78,16 @@ Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
 | `append` | the same | a new track group after the existing ones, which are verified unchanged |
 
 **Sound.** `sound: N` adds a track with Sound N after the sequence tracks (`Assign Sound N At Timecode T.G.K`), playing from
-the start of the show; `duration` (a time like `at`) sets the length of the show, which otherwise ends at its last event.
+the start of the show; `duration` (a time like `at`) sets the length of the show, which otherwise ends at its last event (a length that was set once stays, also with `sound: false`).
 `replace` deletes the track groups, so without `sound` it reads the show's sound tracks first and adds them again, with
 the length the show had. It refuses, before anything is sent, when a sound track starts later, has an offset or a speed
 factor, is cut into several time ranges, or when one of these, a target or the length could not be read: give `sound` and
 `duration` then. A length longer than the last event is also kept without a sound track and with another `sound`. What a
 kept track had besides (its name, Play, Rec, the length of its time range) is compared and named in `warnings`. When a
 step fails after the old groups were deleted, the result says which sounds are not back (`lost`). `sound: false` leaves sound out (the result
-warns). The read-back checks the sound, the offset and speed factor of a kept track, and the length. Assigning a sound and
-setting the length were done by hand on a console (onPC 2.5.1); the tool's own calls are **not verified on a console yet**.
+warns). The read-back checks the sound, the offset and speed factor of a kept track, and the length. The time
+range of a sound has no speed factor on the console (onPC 2.5.1: the property is not listed and a write to it is ignored),
+so a missing one counts as normal speed.
 
 - `tracks: [{sequence, events: [{at, action, cue?}]}]`. Each `action` maps to a token:
 
@@ -155,9 +156,9 @@ rebuilt, so other events, tracks, the sound and the settings are never touched.
 - There is no undo. `edits` in the result has the old time and cue of each event; removed and changed events are listed one by one with
   the exact time (`raw`, seconds x 2^24) and their own settings.
 
-Setting the time and the cue of an event is what building does on a new event. Doing it on an existing event, and removing one
-(Lua `Delete` on the subtrack, checked by the count), are **not verified on a console yet**; `test/live/timecode.live.ts`
-does.
+Moving events (one, a range, past a neighbour), changing the cue of an existing one, removing (Lua `Delete` on the subtrack,
+checked by the count) and adding are verified live (onPC 2.5.1, bridge 0.62.0): `test/live/timecode.live.ts`, and all four
+in one call on a show of 23 events with a sound track, forth and back, with the length unchanged.
 
 ## `gma3_timecode_transport`
 
@@ -210,7 +211,10 @@ does.
   - a seek to 2.2 s, then play, which crossed only the later events;
   - a stop in the middle;
   - a deleted target reported, with that track's events gone and the other track untouched;
-  - replace, keeping the show's name and settings.
+  - replace, keeping the show's name and settings;
+  - single events moved, changed, added and removed, then played again.
+- Verified by hand on a copy of a show (onPC 2.5.1): replace with a sound track kept with its length, refused while the
+  sound had an offset, and `sound: false`.
 - Not covered:
   - fader automation (FaderSubTrack) and recording;
   - targets other than sequences;

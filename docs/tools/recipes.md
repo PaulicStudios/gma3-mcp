@@ -172,8 +172,8 @@ or Preview. Phaser recipe lines (`PhaserRecipe`, e.g. in the Show Start's phaser
 lines. Store writes the programmer into a cue, so the call is refused unless the programmer was read completely, is empty
 and the console is in Normal, and unless the store preferences take only the programmer's active values (StoreSource
 Programmer, ChannelFilter not All, StoreLook off). A new cue that holds values after the Store stops the call. Only cues are created, not parts above 0. If a cue does not appear, no line is written; the
-cues that were created stay. The result lists them in `createdCues`; when their lines then fail, the outcome is `partial`. The Store was used by hand on a console; the tool's
-own check and call are **not verified on a console yet**.
+cues that were created stay. The result lists them in `createdCues`; when their lines then fail, the outcome is `partial`. Verified on a console (onPC 2.5.1): three new
+cues with lines in one call, each cooked and read back.
 
 ## `gma3_cook_recipes`
 

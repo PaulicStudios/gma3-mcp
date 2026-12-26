@@ -59,7 +59,8 @@ export function comparePlain(got: unknown, want: string | number | boolean, prop
   const w = String(want).trim();
   if (typeof want === "number" || /^-?\d+(\.\d+)?$/.test(w)) {
     const n = Number(w);
-    if (typeof raw === "number") return Math.abs(raw - n) < 1e-6 ? "match" : "differs";
+    // A time reads "2.000000" and is stored as 2 x 2^24 (a timecode range's Offset).
+    if (typeof raw === "number") return Math.abs(raw - n) < 1e-6 || (raw === Math.round(n * 16777216) && Number(a) === n) ? "match" : "differs";
     // "2.500" for 2.5, "60.00 BPM" for 60.
     const m = a.trim().match(/^(-?\d+(?:\.\d+)?)\s*([a-z%°]*)$/i);
     if (!m) return "reformatted";

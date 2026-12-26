@@ -116,7 +116,7 @@ class Console {
     const events: unknown[] = [];
     s.groups.forEach((g, gi) => g.forEach((t, ti) => {
       tracks.push({ group: gi + 1, track: ti + 1, name: t.target ? `<Sequence ${t.target}>` : `Track ${ti + 1}`, target: t.sound ? { class: "Sound", no: t.sound, addr: `snd.${t.sound}`, name: `Song ${t.sound}` } : t.target && this.seqs.has(t.target) ? { class: "Sequence", no: t.target, addr: `seq.${t.target}`, name: `Sequence ${t.target}` } : null });
-      ranges.push({ group: gi + 1, track: ti + 1, range: 1, rawStart: t.rawStart === undefined ? 0 : t.rawStart ?? undefined, offset: t.offset === undefined ? "0.00" : t.offset ?? undefined, speedFactor: t.speed ?? "1.00", ...(t.rangeDuration ? { duration: t.rangeDuration } : {}) });
+      ranges.push({ group: gi + 1, track: ti + 1, range: 1, rawStart: t.rawStart === undefined ? 0 : t.rawStart ?? undefined, offset: t.offset === undefined ? "0.00" : t.offset ?? undefined, ...(t.sound && t.speed === undefined ? {} : { speedFactor: t.speed ?? "1.0000000000" }), ...(t.rangeDuration ? { duration: t.rangeDuration } : {}) });
       if (t.events.length) subtracks.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, class: "CmdSubTrack", count: t.events.length });
       if (!this.dropEvents) t.events.forEach((e, ei) => events.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, index: ei + 1, raw: e.raw, token: e.token, name: e.status === "Off" ? `${e.token}(Release)` : e.token, ...(e.status ? { status: e.status } : {}), cue: e.cue ? { sequence: e.cue.seq, no: e.cue.no * 1000, addr: `cue.${e.cue.seq}.${e.cue.no}` } : null }));
     }));
@@ -368,6 +368,8 @@ test("replace refuses a sound with another speed, or with a start, offset or len
   };
   track.speed = "2.00";
   await replace(/speed factor 2\.00/);
+  track.speed = "?";
+  await replace(/the speed factor of the sound track 2 .* could not be read/);
   delete track.speed;
   track.rawStart = null;
   await replace(/the start of the sound track 2 .* could not be read/);
