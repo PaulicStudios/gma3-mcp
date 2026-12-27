@@ -122,7 +122,7 @@ export async function decideFlow(bridge: Gma3Bridge, input: FlowInput, t: number
   const undecided: string[] = [];
   const named = (set: ReadonlySet<string> | undefined, s: number) => new Set([...(set ?? [])].flatMap((r) => { const m = r.match(/^Sequence (\d+) Cue ([\d.]+)$/); return m && Number(m[1]) === s ? [Number(m[2])] : []; }));
   const sequences = [...new Set([...input.slots, ...input.before].map((x) => x.sequence))].sort((a, b) => a - b);
-  const kept = new Set(input.slots.map((x) => x.was).filter((x) => x !== undefined));
+  const kept = new Set<unknown>(input.slots.map((x) => x.was).filter((x) => x !== undefined));
   for (const s of sequences) {
     const now = timeline(input.slots, s);
     const was = timeline(input.before, s);

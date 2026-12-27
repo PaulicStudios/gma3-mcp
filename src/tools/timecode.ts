@@ -298,7 +298,7 @@ export function tcSlotOf(v: unknown): { source: "internal" | "selected" | "slot"
 
 /** The events of the sequence tracks for cueflow.ts. A Go or Goto to a cue that is gone or unreadable leads nobody knows where. */
 export function flowSlots(r: TimecodeRead): FlowSlot[] {
-  const target = new Map(r.tracks.flatMap((x) => (x.target?.class === "Sequence" && !x.target.invalid && typeof x.target.no === "number" ? [[`${x.group}.${x.track}`, x.target.no] as const] : [])));
+  const target = new Map<string, number>(r.tracks.flatMap((x) => (x.target?.class === "Sequence" && !x.target.invalid && typeof x.target.no === "number" ? [[`${x.group}.${x.track}`, x.target.no] as const] : [])));
   return r.events.flatMap((e): FlowSlot[] => {
     const lane = `${e.group}.${e.track}`;
     const sequence = target.get(lane);
