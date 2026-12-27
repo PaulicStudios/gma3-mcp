@@ -1,7 +1,7 @@
 /**
  * Work on many cues in one call:
  *   gma3_swap_preset  another preset in the recipe lines of many cues
- *   deleteCues        gma3_delete_cue with a list: the cues and, with timecode, their goto events
+ *   deleteCues        gma3_delete_cue with a list: the cues and, with timecode, their events
  *   waitStopped       waits until a timecode show no longer plays (used by the follow-ups in src/followup.ts)
  * Every edit goes through the single tools' own functions (their checks and read-back), in one span of the lock.
  */
@@ -18,7 +18,7 @@ import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { presetId } from "./presets.js";
 import { editRecipe, readLines, type Line } from "./recipes.js";
 import { actionOf, readTimecode } from "./timecode.js";
-import { editTimecode } from "./timecodeedit.js";
+import { callsCue, editTimecode } from "./timecodeedit.js";
 
 type Row = Record<string, unknown>;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -163,7 +163,7 @@ export async function swapPreset(ctx: ToolContext, raw: Row): Promise<OperationR
   return raw.preview === true ? body() : ctx.mutations.run(body);
 }
 
-/** gma3_delete_cue with cues: every cue must exist; with timecode their goto events go first. */
+/** gma3_delete_cue with cues: every cue must exist; with timecode their events go first. */
 export async function deleteCues(ctx: ToolContext, raw: Row): Promise<OperationResult> {
   const op = "delete_cue";
   const v = new Validator();
@@ -190,14 +190,15 @@ export async function deleteCues(ctx: ToolContext, raw: Row): Promise<OperationR
       if (!tc) return refuse(op, target, `Timecode ${timecode} does not exist`);
       if (tc.readErrors || tc.truncated) return refuse(op, target, `Timecode ${timecode} could not be read completely`);
       const edits = cues.flatMap((cue) => {
-        const mine = tc.events.filter((e) => actionOf(e.token ?? e.name, e.status) === "goto" && e.cue && !e.cue.invalid && e.cue.sequence === sequence && typeof e.cue.no === "number" && e.cue.no === Math.round(Number(cue) * 1000));
+        const mine = tc.events.filter((e) => callsCue(e) && e.cue!.sequence === sequence && e.cue!.no === Math.round(Number(cue) * 1000));
         // Numbered within its track, as gma3_edit_timecode counts them.
         const seen = new Map<string, number>();
-        const count = (e: (typeof mine)[number]) => mine.filter((x) => x.group === e.group && x.track === e.track).length;
+        const kind = (e: (typeof mine)[number]) => `${e.group}.${e.track}.${actionOf(e.token ?? e.name, e.status)}`;
+        const count = (e: (typeof mine)[number]) => mine.filter((x) => kind(x) === kind(e)).length;
         return mine.map((e) => {
-          const k = `${e.group}.${e.track}`;
+          const k = kind(e);
           seen.set(k, (seen.get(k) ?? 0) + 1);
-          return { op: "remove", action: "goto", cue, group: e.group, track: e.track, ...(count(e) > 1 ? { nth: seen.get(k) } : {}) };
+          return { op: "remove", action: actionOf(e.token ?? e.name, e.status), cue, group: e.group, track: e.track, ...(count(e) > 1 ? { nth: seen.get(k) } : {}) };
         });
       });
       removed = edits.length;
@@ -213,7 +214,7 @@ export async function deleteCues(ctx: ToolContext, raw: Row): Promise<OperationR
     return {
       ...batch,
       target,
-      summary: clean ? `${cues.length} cue(s) deleted: ${names.join(", ")}${timecode !== undefined ? `; ${removed} goto event(s) removed from Timecode ${timecode}` : ""}.` : `${removed ? `${removed} goto event(s) removed from Timecode ${timecode}. ` : ""}${batch.summary}`,
+      summary: clean ? `${cues.length} cue(s) deleted: ${names.join(", ")}${timecode !== undefined ? `; ${removed} cue event(s) removed from Timecode ${timecode}` : ""}.` : `${removed ? `${removed} cue event(s) removed from Timecode ${timecode}. ` : ""}${batch.summary}`,
       ...(clean && raw.detail !== true ? { items: undefined } : {}),
     };
   });

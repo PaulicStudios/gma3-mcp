@@ -42,6 +42,8 @@ import {
   type Verification,
 } from "../results.js";
 import { ValidationError, Validator, finiteNumber } from "../validate.js";
+import { listCues } from "./analysis.js";
+import { ASSERT_WARNING, cueFlow, flowWarnings } from "./cueflow.js";
 import { editTimecode, editTimecodeSchema } from "./timecodeedit.js";
 
 // ---------------------------------------------------------------------------
@@ -128,9 +130,10 @@ export function displaySeconds(s: unknown): number | null {
 
 /** Event actions -> console token and status. */
 export const ACTIONS = {
-  go: { token: "Go+" },
+  /** With a cue: Go+ to that cue; without: the next one. */
+  go: { token: "Go+", cue: "optional" },
   go_back: { token: "Go-" },
-  goto: { token: "Goto", cue: true },
+  goto: { token: "Goto", cue: "needed" },
   on: { token: "On" },
   off: { token: "Off" },
   toggle: { token: "Toggle" },
@@ -141,8 +144,22 @@ export const ACTIONS = {
   flash_release: { token: "Flash", status: "Off" },
   temp_press: { token: "Temp", status: "On" },
   temp_release: { token: "Temp", status: "Off" },
-} as const satisfies Record<string, { token: string; status?: "On" | "Off"; cue?: boolean }>;
+} as const satisfies Record<string, { token: string; status?: "On" | "Off"; cue?: "needed" | "optional" }>;
 export type Action = keyof typeof ACTIONS;
+/** What a caller can ask for: auto (also the default for an event with a cue) is Go or Goto, see cueflow.ts. */
+export const ASKED_ACTIONS = ["auto", ...(Object.keys(ACTIONS) as Action[])] as const;
+export type AskedAction = (typeof ASKED_ACTIONS)[number];
+
+/** The action as asked for, with its cue checked. */
+export function askedAction(field: string, action: unknown, cue: unknown): AskedAction {
+  const has = cue !== undefined && cue !== null;
+  const a = action === undefined && has ? "auto" : ASKED_ACTIONS.find((x) => x === action);
+  if (!a) throw new ValidationError(`${field}.action must be one of ${ASKED_ACTIONS.join(", ")}`, `${field}.action`);
+  const rule = a === "auto" ? "needed" : (ACTIONS[a] as { cue?: string }).cue;
+  if (rule === "needed" && !has) throw new ValidationError(`${field}: ${a} needs a cue`, field);
+  if (!rule && has) throw new ValidationError(`${field}: ${a} takes no cue`, field);
+  return a;
+}
 
 /** The action of a read event (token name and status). */
 export function actionOf(token: unknown, status: unknown): Action | null {
@@ -154,6 +171,8 @@ export function actionOf(token: unknown, status: unknown): Action | null {
 
 export interface EventSpec {
   action: Action;
+  /** Go or Goto is still to be chosen (action is goto until then). */
+  auto?: boolean;
   raw: number;
   seconds: number;
   /** "Sequence S Cue C". */
@@ -184,14 +203,11 @@ export function parseTrack(field: string, raw: unknown, fps: Fps | undefined): T
     if (!e || typeof e !== "object") throw new ValidationError(`${f} must be {at, action, cue?}`, f);
     const o = e as Record<string, unknown>;
     for (const k of Object.keys(o)) if (!["at", "action", "cue"].includes(k)) throw new ValidationError(`${f}.${k} is not an event field`, `${f}.${k}`);
-    if (typeof o.action !== "string" || !(o.action in ACTIONS)) throw new ValidationError(`${f}.action must be one of ${Object.keys(ACTIONS).join(", ")}`, `${f}.action`);
-    const action = o.action as Action;
+    const asked = askedAction(f, o.action, o.cue);
+    const action: Action = asked === "auto" ? "goto" : asked;
     const t = parseTime(`${f}.at`, o.at, fps);
-    const needsCue = "cue" in ACTIONS[action];
-    if (needsCue && (o.cue === undefined || o.cue === null)) throw new ValidationError(`${f}: ${action} needs a cue`, f);
-    if (!needsCue && o.cue !== undefined) throw new ValidationError(`${f}: ${action} takes no cue`, f);
-    const cueNo = needsCue ? cueNumber(`${f}.cue`, o.cue) : undefined;
-    return { action, raw: t.raw, seconds: t.seconds, ...(cueNo !== undefined ? { cue: `Sequence ${sequence} Cue ${cueNo}`, cueNo } : {}), order: i };
+    const cueNo = o.cue !== undefined && o.cue !== null ? cueNumber(`${f}.cue`, o.cue) : undefined;
+    return { action, ...(asked === "auto" ? { auto: true } : {}), raw: t.raw, seconds: t.seconds, ...(cueNo !== undefined ? { cue: `Sequence ${sequence} Cue ${cueNo}`, cueNo } : {}), order: i };
   });
   return { sequence, events };
 }
@@ -232,6 +248,8 @@ export interface RawEvent {
   time?: string;
   name?: string;
   token?: string;
+  /** The token as the console stores it. */
+  tokenCode?: number;
   status?: string;
   cue?: { addr?: string; name?: string; no?: number; sequence?: number; invalid?: boolean } | null;
   executeCommand?: string;
@@ -616,11 +634,26 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
         },
       },
     ]);
+    const warnings: string[] = [];
+    // Go or Goto per cue event, from the cues of the sequence; without the full list Goto, which always gives the whole look.
+    if (inspect.outcome === "succeeded") for (const [i, tr] of ordered.entries()) {
+      if (!tr.events.some((e) => e.cueNo !== undefined)) continue;
+      const list = await listCues(bridge, tr.sequence, t);
+      if (!list.answered || !list.complete) {
+        warnings.push(`the cues of Sequence ${tr.sequence} could not be listed completely (${list.reason ?? "no answer"}): whether go or goto fits is not checked${tr.events.some((e) => e.auto) ? "; auto became goto" : ""}`);
+        continue;
+      }
+      const asked = tr.events.map((e) => ({ action: e.auto ? "auto" : e.action, cue: e.cueNo ?? null }));
+      const flow = cueFlow(asked, list.cues.map((c) => c.no));
+      tr.events.forEach((e, k) => { if (e.auto && flow[k].best) e.action = flow[k].best!; });
+      warnings.push(...flowWarnings(asked, flow, () => true).map((w) => `${ordered.length > 1 ? `track ${i + 1}: ` : ""}${w}`));
+    }
     const plan = ordered.map((tr, i) => ({ track: i + 1, sequence: tr.sequence, events: tr.events.map((e) => ({ at: formatTime(e.raw, fps), seconds: fromRaw(e.raw), action: e.action, ...(e.cueNo !== undefined ? { cue: e.cueNo } : {}) })) }));
     const shared = sameTimeAcrossTracks(ordered);
-    const warnings: string[] = [];
     if (shared.length) warnings.push(`events of different tracks share a time (${shared.slice(0, 4).join("; ")}): the console's order across tracks is not defined by this tool`);
     if (unpaired.length) warnings.push(`unpaired press/release accepted: ${unpaired.join("; ")}`);
+    const asserts = settings.AssertPrevEvents ?? (before as TimecodeRead | null)?.settings.AssertPrevEvents;
+    if (asserts === "No" && ordered.some((tr) => tr.events.some((e) => e.action === "go" && e.cueNo !== undefined))) warnings.push(ASSERT_WARNING);
     const lastRaw = Math.max(0, ...ordered.flatMap((tr) => tr.events.map((e) => e.raw)));
     const extra: Record<string, unknown> = { plan, ...(sounds.length ? { sounds: sounds.map((x, i) => ({ track: ordered.length + i + 1, sound: x.sound, ...(x.kept ? { kept: true } : {}) })) } : {}), rounding: "times are rounded to the console's resolution, 1/16777216 s; events at the same time keep the order given" };
     if (inspect.outcome !== "succeeded") return buildResult({ operation: op, target, steps: inspect.steps, warnings, summary: `${op} was not performed; nothing was sent: ${inspect.steps.find((s) => s.status !== "succeeded")?.error}`, extra });
@@ -822,6 +855,7 @@ interface Sample {
 function predict(action: Action | null, cue: number | null, state: SeqState, cues: number[]): SeqState | null {
   if (action === "goto" && cue !== null) return { cue, active: true };
   if (action === "off") return { cue: state.cue, active: false };
+  if (action === "go" && cue !== null) return { cue, active: true };
   if (action === "go") {
     if (!state.active) return { cue: cues[0] ?? null, active: true };
     const i = state.cue === null ? -1 : cues.indexOf(state.cue);
@@ -1098,7 +1132,7 @@ export const registerTimecodeTools: RegisterTools = (server, ctx) => {
     {
       title: "Build a timecode show from timed cue events (never plays or records)",
       description:
-        "mode (required): create (refuses an existing show), replace (removes its track groups, keeps the show) or append (adds a track group). tracks: [{sequence, events: [{at, action, cue?}]}]: at is seconds, \"H:MM:SS.sss\", \"H:MM:SS:FF\" (with fps 24, 25, 30 or 60) or {frames, fps}, rounded to the console's 1/16777216 s; action is go (Go+), go_back, goto (needs cue), on, off, toggle, top, pause, kill, flash_press / flash_release, temp_press / temp_release (pairs are checked: allow_unpaired to override). " +
+        "mode (required): create (refuses an existing show), replace (removes its track groups, keeps the show) or append (adds a track group). tracks: [{sequence, events: [{at, action, cue?}]}]: at is seconds, \"H:MM:SS.sss\", \"H:MM:SS:FF\" (with fps 24, 25, 30 or 60) or {frames, fps}, rounded to the console's 1/16777216 s; a cue event needs only at and cue: action auto (the default with a cue) makes it go or goto. go with a cue (Go+ to that cue) lets effects that run since earlier cues run on; goto also sends all values that track into the cue again, so such an effect starts over and jumps, but it gives the whole look after an off, a jump or skipped cues. auto takes go where the cue directly before was called last, goto elsewhere. Other actions: go without a cue (the next cue, wherever the sequence is), go_back, on, off, toggle, top, pause, kill, flash_press / flash_release, temp_press / temp_release (pairs are checked: allow_unpaired to override). " +
         "sound: N adds a track with Sound N of the show (from the start of the show); with replace and without sound, the sound tracks the show has are put back and its duration is kept (a sound track that starts later or is cut into ranges is refused); sound: false leaves it out. duration sets the show's length (the song's). " +
         "Events are stored in time order; events at the same time keep the order given (the console runs them in storage order). settings: loop_mode (loop, pause, off), loop_count, tc_slot (\"internal\" or 1-16: configures the source only), switch_off (keep, off), assert_previous_events. Sequences and cues are checked before anything is sent; a playing or locked show is refused. Every event is read back and compared exactly. Never sends Go, Record or anything that plays. Needs bridge 0.25.0.",
       inputSchema: {
@@ -1107,7 +1141,7 @@ export const registerTimecodeTools: RegisterTools = (server, ctx) => {
         name: z.string().optional(),
         fps: z.number().optional(),
         settings: z.object({ loop_mode: z.enum(["loop", "pause", "off"]).optional(), loop_count: z.number().optional(), tc_slot: z.union([z.literal("internal"), z.number()]).optional(), switch_off: z.enum(["keep", "off"]).optional(), assert_previous_events: z.boolean().optional() }).optional(),
-        tracks: z.array(z.object({ sequence: z.number(), events: z.array(z.object({ at: timeSchema, action: z.enum(Object.keys(ACTIONS) as [Action, ...Action[]]), cue: z.union([z.number(), z.string()]).optional() })) })),
+        tracks: z.array(z.object({ sequence: z.number(), events: z.array(z.object({ at: timeSchema, action: z.enum(ASKED_ACTIONS).optional(), cue: z.union([z.number(), z.string()]).optional() })) })),
         sound: z.union([z.number(), z.literal(false)]).optional().describe("Number of the sound to add as a track; false: no sound. Default with replace: keep the show's sound tracks."),
         duration: timeSchema.optional().describe("Length of the show (the song), as a time like at. Default: the last event; with a kept sound track the length the show had."),
         allow_unpaired: z.boolean().optional(),
@@ -1124,7 +1158,7 @@ export const registerTimecodeTools: RegisterTools = (server, ctx) => {
       title: "Move, add, remove or re-cue single events of a timecode show",
       description:
         "Changes only the named events of an existing timecode show; every other event, track, sound and setting stays, and so does a show length beyond the last event, as with a song (use this instead of gma3_build_timecode replace for a few changed times). edits: [{op, ...}]: " +
-        "move {which, to: time | by: seconds, negative = earlier}, remove {which}, change {which, new_cue} (goto events), add {at, action, cue?}. which = cue (of a goto event), at (its time now, within 5 ms, or half a frame with fps) and / or action, and must match exactly one event (nth picks one of several); from / until instead mean every event in that time range, both ends included (move the rest of a song: {op: \"move\", from: 90, by: 0.25}). All edits refer to the show as it is before the call; one event can be moved and changed in one call. " +
+        "move {which, to: time | by: seconds, negative = earlier}, remove {which}, change {which, new_cue and / or new_action: go, goto or auto} (events that name a cue; in a time range the others stay), add {at, cue, action?} or {at, action}. Without an action a cue event becomes go or goto, whichever fits (see gma3_build_timecode); a moved event keeps its action. When an effect jumps at a cue, its event is a goto: change it, or a whole range at once with new_action auto. which = cue (of a go or goto event), at (its time now, within 5 ms, or half a frame with fps) and / or action, and must match exactly one event (nth picks one of several); from / until instead mean every event in that time range, both ends included (move the rest of a song: {op: \"move\", from: 90, by: 0.25}). All edits refer to the show as it is before the call; one event can be moved and changed in one call. " +
         "sequence (or group and track) says which track, for all edits or per edit; not needed when the show has one sequence track. Times as in gma3_build_timecode. Changes when an event fires; a cue's fade, delay and content are in the sequence (gma3_edit_cues). " +
         "Refused before anything is sent: no or several matching events, missing cues, a playing or locked show, one not read completely, presses and releases that no longer pair up (allow_unpaired), a show that changed since it was read. The whole show is read back and compared with the plan, untouched events included. preview: true sends nothing. No undo; the old time, cue and settings of removed and changed events are in the result. Never plays or records. move, remove and change need bridge 0.62.0.",
       inputSchema: editTimecodeSchema(),
@@ -1138,7 +1172,7 @@ export const registerTimecodeTools: RegisterTools = (server, ctx) => {
       title: "Play, stop, rewind or seek a timecode show and observe it",
       description:
         "PLAYS when asked and OBSERVES OVER TIME on the server side (no Lua loop needed): play sends Go Timecode N (from the cursor, internal time; with a timecode slot the time comes from the slot), stop sends Off (playbacks it started keep running unless switch_off is off), rewind sends Top, seek writes the cursor (to: a time as in gma3_build_timecode). Recording is not offered. " +
-        "Then samples the cursor and the target sequences for observe_seconds (play: default 5) and, for play, checks every event the cursor crossed against the sequences' observed cue changes in order (goto -> that cue, go -> the next cue, off -> off, presses -> running; others are listed as not predictable). The result separates dispatched from observed.",
+        "Then samples the cursor and the target sequences for observe_seconds (play: default 5) and, for play, checks every event the cursor crossed against the sequences' observed cue changes in order (goto and go with a cue -> that cue, go -> the next cue, off -> off, presses -> running; others are listed as not predictable). The result separates dispatched from observed.",
       inputSchema: { timecode: z.number(), action: z.enum(["play", "stop", "rewind", "seek"]), to: timeSchema.optional(), fps: z.number().optional(), observe_seconds: z.number().optional(), interval_ms: z.number().optional() },
     },
     async (args) => operation(() => timecodeTransport(ctx, args)),

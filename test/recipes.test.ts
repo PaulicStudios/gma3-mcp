@@ -112,7 +112,7 @@ class Console {
   /** #101: cue objects ("Sequence S Cue C") with the name (Part 0) and note the tools write. */
   cues = new Map<string, { name: string; note: string; props?: Record<string, string> }>();
   /** Timecode 7: one track of Sequence 9060 with goto events, or no show. */
-  timecode: Array<{ raw: number; cue: number }> | null = null;
+  timecode: Array<{ raw: number; cue: number; token?: string }> | null = null;
   oldBridge = false;
   /** Commands the console refuses ("Illegal object"), set requests ("<ref> <Property>") that never get a reply. */
   reject?: RegExp;
@@ -304,7 +304,7 @@ class Console {
         tracks: [{ group: 1, track: 1, name: "Main", target: { class: "Sequence", no: 9060, addr: "seq.9060" } }],
         ranges: [{ ...place, rawStart: 0, offset: "0.00", speedFactor: "1.0" }],
         subtracks: [{ ...place, subtrack: 1, class: "CmdSubTrack", count: this.timecode.length }],
-        events: this.timecode.map((e, i) => ({ ...place, subtrack: 1, index: i + 1, raw: e.raw, token: "Goto", name: "Goto", cue: { sequence: 9060, no: e.cue * 1000, addr: `cue.${e.cue}` } })),
+        events: this.timecode.map((e, i) => ({ ...place, subtrack: 1, index: i + 1, raw: e.raw, token: e.token ?? "Goto", name: e.token ?? "Goto", cue: { sequence: 9060, no: e.cue * 1000, addr: `cue.${e.cue}` } })),
       };
     });
     h.fake.on("timecode.edit", (args) => {
@@ -315,7 +315,7 @@ class Console {
         for (const x of args.changes as Array<{ index: number; raw: number }>) tc[x.index - 1].raw = x.raw;
         return { changed: 1 };
       }
-      for (const e of args.events as Array<{ raw: number; cue: string }>) tc.push({ raw: e.raw, cue: Number(e.cue.split(" Cue ")[1]) });
+      for (const e of args.events as Array<{ raw: number; cue: string; token: string }>) tc.push({ raw: e.raw, cue: Number(e.cue.split(" Cue ")[1]), ...(e.token === "Goto" ? {} : { token: e.token }) });
       return { added: 1 };
     });
     h.fake.on("cmd", (args) => {
@@ -824,16 +824,16 @@ test("one call for a new cue: its lines, its fade and transition, and its goto e
     { cue: 2, fade: 0, at: 12.25, lines: [line(908, "1.11")] },
   ];
   const plan = await store({ mode: "replace", cues, timecode: 7, create_missing: true, preview: true });
-  assert.match(plan.result.summary, /then the times of 2 cue\(s\); then 2 goto event\(s\) in Timecode 7 \(1 new\)/);
+  assert.match(plan.result.summary, /then the times of 2 cue\(s\); then 2 cue event\(s\) in Timecode 7 \(1 new\)/);
   assert.deepEqual(con.commands, []);
   const { result, isError } = await store({ mode: "replace", cues, timecode: 7, create_missing: true });
   assert.equal(isError, false, JSON.stringify(result));
   assert.equal(result.outcome, "succeeded");
   assert.equal(result.verification.status, "matched", JSON.stringify(result.verification));
-  assert.match(result.verification.checked, /the cues' times; the goto events in Timecode 7/);
+  assert.match(result.verification.checked, /the cues' times; the cue events in Timecode 7/);
   assert.deepEqual(con.cues.get("Sequence 9060 Cue 1")!.props, { CueInFade: "2.00", Transition: "SCurve" });
   assert.deepEqual(con.cues.get("Sequence 9060 Cue 2")!.props, { CueInFade: "0.00" });
-  assert.deepEqual(con.timecode, [{ raw: 6.5 * RAW, cue: 1 }, { raw: 90 * RAW, cue: 9 }, { raw: 12.25 * RAW, cue: 2 }]);
+  assert.deepEqual(con.timecode, [{ raw: 6.5 * RAW, cue: 1 }, { raw: 90 * RAW, cue: 9 }, { raw: 12.25 * RAW, cue: 2, token: "Go+" }]);
   // The same call again changes no event.
   const again = await store({ mode: "replace", cues, timecode: 7 });
   assert.equal(again.result.outcome, "succeeded", JSON.stringify(again.result));
@@ -852,7 +852,7 @@ test("times and goto events: refused before anything is sent, skipped when the l
   ] as const) assert.match((await store({ mode: "append", ...args })).text, re);
   assert.match((await store({ mode: "append", cues, timecode: 7 })).result.summary, /nothing was sent: .*Timecode 7 does not exist/);
   con.timecode = [{ raw: RAW, cue: 1 }, { raw: 2 * RAW, cue: 1 }];
-  assert.match((await store({ mode: "append", cues, timecode: 7 })).result.summary, /nothing was sent: .*several goto events for cue 1/);
+  assert.match((await store({ mode: "append", cues, timecode: 7 })).result.summary, /nothing was sent: .*several events for cue 1/);
   con.timecode = [{ raw: RAW, cue: 1 }];
   con.oldBridge = true;
   assert.match((await store({ mode: "append", cues, timecode: 7 })).result.summary, /nothing was sent: .*needs bridge 0\.62\.0/);

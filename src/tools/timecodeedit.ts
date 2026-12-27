@@ -8,15 +8,19 @@
  */
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
-import { asRead, buildResult, commandStep, notRequested, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
+import { asRead, buildResult, commandStep, notRequested, requestStep, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { ValidationError, Validator, finiteNumber } from "../validate.js";
+import { listCues } from "./analysis.js";
 import { exists } from "./common.js";
 import type { ToolContext } from "./context.js";
+import { ASSERT_WARNING, cueFlow, flowWarnings } from "./cueflow.js";
 import {
   ACTIONS,
+  ASKED_ACTIONS,
   MAX_SECONDS,
   TC_EVENTS_PER_REQUEST,
   actionOf,
+  askedAction,
   changeRefusal,
   displaySeconds,
   durationText,
@@ -30,6 +34,7 @@ import {
   timeSchema,
   toRaw,
   type Action,
+  type AskedAction,
   type Fps,
   type RawEvent,
   type TimecodeRead,
@@ -40,7 +45,7 @@ type Op = (typeof OPS)[number];
 const FIELDS: Record<Op, readonly string[]> = {
   move: ["cue", "at", "action", "from", "until", "nth", "to", "by"],
   remove: ["cue", "at", "action", "from", "until", "nth"],
-  change: ["cue", "at", "action", "from", "until", "nth", "new_cue"],
+  change: ["cue", "at", "action", "from", "until", "nth", "new_cue", "new_action"],
   add: ["cue", "at", "action"],
 };
 const MAX_EDITS = 500;
@@ -54,7 +59,8 @@ interface Edit {
   track?: number;
   cue?: number;
   at?: number;
-  action?: Action;
+  /** add: may be auto. */
+  action?: AskedAction;
   from?: number;
   until?: number;
   /** The n-th of the matching events, in time order. */
@@ -63,7 +69,10 @@ interface Edit {
   /** Raw offset, may be negative. */
   by?: number;
   newCue?: number;
+  newAction?: NewAction;
 }
+const NEW_ACTIONS = ["auto", "go", "goto"] as const;
+type NewAction = (typeof NEW_ACTIONS)[number];
 
 const cueNo = (field: string, v: unknown): number => finiteNumber(field, typeof v === "string" && /^\d+(\.\d{1,3})?$/.test(v.trim()) ? Number(v) : v, { min: 0.001, max: 9999.999 })!;
 
@@ -75,25 +84,28 @@ export function parseEdit(field: string, raw: unknown, fps: Fps | undefined): Ed
   for (const k of Object.keys(o)) if (!["op", "sequence", "group", "track", ...FIELDS[op]].includes(k)) throw new ValidationError(`${field}.${k} does not go with op ${op}`, `${field}.${k}`);
   const out: Edit = { op };
   for (const k of ["sequence", "group", "track", "nth"] as const) if (o[k] !== undefined) out[k] = finiteNumber(`${field}.${k}`, o[k], { integer: true, min: 1, max: 99999 });
-  if (o.action !== undefined) {
+  if (op !== "add" && o.action !== undefined) {
     if (typeof o.action !== "string" || !(o.action in ACTIONS)) throw new ValidationError(`${field}.action must be one of ${Object.keys(ACTIONS).join(", ")}`, `${field}.action`);
     out.action = o.action as Action;
   }
   if (o.cue !== undefined) out.cue = cueNo(`${field}.cue`, o.cue);
+  if (o.new_action !== undefined) {
+    out.newAction = NEW_ACTIONS.find((x) => x === o.new_action);
+    if (!out.newAction) throw new ValidationError(`${field}.new_action must be one of ${NEW_ACTIONS.join(", ")}`, `${field}.new_action`);
+  }
   if (o.new_cue !== undefined) out.newCue = cueNo(`${field}.new_cue`, o.new_cue);
   for (const k of ["at", "from", "until", "to"] as const) if (o[k] !== undefined) out[k] = parseTime(`${field}.${k}`, o[k], fps).raw;
   if (o.by !== undefined) out.by = toRaw(finiteNumber(`${field}.by`, o.by, { min: -921599, max: 921599 })!);
   if (op === "add") {
-    if (out.at === undefined || out.action === undefined) throw new ValidationError(`${field}: add needs at and action`, field);
-    const needsCue = "cue" in ACTIONS[out.action];
-    if (needsCue !== (out.cue !== undefined)) throw new ValidationError(`${field}: ${out.action} ${needsCue ? "needs a cue" : "takes no cue"}`, field);
+    if (out.at === undefined || (o.action === undefined && out.cue === undefined)) throw new ValidationError(`${field}: add needs at, and a cue or an action`, field);
+    out.action = askedAction(field, o.action, o.cue);
     return out;
   }
   if (["cue", "at", "action", "from", "until"].every((k) => o[k] === undefined)) throw new ValidationError(`${field}: say which event: cue, at (its time now), action, or from / until for every event in a time range`, field);
   if (out.from !== undefined && out.until !== undefined && out.from > out.until) throw new ValidationError(`${field}: from is after until`, field);
   if (op === "move" && (out.to === undefined) === (out.by === undefined)) throw new ValidationError(`${field}: move needs either to (the new time) or by (seconds, negative = earlier)`, field);
   if (op === "move" && out.to !== undefined && (out.from !== undefined || out.until !== undefined)) throw new ValidationError(`${field}: a time range is moved with by, not to`, field);
-  if (op === "change" && out.newCue === undefined) throw new ValidationError(`${field}: change needs new_cue`, field);
+  if (op === "change" && out.newCue === undefined && out.newAction === undefined) throw new ValidationError(`${field}: change needs new_cue or new_action`, field);
   return out;
 }
 
@@ -101,10 +113,14 @@ export function parseEdit(field: string, raw: unknown, fps: Fps | undefined): Ed
 const placeOf = (e: { group: number; track: number; range: number; subtrack: number }) => `${e.group}.${e.track}.${e.range}.${e.subtrack}`;
 const eventCue = (e: RawEvent): number | null => (e.cue && !e.cue.invalid && typeof e.cue.no === "number" ? e.cue.no / 1000 : null);
 
+/** Go or Goto with a cue. */
+export const callsCue = (e: RawEvent): boolean => ["go", "goto"].includes(actionOf(e.token ?? e.name, e.status) ?? "") && eventCue(e) !== null;
+
 interface Planned {
   event: RawEvent;
   raw?: number;
   newCue?: number;
+  newAction?: NewAction;
   remove?: boolean;
 }
 interface Added {
@@ -112,9 +128,12 @@ interface Added {
   track: number;
   sequence: number;
   raw: number;
-  action: Action;
+  action: AskedAction;
   cue?: number;
 }
+
+/** Only once auto is decided. */
+const tokenOf = (a: AskedAction): string => ACTIONS[a as Action].token;
 
 /** The compared fields of an event. */
 const content = (e: RawEvent) => JSON.stringify([e.raw, e.token ?? null, e.status ?? null, e.cue ? [e.cue.sequence ?? null, e.cue.no ?? null, !!e.cue.invalid] : null, e.executeCommand ?? null, e.fadeOverride ?? null, e.note ?? null]);
@@ -130,10 +149,10 @@ function expectedEvents(b: TimecodeRead, planned: Planned[], added: Added[]): Ma
   for (const e of b.events) {
     const p = byEvent.get(e);
     if (p?.remove) continue;
-    put(placeOf(e), { ...e, ...(p?.raw !== undefined ? { raw: p.raw } : {}), ...(p?.newCue !== undefined ? { cue: { sequence: b.tracks.find((t) => t.group === e.group && t.track === e.track)?.target?.no, no: Math.round(p.newCue * 1000) } } : {}) });
+    put(placeOf(e), { ...e, ...(p?.raw !== undefined ? { raw: p.raw } : {}), ...(p?.newAction ? { token: tokenOf(p.newAction) } : {}), ...(p?.newCue !== undefined ? { cue: { sequence: b.tracks.find((t) => t.group === e.group && t.track === e.track)?.target?.no, no: Math.round(p.newCue * 1000) } } : {}) });
   }
   for (const a of added) {
-    const spec = ACTIONS[a.action] as { token: string; status?: string };
+    const spec = ACTIONS[a.action as Action] as { token: string; status?: string };
     const e = { group: a.group, track: a.track, range: 1, subtrack: expectedSubtrack(b, a.group, a.track), index: 0, raw: a.raw, token: spec.token, ...(spec.status ? { status: spec.status } : {}), ...(a.cue !== undefined ? { cue: { sequence: a.sequence, no: Math.round(a.cue * 1000) } } : {}) } as RawEvent;
     put(placeOf(e), e);
   }
@@ -235,6 +254,8 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, comi
     const planned = new Map<RawEvent, Planned & { by: Set<Op> }>();
     const added: Added[] = [];
     const report: Array<Record<string, unknown>> = [];
+    /** What the report says once Go or Goto is chosen. */
+    const chosen: Array<() => void> = [];
     const tolerance = fps ? toRaw(0.5 / fps) : toRaw(0.005);
     edits.forEach((e, i) => {
       if (!e) return;
@@ -250,7 +271,10 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, comi
         const ranges = b.ranges.filter((x) => x.group === tr.group && x.track === tr.track).length;
         if (ranges !== 1) return void errors.push(`${f}: the track has ${ranges} time ranges; events are added to a track with one only`);
         added.push({ group: tr.group, track: tr.track, sequence, raw: e.at!, action: e.action!, ...(e.cue !== undefined ? { cue: e.cue } : {}) });
-        report.push({ edit: i, op: "add", sequence, action: e.action, ...(e.cue !== undefined ? { cue: e.cue } : {}), at: formatTime(e.at!, fps) });
+        const a = added[added.length - 1];
+        const line: Record<string, unknown> = { edit: i, op: "add", sequence, action: e.action, ...(e.cue !== undefined ? { cue: e.cue } : {}), at: formatTime(e.at!, fps) };
+        chosen.push(() => void (line.action = a.action));
+        report.push(line);
         return;
       }
       const command = new Set(b.subtracks.filter((s) => s.class === "CmdSubTrack").map(placeOf));
@@ -286,9 +310,14 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, comi
           if (p.raw < 0) return void errors.push(`${f}: ${describe(x, fps)} would move before the start of the show`);
         }
         if (e.op === "change") {
-          if (actionOf(x.token ?? x.name, x.status) !== "goto" && eventCue(x) === null) return void errors.push(`${f}: ${describe(x, fps)} names no cue; remove it and add a goto`);
+          const action = actionOf(x.token ?? x.name, x.status);
+          // In a time range a new action is for the cue events; the others stay.
+          if (range && e.newAction && e.newCue === undefined && !(eventCue(x) !== null && (action === "go" || action === "goto"))) { p.by.delete("change"); continue; }
+          if (action !== "goto" && eventCue(x) === null) return void errors.push(`${f}: ${describe(x, fps)} names no cue; remove it and add one with its cue`);
+          if (e.newAction && action !== "go" && action !== "goto") return void errors.push(`${f}: ${describe(x, fps)} is neither go nor goto; remove it and add another`);
           if (x.cue && !x.cue.invalid && x.cue.sequence !== sequence) return void errors.push(`${f}: ${describe(x, fps)} names a cue of Sequence ${x.cue.sequence}, not of the track's sequence; change it by hand`);
-          p.newCue = e.newCue;
+          if (e.newCue !== undefined) p.newCue = e.newCue;
+          if (e.newAction) p.newAction = e.newAction;
         }
         planned.set(x, p);
       }
@@ -301,14 +330,59 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, comi
       else {
         Object.assign(row, hits.length === 1 ? { ...who(one), raw: one.raw } : e.op === "change" ? { events: hits.length, before: hits.map(old) } : { events: hits.length, first: who(one), last: who(hits[hits.length - 1]) });
         if (e.op === "move") Object.assign(row, hits.length === 1 ? { to: formatTime(planned.get(one)!.raw!, fps) } : { bySeconds: fromRaw(e.by!) });
-        else row.newCue = e.newCue;
+        else {
+          if (e.newCue !== undefined) row.newCue = e.newCue;
+          if (e.newAction) chosen.push(() => {
+            const mine = hits.flatMap((x) => (planned.get(x)?.newAction ? [planned.get(x)!] : []));
+            const cues = (a: string) => mine.filter((p) => p.newAction === a).map((p) => p.newCue ?? eventCue(p.event));
+            Object.assign(row, hits.length === 1 ? { newAction: mine[0]?.newAction } : { events: mine.length, go: cues("go"), goto: cues("goto") });
+          });
+        }
       }
       report.push(row);
     });
     if (planned.size + added.length > MAX_TOUCHED) errors.push(`${planned.size + added.length} events; at most ${MAX_TOUCHED} per call`);
     if (errors.length) return refuse("plan", `${errors.slice(0, 10).join("; ")}${errors.length > 10 ? `; and ${errors.length - 10} more` : ""}`);
+    // Go or Goto, on every touched track as it will be.
+    for (const tr of b.tracks) {
+      const mine = (e: { group: number; track: number }) => e.group === tr.group && e.track === tr.track;
+      const edited = [...planned.values()].filter((p) => mine(p.event));
+      const news = added.filter(mine);
+      if (!edited.length && !news.length) continue;
+      type Slot = { raw: number; action: string | null; cue: number | null; own: boolean; was?: RawEvent; put?: (a: "go" | "goto") => void };
+      const slots: Slot[] = b.events.filter((e) => mine(e) && e.raw !== null && !planned.get(e)?.remove).map((e) => {
+        const p = planned.get(e);
+        return { raw: p?.raw ?? e.raw!, action: p?.newAction ?? actionOf(e.token ?? e.name, e.status), cue: p?.newCue ?? eventCue(e), own: !!p?.newAction, was: e, ...(p?.newAction === "auto" ? { put: (a: "go" | "goto") => void (p.newAction = a) } : {}) };
+      });
+      slots.push(...news.map((a): Slot => ({ raw: a.raw, action: a.action, cue: a.cue ?? null, own: true, ...(a.action === "auto" ? { put: (x: "go" | "goto") => void (a.action = x) } : {}) })));
+      // Same time: storage order, new events last. The sort keeps it.
+      slots.sort((x, y) => x.raw - y.raw);
+      const open = slots.filter((s) => s.put);
+      const goes = slots.some((s) => s.action === "go" && s.cue !== null);
+      if (!open.length && !goes && !slots.some((s) => s.own && s.action === "goto")) continue;
+      const sequence = tr.target!.no as number;
+      const read = await listCues(bridge, sequence, t);
+      if (!read.answered || !read.complete) {
+        const why = `the cues of Sequence ${sequence} could not be listed completely (${read.reason ?? "no answer"})`;
+        if (open.length) return refuse("check_cues", `${why}, so go or goto cannot be chosen; give the action`);
+        warnings.push(`${why}: whether go or goto fits is not checked`);
+        continue;
+      }
+      const numbers = [...new Set([...read.cues.map((c) => c.no), ...(raw.preview === true ? [...coming].flatMap((r) => { const m = r.match(/^Sequence (\d+) Cue ([\d.]+)$/); return m && Number(m[1]) === sequence ? [Number(m[2])] : []; }) : [])])].sort((x, y) => x - y);
+      const flow = cueFlow(slots, numbers);
+      // What the show already had is not this call's doing.
+      const old = b.events.filter((e) => mine(e) && e.raw !== null).sort((x, y) => x.raw! - y.raw!);
+      const oldFlow = cueFlow(old.map((e) => ({ action: actionOf(e.token ?? e.name, e.status), cue: eventCue(e) })), numbers);
+      const wasWrong = new Set(old.filter((e, i) => actionOf(e.token ?? e.name, e.status) === "go" && oldFlow[i].best === "goto"));
+      const at = slots.map((s, i) => ({ s, f: flow[i] })).filter(({ s }) => s.own || !s.was || !wasWrong.has(s.was));
+      warnings.push(...flowWarnings(at.map((x) => x.s), at.map((x) => x.f), (i) => at[i].s.own));
+      slots.forEach((s, i) => { if (s.put && flow[i].best) { s.put(flow[i].best!); s.action = flow[i].best; } });
+      if (b.settings.AssertPrevEvents === "No" && slots.some((s) => s.own && s.action === "go" && s.cue !== null)) warnings.push(ASSERT_WARNING);
+    }
+    for (const f of chosen) f();
+    const newToken = (p: Planned) => p.newAction !== undefined && tokenOf(p.newAction) !== p.event.token;
     // An event that already is as asked needs no write.
-    const work = [...planned.values()].filter((p) => p.remove || (p.raw !== undefined && p.raw !== p.event.raw) || (p.newCue !== undefined && p.newCue !== eventCue(p.event)));
+    const work = [...planned.values()].filter((p) => p.remove || newToken(p) || (p.raw !== undefined && p.raw !== p.event.raw) || (p.newCue !== undefined && p.newCue !== eventCue(p.event)));
 
     // 3. What the result would be.
     const expected = expectedEvents(b, work, added);
@@ -351,9 +425,11 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, comi
         at: { timecode: n, action: "edit_events", group, track, range, subtrack },
         count: b.events.filter((x) => placeOf(x) === k).length,
         new: subtrack === expectedSubtrack(b, group, track) && range === 1 ? added.filter((a) => a.group === group && a.track === track).length : 0,
-        changes: mine.filter((p) => !p.remove).map((p) => ({ ...was(p), ...(p.raw !== undefined ? { raw: p.raw } : {}), ...(p.newCue !== undefined ? { cue: `Sequence ${sequence} Cue ${p.newCue}` } : {}) })),
+        changes: mine.filter((p) => !p.remove && (p.raw !== undefined || p.newCue !== undefined)).map((p) => ({ ...was(p), ...(p.raw !== undefined ? { raw: p.raw } : {}), ...(p.newCue !== undefined ? { cue: `Sequence ${sequence} Cue ${p.newCue}` } : {}) })),
         // From the end, so that a later request's positions stay true.
         removes: mine.filter((p) => p.remove).sort((x, y) => y.event.index - x.event.index).map(was),
+        // The bridge's edit_events has no action: the event's Token is set by its address.
+        tokens: mine.filter((p) => !p.remove && newToken(p)).map((p) => ({ ref: `${ref}.${group}.${track}.${range}.${subtrack}.${p.event.index}`, p })),
       };
     });
     const chunks = <T>(xs: T[]): T[][] => Array.from({ length: Math.ceil(xs.length / TC_EVENTS_PER_REQUEST) }, (_, i) => xs.slice(i * TC_EVENTS_PER_REQUEST, (i + 1) * TC_EVENTS_PER_REQUEST));
@@ -377,8 +453,8 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, comi
     if (typeof oldRaw !== "number") warnings.push(`the length of ${ref} could not be read, so whether it stayed the same is not checked`);
     else if (!plain) warnings.push("a time range with events has its own start, offset or speed (or could not be read): the length of the show is left to the console; check it");
     else if (ownLength && keep === undefined) warnings.push(`the last event is now at ${formatTime(newLast, fps)}, after the show's length of ${formatTime(oldRaw, fps)}`);
-    const counts = { moved: work.filter((p) => !p.remove && p.raw !== undefined && p.raw !== p.event.raw).length, changed: work.filter((p) => p.newCue !== undefined && p.newCue !== eventCue(p.event)).length, removed: work.filter((p) => p.remove).length, added: added.length };
-    const said = `${counts.moved} moved, ${counts.changed} given another cue, ${counts.removed} removed, ${counts.added} added`;
+    const counts: { moved: number; changed: number; actions?: number; removed: number; added: number } = { moved: work.filter((p) => !p.remove && p.raw !== undefined && p.raw !== p.event.raw).length, changed: work.filter((p) => p.newCue !== undefined && p.newCue !== eventCue(p.event)).length, ...(work.some(newToken) ? { actions: work.filter(newToken).length } : {}), removed: work.filter((p) => p.remove).length, added: added.length };
+    const said = `${counts.moved} moved, ${counts.changed} given another cue, ${counts.actions ? `${counts.actions} set to go or goto, ` : ""}${counts.removed} removed, ${counts.added} added`;
     const untouched = b.eventCount - work.length;
     const extra: Record<string, unknown> = { edits: report, counts: { ...counts, untouched } };
     if (raw.preview === true) {
@@ -388,13 +464,14 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, comi
     if (bridgeProblem) return refuse("check_events", bridgeProblem, extra);
     if (!work.length && !added.length) return buildResult({ operation: op, target, steps, verification: { status: "matched", checked: "every named event already reads as asked" }, warnings, summary: `${ref} already is as asked; nothing was sent.`, extra });
 
-    // 5. Changes, then new events, then removals (positions from the end; new events are stored after all others).
+    // 5. Changes, then actions (each event looked at just before), then new events, then removals (positions from the end; new events are stored after all others).
     let ok = true;
     const push = (s: StepResult) => (steps.push(s), (ok = s.status === "succeeded"));
     for (const [i, pl] of places.entries()) for (const [k, part] of chunks(pl.changes).entries()) if (ok) push(await edit(bridge, { ...pl.at, count: pl.count, changes: part }, t, `change_events_${i + 1}.${k + 1}`));
+    for (const { ref: at, p } of places.flatMap((pl) => pl.tokens)) if (ok) push(await setAction(bridge, at, p, t));
     for (const key of [...new Set(added.map((a) => `${a.group}.${a.track}`))]) {
       const mine = added.filter((a) => `${a.group}.${a.track}` === key);
-      const events = mine.map((a) => { const s = ACTIONS[a.action] as { token: string; status?: string }; return { raw: a.raw, token: s.token, ...(s.status ? { status: s.status } : {}), ...(a.cue !== undefined ? { cue: `Sequence ${a.sequence} Cue ${a.cue}` } : {}) }; });
+      const events = mine.map((a) => { const s = ACTIONS[a.action as Action] as { token: string; status?: string }; return { raw: a.raw, token: s.token, ...(s.status ? { status: s.status } : {}), ...(a.cue !== undefined ? { cue: `Sequence ${a.sequence} Cue ${a.cue}` } : {}) }; });
       for (const [k, part] of chunks(events).entries()) if (ok) push(await edit(bridge, { timecode: n, action: "add_events", group: mine[0].group, track: mine[0].track, range: 1, events: part }, t, `add_events_${key}.${k + 1}`));
     }
     for (const [i, pl] of places.entries()) {
@@ -447,24 +524,44 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, comi
   return raw.preview === true ? body() : ctx.mutations.run(body);
 }
 
+/** One event's action through its Token, after a look that the address still is that event. */
+async function setAction(bridge: Gma3Bridge, ref: string, p: Planned, t: number): Promise<StepResult> {
+  const name = `action_of_event_${p.event.index}`;
+  try {
+    const r = (await bridge.request("objects", { ref, fields: ["RawTime", "Token"], asText: false, limit: 2 }, t)) as { items?: Array<{ class?: string; fields?: Record<string, unknown> }> } | null;
+    const it = r?.items?.length === 1 ? r.items[0] : undefined;
+    if (!it || (it.class !== undefined && it.class !== "CmdEvent") || Number(it.fields?.RawTime) !== (p.raw ?? p.event.raw) || (p.event.tokenCode !== undefined && Number(it.fields?.Token) !== p.event.tokenCode)) return { name, status: "failed", op: "objects", error: `${ref} is not the event that was read before (${describe(p.event)}); its action was not set` };
+  } catch (err) {
+    return { ...asRead(stepFromError(name, err, { op: "objects" })), name };
+  }
+  const token = tokenOf(p.newAction!);
+  return requestStep(bridge, name, "set", { ref, property: "Token", value: token }, (res) => {
+    const got = String((res as { value?: unknown } | null)?.value ?? "").trim();
+    return got === token ? { name, status: "succeeded", op: "set" } : { name, status: "failed", op: "set", error: `the console did not take ${token} on ${ref}: it reads ${JSON.stringify(got)}` };
+  }, t);
+}
+
 /** The subtrack new events go to: the first command subtrack of time range 1, or a new one after the others. */
 function expectedSubtrack(b: TimecodeRead, group: number, track: number): number {
   const subs = b.subtracks.filter((s) => s.group === group && s.track === track && s.range === 1);
   return subs.find((s) => s.class === "CmdSubTrack")?.subtrack ?? subs.length + 1;
 }
 
-/** The edits that put each cue's one goto event at its time: moved when the track has one, added when it has none. */
+/**
+ * The edits that put each cue's one event (go or goto with that cue) at its time: moved, with the action it has, when the
+ * track has one; added when it has none, as go or goto, whichever fits there.
+ */
 export async function gotoEdits(bridge: Gma3Bridge, timecode: number, sequence: number, cues: Array<{ cue: string; at: number }>, t: number): Promise<{ edits: Array<Record<string, unknown>> } | { error: string }> {
   const b = await readTimecode(bridge, timecode, t);
   if (!b) return { error: `Timecode ${timecode} does not exist` };
   if (b.readErrors || b.truncated) return { error: `Timecode ${timecode} could not be read completely` };
   const many: string[] = [];
   const edits = cues.map(({ cue, at }) => {
-    const n = b.events.filter((e) => actionOf(e.token ?? e.name, e.status) === "goto" && eventCue(e) === Number(cue) && e.cue?.sequence === sequence).length;
-    if (n > 1) many.push(cue);
-    return n ? { op: "move", action: "goto", cue, to: at } : { op: "add", action: "goto", cue, at };
+    const mine = b.events.filter((e) => callsCue(e) && eventCue(e) === Number(cue) && e.cue?.sequence === sequence);
+    if (mine.length > 1) many.push(cue);
+    return mine.length ? { op: "move", action: actionOf(mine[0].token ?? mine[0].name, mine[0].status), cue, to: at } : { op: "add", cue, at };
   });
-  return many.length ? { error: `Timecode ${timecode} has several goto events for cue ${many.join(", ")}; move them with gma3_edit_timecode` } : { edits };
+  return many.length ? { error: `Timecode ${timecode} has several events for cue ${many.join(", ")}; move them with gma3_edit_timecode` } : { edits };
 }
 
 const NEW = "add: the new event's";
@@ -474,15 +571,16 @@ export const editTimecodeSchema = () => ({
   edits: z.array(
     z.object({
       op: z.enum(OPS),
-      cue: z.union([z.number(), z.string()]).optional().describe(`Cue of a goto event; ${NEW} cue`),
+      cue: z.union([z.number(), z.string()]).optional().describe(`The cue a go or goto event names; ${NEW} cue`),
       at: timeSchema.optional().describe(`The event's time now; ${NEW} time`),
-      action: z.enum(Object.keys(ACTIONS) as [Action, ...Action[]]).optional(),
+      action: z.enum(ASKED_ACTIONS).optional().describe("add: leave it out for a cue (auto: go or goto, whichever fits)"),
       nth: z.number().optional().describe("Of several matching events the n-th, in time order"),
       from: timeSchema.optional(),
       until: timeSchema.optional(),
       to: timeSchema.optional().describe("move: the new time"),
       by: z.number().optional().describe("move: seconds, negative = earlier"),
       new_cue: z.union([z.number(), z.string()]).optional(),
+      new_action: z.enum(NEW_ACTIONS).optional().describe("change: go, goto, or auto (whichever fits each event)"),
       sequence: z.number().optional(),
       group: z.number().optional(),
       track: z.number().optional(),

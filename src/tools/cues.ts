@@ -561,7 +561,7 @@ interface GotoArgs extends TargetArgs {
 }
 
 const GOTO_NOTE =
-  "Goto is a playback mutation. The sequence's current cue is read back a frame after the command; the crossfade runs asynchronously and its completion is not verified.";
+  "Goto is a playback mutation. The sequence's current cue is read back a frame after the command; the crossfade runs asynchronously and its completion is not verified. Goto also sends every value that tracks into the cue again, so an effect that runs since an earlier cue starts over; `Go+` to the cue (gma3_playback) sends only what the cue stores.";
 
 /** SU-16: compare the sequence's state a frame after Goto with the cue that was asked for. */
 export function gotoVerification(cue: string, state: Awaited<ReturnType<typeof stateAfterFrame>>): Verification {
@@ -777,14 +777,14 @@ export const registerCueTools: RegisterTools = (server, ctx) => {
       title: "Delete one cue or several",
       description:
         "Delete exactly one explicit cue with `Delete Sequence n Cue c /NoConfirmation`. Ranges (Thru, +) are rejected. Checks the cue exists first and refuses (nothing sent) when it does not. " +
-        `Batch form: cues (a list, with sequence) deletes up to 100; every one must exist, else nothing is sent; stops at the first failure; with timecode their goto events in that timecode show are removed first (any number per cue). ` +
+        `Batch form: cues (a list, with sequence) deletes up to 100; every one must exist, else nothing is sent; stops at the first failure; with timecode their events in that timecode show are removed first (any number per cue). ` +
         `Verifies by reading existence back: matched when gone, mismatched when it still exists, unavailable when unreadable. Does not change the selection or the programmer. Never retried. ${LOCK_CAVEAT}`,
       inputSchema: {
         ...dataPoolShape,
         ...sequenceShape,
         cue: cueShape.cue.optional(),
         cues: z.array(z.union([z.number(), z.string()])).optional().describe("Several cues instead of cue."),
-        timecode: z.number().optional().describe("With cues: also remove their goto events from this timecode show."),
+        timecode: z.number().optional().describe("With cues: also remove their events from this timecode show."),
         detail: z.boolean().optional(),
         ...verifyShape,
       },

@@ -23,7 +23,7 @@ async function setup() {
     ["2.5", { name: "Drop", lines: [{ group: 32, preset: "6.1" }] }],
     ["3", { name: "End", lines: [] }],
   ]);
-  const st = { cues, secondTrack: false, events: [["1", 0], ["2.5", 4], ["2.5", 6], ["3", 8]] as Array<[string, number]>, commands: [] as string[], playing: false as unknown, cooks: true, ignoreRemove: false, refuse: undefined as RegExp | undefined, failCue: "" };
+  const st = { cues, secondTrack: false, events: [["1", 0], ["2.5", 4], ["2.5", 6, "Go+"], ["3", 8, "Go+"]] as Array<[string, number, string?]>, commands: [] as string[], playing: false as unknown, cooks: true, ignoreRemove: false, refuse: undefined as RegExp | undefined, failCue: "" };
   const cooked = new Map<string, string[]>();
   const cook = (c: string) => cooked.set(c, cues.get(c)!.lines.map((l) => l.preset));
   for (const c of cues.keys()) cook(c);
@@ -77,7 +77,7 @@ async function setup() {
     const place = { group: 1, track: 1, range: 1 };
     return { no: 7, settings: { Name: "Song", RawDuration: 100 * 16777216, Lock: "" }, ...(st.playing === undefined ? {} : { playing: st.playing }), groups: [{ group: 1 }], truncated: false, eventCount: st.events.length,
       tracks: (st.secondTrack ? [1, 2] : [1]).map((track) => ({ group: 1, track, name: `T${track}`, target: { class: "Sequence", no: 5, addr: "seq.5" } })), ranges: (st.secondTrack ? [1, 2] : [1]).map((track) => ({ ...place, track, rawStart: 0, offset: "0.00", speedFactor: "1.0" })), subtracks: [{ ...place, subtrack: 1, class: "CmdSubTrack", count: st.events.length }],
-      events: st.events.map(([cue, s], i) => ({ ...place, subtrack: 1, index: i + 1, raw: s * 16777216, token: "Goto", name: "Goto", cue: { sequence: 5, no: Math.round(Number(cue) * 1000), addr: `cue.${cue}` } })) };
+      events: st.events.map(([cue, s, token = "Goto"], i) => ({ ...place, subtrack: 1, index: i + 1, raw: s * 16777216, token, name: token, cue: { sequence: 5, no: Math.round(Number(cue) * 1000), addr: `cue.${cue}` } })) };
   });
   h.fake.on("timecode.edit", (a) => {
     if (a.check) return { checked: true };
@@ -147,7 +147,7 @@ test("delete several cues: a sequence on two tracks of the timecode show", async
     st.secondTrack = true;
     const { isError, text } = await del({ cues: ["2.5"], timecode: 7 });
     assert.equal(isError, false, text);
-    assert.deepEqual(st.events, [["1", 0], ["3", 8]]);
+    assert.deepEqual(st.events, [["1", 0], ["3", 8, "Go+"]]);
   } finally { await h.close(); }
 });
 
@@ -174,7 +174,7 @@ test("delete several cues: the timecode events first, every one of a cue; a miss
     assert.equal(isError, false, text);
     assert.deepEqual([...st.cues.keys()], ["1", "2"]);
     assert.deepEqual(st.events, [["1", 0]]);
-    assert.match(result.summary, /2 cue\(s\) deleted: 2\.5 "Drop", 3 "End"; 3 goto event\(s\) removed/);
+    assert.match(result.summary, /2 cue\(s\) deleted: 2\.5 "Drop", 3 "End"; 3 cue event\(s\) removed/);
     assert.equal((await del({ cue: 2 })).isError, false, "the single form still works");
     assert.equal((await del({ cue: 1, cues: [1] })).isError, true);
     assert.equal((await del({})).isError, true);

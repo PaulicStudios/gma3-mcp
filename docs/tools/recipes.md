@@ -113,7 +113,8 @@ the same, as presets they are preset 20 and preset 2. A string with quotes insid
 
 Per cue it also takes `fade`, `delay`, `out_fade`, `out_delay`, `snap_delay`, `transition` (part 0) and `at`, the time of the cue in
 the timecode show named by the call's `timecode` (with `fps` for a frame count). The lines are written first; then the times go
-through `gma3_edit_cues` and the goto events through `gma3_edit_timecode` (the cue's one event is moved, or a new one is added),
+through `gma3_edit_cues` and the timecode events through `gma3_edit_timecode` (the cue's one event is moved and keeps its action, or a new one is added as go or
+goto, whichever fits: see [timecode](timecode.md#the-things-to-know-first)),
 each with its own checks and read-back. The timecode show is checked before anything is sent, and neither step runs when the
 lines did not arrive.
 

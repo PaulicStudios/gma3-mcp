@@ -907,7 +907,7 @@ interface RecipeCueSpec {
   lines: RecipeLineSpec[];
   /** The cue's fade, delay, ... and transition as given, for gma3_edit_cues' own check and write. */
   times?: Record<string, unknown>;
-  /** The time of the cue's goto event in the call's timecode show, in seconds. */
+  /** The time of the cue's event in the call's timecode show, in seconds. */
   at?: number;
 }
 
@@ -1106,7 +1106,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
   const cues = parseRecipeCues(v, sequence, raw.cues, fps);
   const timed = cues.filter((c) => c.at !== undefined);
   const withTimes = cues.filter((c) => c.times);
-  if (timed.length && raw.timecode === undefined) v.fail("at is the time of the cue's goto event: give timecode, the number of the timecode show");
+  if (timed.length && raw.timecode === undefined) v.fail("at is the time of the cue's event: give timecode, the number of the timecode show");
   if (raw.timecode !== undefined && !timed.length) v.fail("timecode goes with cues that have at");
   const cook = raw.cook === undefined ? undefined : v.check(() => oneOf("cook", raw.cook, Object.keys(COOK_OPTION) as CookMode[]));
   for (const k of ["replace_uncooked", "verify_cook", "preview", "stop_on_failure", "detail", "create_missing"]) if (raw[k] !== undefined && typeof raw[k] !== "boolean") v.fail(`${k} must be true or false`);
@@ -1209,7 +1209,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
     ]);
     if (inspect.outcome !== "succeeded") return buildResult({ operation: op, target, steps: inspect.steps, warnings, summary: `${op} was not performed; nothing was sent: ${inspect.steps.find((s) => s.status !== "succeeded")?.error ?? "inspection failed"}` });
 
-    // 1c. The goto events: planned and checked like the real edit, before anything is sent.
+    // 1c. The cue events: planned and checked like the real edit, before anything is sent.
     let events: Array<Record<string, unknown>> = [];
     if (timecode !== undefined && timed.length) {
       const checked = await runSteps([
@@ -1385,7 +1385,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
         target,
         steps: inspect.steps,
         warnings,
-        summary: `Preview only; nothing was sent. ${cues.length} cue part(s), ${lineCount} line(s) to ${mode === "replace" ? "write in place of the existing ones" : "append"}, ${requests} request(s)${toCreate.length ? `; ${toCreate.length} new cue(s) would be created first (${toCreate.join(", ")})` : ""}${alreadyDone.size ? `; ${alreadyDone.size} cue part(s) already read as asked and would not be written again` : ""}${cook ? `, then a ${cook} cook of each cue part` : ""}${withTimes.length ? `; then the times of ${withTimes.length} cue(s)` : ""}${events.length ? `; then ${events.length} goto event(s) in Timecode ${timecode} (${events.filter((e) => e.op === "add").length} new)` : ""}.`,
+        summary: `Preview only; nothing was sent. ${cues.length} cue part(s), ${lineCount} line(s) to ${mode === "replace" ? "write in place of the existing ones" : "append"}, ${requests} request(s)${toCreate.length ? `; ${toCreate.length} new cue(s) would be created first (${toCreate.join(", ")})` : ""}${alreadyDone.size ? `; ${alreadyDone.size} cue part(s) already read as asked and would not be written again` : ""}${cook ? `, then a ${cook} cook of each cue part` : ""}${withTimes.length ? `; then the times of ${withTimes.length} cue(s)` : ""}${events.length ? `; then ${events.length} cue event(s) in Timecode ${timecode} (${events.filter((e) => e.op === "add").length} new)` : ""}.`,
         extra: {
           preview: true,
           ...(toCreate.length ? { creates: toCreate } : {}),
@@ -1537,7 +1537,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
         }
       }
     }
-    // 5. The cues' times, then their goto events: each with its own tool's checks and read-back, only on cues that
+    // 5. The cues' times, then their events: each with its own tool's checks and read-back, only on cues that
     // were written, and nothing after a request without a reply.
     const after: Array<{ what: string; result: OperationResult }> = [];
     const allDone = lines.every((l) => l.outcome === "succeeded" && l.verification === "matched");
@@ -1553,7 +1553,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
       else if (r.verification.status === "mismatched") stop = `${name} did not read back as written`;
     };
     if (withTimes.length) await follow("cue_times", "gma3_edit_cues", "the cues' times", (held) => editCues(held, { sequence, edits: withTimes.map((c) => ({ cue: c.target.cue, ...c.times })) }));
-    if (events.length) await follow("goto_events", "gma3_edit_timecode", `the goto events in Timecode ${timecode}`, (held) => editTimecode(held, { timecode, sequence, edits: events }));
+    if (events.length) await follow("goto_events", "gma3_edit_timecode", `the cue events in Timecode ${timecode}`, (held) => editTimecode(held, { timecode, sequence, edits: events }));
     const result: OperationResult = { ...batch, operation: op, target, ...(toCreate.length ? { createdCues: toCreate } : {}), steps: [...inspect.steps, ...batch.steps, ...cookSteps, ...followSteps], ...(warnings.length || batch.warnings?.length || cookWarnings.length || after.some((a) => a.result.warnings?.length) ? { warnings: [...new Set([...warnings, ...(batch.warnings ?? []), ...cookWarnings, ...after.flatMap((a) => a.result.warnings ?? [])])] } : {}) };
     // The cue parts were written: a cook that did not succeed leaves the call partial.
     if (cookSteps.some((s) => s.name !== "cook" && s.status !== "succeeded") && result.outcome === "succeeded") result.outcome = "partial";
@@ -1569,7 +1569,15 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
       if (o.status === "matched") result.verification = { ...result.verification, checked: `${result.verification.checked ?? "each cue part's read-back"}; ${a.what}` };
       else if (o.status === "mismatched" || result.verification.status === "matched") result.verification = { status: result.verification.status === "mismatched" ? "mismatched" : o.status, checked: `${result.verification.checked ?? "each cue part's read-back"}; ${a.what}`, detail: [result.verification.detail, `${a.what}: ${o.detail ?? o.status}`].filter(Boolean).join("; ") };
     }
-    const followNote = followSteps.map((s) => (s.name === "cue_times" ? ` Times of ${withTimes.length} cue(s)` : ` ${events.length} goto event(s) in Timecode ${timecode} (${events.filter((e) => e.op === "add").length} new)`) + (s.status === "succeeded" ? " set." : ` ${s.status}: ${s.error?.replace(/^not attempted: /, "")}.`)).join("");
+    // New events: go or goto, as the edit chose.
+    const newEvents = () => {
+      const rows = after.find((x) => x.result.operation === "edit_timecode")?.result.edits;
+      const made = Array.isArray(rows) ? (rows as Array<Record<string, unknown>>).filter((r) => r.op === "add") : [];
+      const of = (x: string) => made.filter((r) => r.action === x).map((r) => r.cue);
+      const said = ["go", "goto"].filter((x) => of(x).length).map((x) => `${x} cue ${of(x).join(", ")}`).join("; ");
+      return `${events.filter((e) => e.op === "add").length} new${said ? `: ${said}` : ""}`;
+    };
+    const followNote = followSteps.map((s) => (s.name === "cue_times" ? ` Times of ${withTimes.length} cue(s)` : ` ${events.length} cue event(s) in Timecode ${timecode} (${newEvents()})`) + (s.status === "succeeded" ? " set." : ` ${s.status}: ${s.error?.replace(/^not attempted: /, "")}.`)).join("");
     const cookNote = !cook
       ? ""
       : cookSteps[0]?.name === "cook"
@@ -1688,7 +1696,7 @@ export const registerRecipeTools: RegisterTools = (server, ctx) => {
         "mode is required: replace deletes every line of the part first (refused while the part holds phaser lines), append adds after the existing ones. The cues must exist, unless create_missing: true creates the missing ones (empty, in one Store, the sequence too; refused while the programmer holds values, because Store would put them into the cues; parts above 0 are not created); name is the cue's name (Part 0), note its Note. " +
         "Once for the whole call, before anything is sent: every cue part is read and every group, preset and MAtricks a line names must be in the show. Each line is written as gma3_edit_recipe adds one (Assign Group, Preset and MAtricks At the line, set for the other fields and the per-line MAtricks columns), and every reply is checked. " +
         "Batch form: each cue part is an item: its steps stop at its first failure, the parts already written stay (nothing is undone or retried), an unknown outcome stops the rest, and its read-back is compact: the line count, then only mismatches (every field written, earlier lines unchanged on append, name, note). " +
-        "Once every part is written, a cue's fade, delay, ... and transition are set (as gma3_edit_cues does) and, with timecode, its goto event is put at `at` in that timecode show (moved when the track of this sequence has one for the cue, added when not; as gma3_edit_timecode does, checked before anything is sent): no further call is needed for a new cue. " +
+        "Once every part is written, a cue's fade, delay, ... and transition are set (as gma3_edit_cues does) and, with timecode, its event is put at `at` in that timecode show (moved, with its action, when the track of this sequence has one for the cue; added when not, as go when the cue directly before was called last, so that running effects run on, otherwise as goto; as gma3_edit_timecode does, checked before anything is sent): no further call is needed for a new cue. " +
         "The console cooks each written line by itself (merge low priority). cook: a gma3_cook_recipes mode cooks every part afterwards, only when every part was written and matched (replace_uncooked and verify_cook as in gma3_cook_recipes). preview: true checks and returns the plan (detail: true every request). Phaser recipe lines are not written. Needs bridge 0.24.0.",
       inputSchema: {
         sequence: z.number(),
@@ -1707,14 +1715,14 @@ export const registerRecipeTools: RegisterTools = (server, ctx) => {
                 out_delay: z.number().optional(),
                 snap_delay: z.number().optional(),
                 transition: z.string().optional().describe("Path of the fade: Linear, Slow, Fast, SCurve, Swing, ..."),
-                at: timeSchema.optional().describe("With timecode: when the cue's goto event runs."),
+                at: timeSchema.optional().describe("With timecode: when the cue's event runs."),
                 lines: z.array(lineSchema),
               })
               .passthrough(),
           )
           .describe("Cue parts and their lines, in order."),
         cook: z.enum(["merge_low_priority", "merge", "overwrite", "remove"]).optional().describe("Cook every written part with this gma3_cook_recipes mode afterwards."),
-        timecode: z.number().optional().describe("The timecode show that gets the goto events of cues with at."),
+        timecode: z.number().optional().describe("The timecode show that gets the events of cues with at."),
         fps: z.number().optional().describe("Only for at values with frames."),
         create_missing: z.boolean().optional().describe("Create cues that do not exist yet (default false: refused). Needs an empty programmer."),
         replace_uncooked: z.boolean().optional().describe("With cook merge/overwrite: allow replacing or deleting uncooked values (default false: that part's cook is refused)."),

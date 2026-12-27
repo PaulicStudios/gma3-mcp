@@ -37,6 +37,18 @@ Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
   - Events at the same time run in storage order.
   - The build stores each track's events sorted by time, keeping the order you gave for events at the same time.
   - Events of different tracks at the same time are reported in `warnings`: their mutual order is not defined.
+- **Go or Goto for a cue event.** Both can name the cue.
+  - **Goto** also asserts: it sends every value that tracks into the cue again. An effect that runs since an earlier cue
+    (a circle through several cues) starts over and jumps.
+  - **Go** (`Go+` with the cue as destination) sends only what the cue stores, so running effects run on. After an off, a
+    jump or skipped cues the values of the cues in between are missing.
+  - So give a cue event only `at` and `cue`: `action: "auto"`, the default for an event with a cue, takes go where the cue
+    directly before it in the sequence was called last on that track, and goto everywhere else, the first event included.
+    When the sequence's cues cannot be listed, the build takes goto and says so.
+  - An explicit `go` or `goto` that does not fit is stored as asked, with a warning.
+  - `go` without a cue is the next cue, wherever the sequence is: started in the middle, the show can be off by cues.
+  - Starting a show in the middle relies on its setting Assert Previous Events (on by default; the tools warn when it is off).
+    That a start among go events shows the whole look is in the manual, and not yet verified on a console by these tools.
 - **Source, recording, playback and reception are distinct:**
   - `settings.tc_slot` **configures** the time source: `"internal"` or a timecode slot 1–16. It does not start
     anything.
@@ -93,9 +105,10 @@ so a missing one counts as normal speed.
 
   | `action` | Token |
   | --- | --- |
-  | `go` | Go+ |
+  | `go` (`cue` optional) | Go+, to that cue; without one the next cue |
   | `go_back` | Go- |
   | `goto` (needs `cue`) | Goto + cue |
+  | `auto`, or left out with a `cue` | Go+ or Goto to that cue, whichever fits |
   | `on`, `off`, `toggle`, `top`, `pause`, `kill` | the same |
   | `flash_press` / `flash_release` | Flash On / Off |
   | `temp_press` / `temp_release` | Temp On / Off |
@@ -132,21 +145,26 @@ rebuilt, so other events, tracks, the sound and the settings are never touched.
 | --- | --- |
 | `move` | which event(s), and `to` (a time, one event) or `by` (seconds, negative = earlier) |
 | `remove` | which event(s) |
-| `change` | which event(s) with a cue, and `new_cue` |
-| `add` | `at`, `action`, `cue` for goto, as in `gma3_build_timecode` |
+| `change` | which event(s) with a cue, and `new_cue` and / or `new_action` (`go`, `goto`, `auto`) |
+| `add` | `at` and `cue` (go or goto is chosen), or `at` and `action`, as in `gma3_build_timecode` |
 
-- **Which event:** `cue` (of a goto event), `at` (its time now, within 5 ms, or half a frame with `fps`) and / or `action`.
+- **Which event:** `cue` (of a go or goto event), `at` (its time now, within 5 ms, or half a frame with `fps`) and / or `action`.
   Exactly one event must match (`nth` picks one of several, in time order); otherwise the call is refused and names the
   matches or the nearest events. `from` / `until`
   mean every event in that range, both ends included: `{op: "move", from: 90, by: 0.25}` moves the rest of a song.
 - All edits refer to the show as it is before the call. One event can be moved and changed in one call, not named twice for the
   same thing. At most 500 edits and 2000 events per call.
 - `sequence` (or `group` and `track`), for the call or per edit, is needed only when the show has several sequence tracks.
-- An event's action is changed by removing it and adding a new one.
+- `new_action` switches an event between go and goto and keeps its time, cue and settings (the event's `Token` is set by its
+  address, after a look that it still is the event that was read). With `from` / `until` it is for the events that name a cue;
+  the others stay. `{op: "change", from: 0, until: 600, new_action: "auto"}` corrects a whole show; the result lists the cues
+  that are go and goto. Any other action is changed by removing the event and adding a new one.
+- A moved event keeps its action. When the edits leave a go event whose cue no longer follows the one called before it, a
+  warning names it.
 - Refused before anything is sent: a playing or locked show, one that was not read completely, missing cues, presses and
   releases that no longer pair up (`allow_unpaired: true`), an older bridge. The bridge checks every event against what was
   read; a show that changed in between is refused.
-- Order: changes, new events, removals, at most 100 events per request. A length longer than the last event (a song's) is
+- Order: changes, actions, new events, removals, at most 100 events per request. A length longer than the last event (a song's) is
   written again only when the console let it follow the events, after a failed step too. Event times count from the start of
   their time range; when a range with events has its own start, offset or speed, the length is left to the console and a
   warning says so.
@@ -174,8 +192,8 @@ in one call on a show of 23 events with a sound track, forth and back, with the 
 - The tool samples the cursor, the show's playback state, and every target sequence's current cue and playback state,
   every `interval_ms` (40) for `observe_seconds` (5 for play). A play stops observing when the show stops.
 - For `play`, each crossed event gets an `expected` state where it is predictable:
-  - `goto` → that cue, running;
-  - `go` → the next cue, or the first when the sequence was off;
+  - `goto`, and `go` with a cue → that cue, running;
+  - `go` without one → the next cue, or the first when the sequence was off;
   - `off` → off;
   - a press → running.
 

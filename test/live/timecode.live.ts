@@ -153,6 +153,16 @@ liveTest(`SB-08: a timed cue show built, read back and played (Timecode ${TC}, S
   ok(await transport("play", { observe_seconds: 4.5 }), "play after the edits");
   ok(await transport("stop"), "stop after the edits");
 
+  // Go and Goto: chosen for a new event, switched on an existing one, and what a start in the middle shows.
+  const auto = await call("gma3_edit_timecode", { timecode: TC, sequence: CUES, edits: [{ op: "change", from: 0, until: 60, new_action: "auto" }] });
+  ok(auto, "edit: go or goto chosen for the show's cue events");
+  t.diagnostic(`auto: ${JSON.stringify(auto.result.edits)}`);
+  const setGo = await call("gma3_edit_timecode", { timecode: TC, sequence: CUES, edits: [{ op: "change", action: "goto", new_action: "go" }] });
+  ok(setGo, "edit: goto to go, cue and time kept");
+  ok(await transport("rewind"), "rewind before the go events");
+  ok(await transport("play", { observe_seconds: 4.5 }), "play with a go event that names its cue");
+  ok(await transport("stop"), "stop after the go events");
+
   // 4. A deleted target; replace mode.
   await run(`Off Sequence ${FLASH}`, `Delete Sequence ${FLASH} /NoConfirmation`);
   const orphan = (await call("gma3_timecodes", { timecode: TC })).result;

@@ -32,7 +32,8 @@ Executors are addressed by page: "Page 1.201" or "Executor 201" (current page). 
 ## Playback
 - Go+ Sequence 1 / Go- / Pause / Off / On / Top / Flash / Toggle / Select / Load Sequence 1 Cue 5
 - Go+ Executor 201 / Off Page 1.201 / Off Sequence Thru (all)
-- Goto Cue 5                   jump the selected sequence to cue 5 (shortcut for Go+ Cue 5)
+- Goto Cue 5                   jump the selected sequence to cue 5 and send all values that track into it again (running effects start over)
+- Go+ Cue 5                    trigger cue 5 with only what it stores (running effects run on)
 - FaderMaster Sequence 1 At 50 Fade 2 / FaderMaster Page 1.201 At 100
 - Master 2.1 At 80 (grand master = Master 2.1; speed masters 3.x; playback masters 2.x)
 - Select Sequence 1            make it the selected sequence (shown in the Sequence Sheet)
