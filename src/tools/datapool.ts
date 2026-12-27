@@ -105,6 +105,17 @@ export function scopedBridge(bridge: Gma3Bridge, dataPool: number | undefined): 
     const a: Record<string, unknown> = { ...args };
     if (typeof a.ref === "string") a.ref = await scopeRef(a.ref, timeoutMs);
     if (op === "cmd" && typeof a.command === "string") a.command = scopeText(a.command, dataPool, true);
+    // Every step of a batch as if it were sent alone (requestmany.ts).
+    if (op === "batch" && Array.isArray(a.steps)) {
+      const steps: unknown[] = [];
+      for (const s of a.steps as Array<{ op: string; args: Record<string, unknown> }>) {
+        const sa = { ...s.args };
+        if (typeof sa.ref === "string") sa.ref = await scopeRef(sa.ref, timeoutMs);
+        if (s.op === "cmd" && typeof sa.command === "string") sa.command = scopeText(sa.command, dataPool, true);
+        steps.push({ ...s, args: sa });
+      }
+      a.steps = steps;
+    }
     if (op === "preset.context" && a.pool !== undefined) return presetContext(base, dataPool, a, timeoutMs) as Promise<T>;
     return base.request<T>(op, a, timeoutMs);
   } as Gma3Bridge["request"];

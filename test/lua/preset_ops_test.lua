@@ -136,7 +136,7 @@ local function request(op, args)
 end
 
 local r = request("ping")
-check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.62.0", J(r))
+check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.63.0", J(r))
 
 r = request("preset.read", { ref = "Preset 23.3" })
 local res = r.ok and r.result or {}
@@ -166,6 +166,44 @@ check("preset.read: a cue part is read like a preset, rows say what was cooked",
 check("preset.read: a preset's rows are not cooked unless the channel says so", row("401", "ColorRGB_R").cooked == false, J(rows))
 r = request("preset.read", { ref = "Sequence 1" })
 check("preset.read: a non-preset is refused", r.ok == false and r.code == "not-preset", J(r))
+
+-- cue.values (0.63.0)
+local function cuePart(no, data, props) local p = H({ name = "Part " .. no, class = "Part", no = no, props = {} }); for k, v in pairs(props or {}) do registry[p].props[k:lower()] = v end; registry[p].props.part = no; presetData[p] = data; return p end
+local function cueOf(no, name, parts, props) local c = H({ name = name, class = "Cue", no = no, children = parts, props = props or {} }); registry[c].props.no = no * 1000; return c end
+local broken = cuePart(1, nil, { OwnDataPresent = "Yes" })
+registry[seq].children = {
+  H({ name = "OffCue", class = "Cue", props = {} }), cueOf(0, "CueZero", {}),
+  cueOf(1, "One", { cuePart(0, presetData[part], { OwnDataPresent = "Yes" }) }),
+  cueOf(2.5, "Two", { cuePart(0, embeddedData, { OwnDataPresent = "Yes", TrackingDistance = "2" }), broken }, { Release = "Yes" }),
+  cueOf(3, "Empty", { cuePart(0, nil, { OwnDataPresent = "No" }) }),
+}
+registry[seq].props.tracking = "Yes"
+r = request("cue.values", { sequence = 1, fixtures = { "501", 401 }, budgetMs = 1000 })
+local cv = r.ok and r.result.cues or {}
+check("cue.values: every numbered cue, the chosen fixtures and their cells only", r.ok and #cv == 3 and cv[1].no == 1000 and cv[2].no == 2500 and cv[2].release == "Yes" and #cv[1].parts[1].rows == 2 and #cv[2].parts[1].rows == 3 and r.result.next == nil and r.result.tracking == "Yes", J(r))
+local cellRow = cv[2] and cv[2].parts[1].rows[3]
+check("cue.values: a slim row has value, layers and preset, no type", cellRow and cellRow.fixture == "501.2" and cellRow.stepCount == 2 and cellRow.steps[2].integrated.no == 902 and cellRow.steps[2].integrated.addr == nil and cellRow.fixtureType == nil and cv[2].parts[1].rows[1].absPreset.pool == 4, J(cv[2]))
+check("cue.values: global values are flagged, also of fixtures not asked for; distance and unread parts named", cv[2].parts[1].wide == true and cv[1].parts[1].wide == nil and cv[2].parts[1].trackingDistance == "2" and cv[2].parts[2].unread ~= nil and cv[3].parts[1].ownData == false and cv[3].parts[1].unread == nil, J(cv))
+do
+  -- Cue 1 and cue 2.5 store 401 ColorRGB_R and Dimmer: with only cue 3 listed the values of cue 1 are not needed.
+  local n = function(listed) local x = request("cue.values", { sequence = 1, budgetMs = 1000, listed = listed }).result.cues; return #x[1].parts[1].rows, #x[2].parts[1].rows end
+  local a, b = n({ 3000 })
+  local c, d = n({ 1000, 3000 })
+  check("cue.values: listed leaves out what is stored again before the next listed cue", a == 0 and b == 4 and c == 2 and d == 4, a .. "," .. b .. "," .. c .. "," .. d)
+end
+do
+  local sock = require("socket")
+  local real, t = sock.gettime, 0
+  sock.gettime = function() t = t + 1; return t end
+  local seen, from, rounds = {}, nil, 0
+  repeat
+    r = request("cue.values", { sequence = 1, resume = from, to = 2500, budgetMs = 1 })
+    for _, c in ipairs(r.result.cues) do seen[#seen + 1] = c.no end
+    from = r.result.next; rounds = rounds + 1
+  until not from or rounds > 20
+  sock.gettime = real
+  check("cue.values: a used up budget says where to go on; to is the last cue", table.concat(seen, ",") == "1000,2500" and rounds > 1, table.concat(seen, ",") .. " in " .. rounds)
+end
 
 r = request("preset.context", { pool = 4 })
 check("preset.context: store preferences and the pool's defaults", r.ok and r.result.preferencesReadable == true and r.result.preferences.StoreMode == "Ask" and r.result.preferences.StoreEmbedded == "No" and r.result.pool.exists == true and r.result.pool.presetMode == "Universal" and r.result.pool.name == "Color", J(r))

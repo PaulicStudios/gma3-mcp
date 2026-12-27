@@ -19,6 +19,7 @@
 | `GMA3_NET_OUTPUT_IDLE_MS` | `60000` | The listener closes after this long with no call |
 | `GMA3_CHANGE_LOG` | `~/.gma3-mcp/changes.jsonl` | Where `gma3_change_log` keeps the writes of this server; `0`: nowhere |
 | `GMA3_FULL_ANSWERS` | off | `1`: every answer and every tool description in full, as before the short forms ([below](#short-answers-and-descriptions)) |
+| `GMA3_BATCH` | on | `off`: every small request is sent on its own, never several in one `batch` (bridge 0.63.0) |
 | `GMA3_AFTER_SAVE_HOOK` | *(none)* | Program started after every verified `gma3_save_show`, with the saved show's name (for example to commit show files to git); see [show.md](tools/show.md) |
 | `GMA3_BACKUP_DIR` | `backups` in the console's shows folder | Folder for the copies `gma3_save_show` makes with `backup`; see [show.md](tools/show.md#backup-copy) |
 | `GMA3_UNDO_GROUPS` / `GMA3_UNDO_EXCLUDE` | off / *(none)* | `1` makes each tool call's commands one console undo group, so one Oops reverts them (bridge 0.55.0). Only commands sent through the bridge's `cmd` op join; property writes, CmdIndirect sends and Lua do not, and `gma3_load_show`, `gma3_save_show` and `gma3_patch_*` are never grouped. While a call runs, an operator's Oops answers "Not possible at the moment". `GMA3_UNDO_EXCLUDE`: more tool names (or `prefix*`) to leave out. `gma3_undo` (bridge 0.56.0) undoes the latest groups after checking they are the console's latest undo steps |
@@ -559,6 +560,14 @@ Both stop at 10000 items (`truncated: true`). Tools: [tools/groups.md](tools/gro
 
 Two read-only ops (not guarded, usable with Lua disabled):
 
+* `batch {steps: [{op, args, expect?}], stopOnError?, budgetMs?}` (0.63.0): up to 200 `cmd`, `set`, `objects` and `children` requests in order
+  within one console frame, each admitted (`[busy]`) and answered as if sent alone: `{replies: [{ok, result | error, code, detail}]}`. It ends early when
+  `budgetMs` (default 100) is used up and, unless `stopOnError: false`, after the first step that did not go through: an error, a command not
+  answered with OK, a `set` that does not read back as `expect`. Steps without a reply in the list were not run.
+* `cue.values {ref: "Sequence N", sequence: N, to?, fixtures?, listed?, resume?, budgetMs?}` (0.63.0, read-only): what cues store, for a state with
+  tracking counted in: `{tracking, total, cues: [{no, name, release, break, parts: [{part, ownData, trackingDistance, wide, rows, unread}]}], next?}`.
+  Cue numbers are times 1000. With `listed` a value that a later cue of the same answer stores again before the next listed cue is left out.
+  `next` is the `resume` of the next request.
 * `preset.read {ref, typesFor?}` (a preset, e.g. `"Preset 4.12"`, or its numeric address): `{ref, addr, addrNative,
   no, name, pool: {no, name}, presetMode, storedData, featureGroup, lock, maxDepth, hasMAtricks, magic, inputFilter,
   referencedBy, dependencies, dependenciesReadable, rows, count, truncated, types?}`. Each row comes from

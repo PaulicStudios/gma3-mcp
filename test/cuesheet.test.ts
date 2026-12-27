@@ -111,6 +111,40 @@ test("state follows tracking, a Release and an unreadable cue", async () => {
   }
 });
 
+test("state from cue.values: many cues per request, the same answer as from the whole cues", async () => {
+  const s = await setup();
+  try {
+    const args = { sequence: 5, state: [101, 201] };
+    const whole = (await s.sheet(args)).result;
+    const all = (await s.sheet({ sequence: 5, state: "all" })).result;
+    s.h.fake.requests.length = 0;
+    s.h.fake.on("cue.values", (a) => {
+      const list = [...s.cues].filter(([no]) => no * 1000 <= Number(a.to));
+      const at = Number(a.resume ?? 1);
+      const want = a.fixtures as string[] | undefined;
+      return {
+        tracking: "Yes",
+        cues: list.slice(at - 1, at + 1).map(([no, c]) => ({ no: no * 1000, name: c.name, release: c.props?.release ?? "No", break: "", parts: [{ part: 0, ownData: true, trackingDistance: c.distance ?? "", rows: (c.rows ?? []).filter((r) => !want || want.includes(String(r.fixture))) }] })),
+        ...(at + 2 <= list.length ? { next: at + 2 } : {}),
+      };
+    });
+    assert.deepEqual((await s.sheet(args)).result, whole);
+    assert.equal(s.h.fake.requests.filter((r) => r.op === "cue.values").length, 2);
+    assert.equal(s.h.fake.requests.some((r) => r.op === "preset.read"), false);
+    assert.deepEqual((await s.sheet({ sequence: 5, state: "all" })).result, all);
+    // Only the listed cue is read whole.
+    s.h.fake.requests.length = 0;
+    assert.equal((await s.sheet({ ...args, cues: [2] })).result.cues[0].state[201], "Dimmer ~Preset 1.1");
+    assert.equal(s.h.fake.requests.filter((r) => r.op === "cueContents").length, 1);
+    s.h.fake.on("cue.values", () => ({ tracking: "Yes", cues: [] }));
+    const lost = await s.sheet(args);
+    assert.equal(lost.isError, true);
+    assert.match(lost.text, /the values of cue 1, 2, 2\.5, 3 were not answered/);
+  } finally {
+    await s.h.close();
+  }
+});
+
 test("a snapshot finds exactly what changed", async () => {
   const s = await setup();
   try {

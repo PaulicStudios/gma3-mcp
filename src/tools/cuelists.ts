@@ -45,6 +45,8 @@ import {
   type Verification,
 } from "../results.js";
 import { Validator, ValidationError, attributeName, cueNumber, finiteNumber, fixtureSelection, noteText, objectName, objectNumber, oneOf, percent, timeSeconds } from "../validate.js";
+import { aheadTimeout, mapAhead } from "../ahead.js";
+import { runPlanned, type PlannedStep, type SmallRequest } from "../requestmany.js";
 import { cueRef, exists } from "./common.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { ON_NAME_TAKEN, checkPoolName, nameOrSuffixed, recordLeftName, type NamePool, type OnNameTaken, type PoolNameCache } from "./poolnames.js";
@@ -441,9 +443,9 @@ function sequenceNameStep(bridge: Gma3Bridge, sequence: number, name: string, al
   };
 }
 
-function setStep(bridge: Gma3Bridge, name: string, ref: string, property: string, value: string | number, t: number): { name: string; run: StepFn } {
+function setStep(bridge: Gma3Bridge, name: string, ref: string, property: string, value: string | number, t: number): { name: string; request: SmallRequest; run: (b?: Gma3Bridge) => Promise<StepResult> } {
   const args = { ref, property, value: typeof value === "number" ? String(value) : value };
-  return { name, run: () => requestStep(bridge, name, "set", args, (res) => ({ name, status: "succeeded", op: "set", detail: { ...args, result: res } }), t) };
+  return { name, request: { op: "set", args }, run: (b = bridge) => requestStep(b, name, "set", args, (res) => ({ name, status: "succeeded", op: "set", detail: { ...args, result: res } }), t) };
 }
 
 /** At most this many selection entries per programmer scan of a look whose groups were expanded (#144). */
@@ -1701,8 +1703,9 @@ export async function editCues(ctx: ToolContext, raw: Record<string, unknown>): 
               if (vc.status !== "succeeded") return failedRead("read_cues", vc.error ?? "the $variables could not be checked");
             }
             if (trig.trigger) {
-              for (const c of selected) {
-                const r = (await bridge.request("objects", { ref: cueRef(sequence, fmtNo(c.no)), fields: ["TrigType", "TrigTime"], limit: 1 }, t)) as { items?: Array<{ fields?: Record<string, unknown> }> };
+              const read = await mapAhead(selected, (c) => bridge.request("objects", { ref: cueRef(sequence, fmtNo(c.no)), fields: ["TrigType", "TrigTime"], limit: 1 }, aheadTimeout(t)));
+              for (const [i, c] of selected.entries()) {
+                const r = read[i] as { items?: Array<{ fields?: Record<string, unknown> }> };
                 const f = r.items?.[0]?.fields ?? {};
                 const type = String(f.TrigType ?? "");
                 const time = timeToSeconds(f.TrigTime);
@@ -1780,7 +1783,7 @@ export async function editCues(ctx: ToolContext, raw: Record<string, unknown>): 
         const pre = `cue ${no}: `;
         const part0 = cueRef(sequence, no, 0);
         const cueObj = cueRef(sequence, no);
-        const plan: Array<{ name: string; run: StepFn }> = [];
+        const plan: PlannedStep[] = [];
         const mine = own.get(selected[i].no);
         const cueName = mine?.name ?? names?.[i];
         const cueTiming = { ...timing, ...mine?.timing };
@@ -1793,7 +1796,7 @@ export async function editCues(ctx: ToolContext, raw: Record<string, unknown>): 
         if (cueTime !== undefined) plan.push(setStep(bridge, `${pre}trigger_time`, cueObj, "TrigTime", cueTime, t));
         const cueCommandText = mine?.command ?? commands?.[i] ?? command;
         if (cueCommandText !== undefined) plan.push(setStep(bridge, `${pre}command`, part0, "Command", cueCommandText, t));
-        const run = await runSteps(plan);
+        const run = await runPlanned(bridge, plan, t);
         steps.push(...run.steps);
         const bad = run.steps.find((s) => s.status !== "succeeded" && s.status !== "skipped");
         report.status = bad ? (bad.status === "unknown" ? "unknown" : "failed") : "stored";
@@ -1809,12 +1812,13 @@ export async function editCues(ctx: ToolContext, raw: Record<string, unknown>): 
         const timingExpected: Record<string, unknown> = { ...Object.fromEntries(Object.entries(cueTiming).map(([k, val]) => [TIMING_PROPS[k as TimingKey], val])), ...(cueTransition !== undefined ? { Transition: cueTransition } : {}), ...(cueCommandText !== undefined ? { Command: cueCommandText } : {}) };
         const checked = `cue ${no}: ${[...Object.keys(expected), ...Object.keys(timingExpected)].join(", ")}`;
         try {
-          const c = (await bridge.request("objects", { ref: cueObj, fields: ["Name", "TrigType", "TrigTime"], limit: 1 }, t)) as { items?: Array<{ fields?: Record<string, unknown> }> };
-          let actual: Record<string, unknown> | null = c.items?.[0]?.fields ?? null;
-          if (actual && Object.keys(timingExpected).length) {
-            const p = (await bridge.request("objects", { ref: part0, fields: Object.keys(timingExpected), limit: 1 }, t)) as { items?: Array<{ fields?: Record<string, unknown> }> };
-            actual = { ...actual, ...(p.items?.[0]?.fields ?? {}) };
-          }
+          type Got = { items?: Array<{ fields?: Record<string, unknown> }> } | null;
+          const [c, p] = (await Promise.all([
+            bridge.request("objects", { ref: cueObj, fields: ["Name", "TrigType", "TrigTime"], limit: 1 }, aheadTimeout(t)),
+            Object.keys(timingExpected).length ? bridge.request("objects", { ref: part0, fields: Object.keys(timingExpected), limit: 1 }, aheadTimeout(t)) : null,
+          ])) as [Got, Got];
+          let actual: Record<string, unknown> | null = c?.items?.[0]?.fields ?? null;
+          if (actual) actual = { ...actual, ...(p?.items?.[0]?.fields ?? {}) };
           report.name = actual && typeof actual.Name === "string" ? actual.Name : null;
           report.verification = actual ? compareFields(checked, { ...expected, ...timingExpected }, actual, { normalize: EDIT_NORMALIZERS }) : { status: "mismatched", checked, detail: `cue ${no} no longer exists` };
           readBack.push(asRead({ name: `${pre}read_back`, status: "succeeded", op: "objects", detail: { verification: report.verification.status } }));

@@ -157,7 +157,7 @@ local my_handle     = select(4, ...)
 local socket = require("socket")
 local json   = require("json")
 
-local VERSION      = "0.62.0"
+local VERSION      = "0.63.0"
 local DEFAULT_PORT = 9800
 -- Execution policy defaults for the "lua" op (see header). Changed per start with the
 -- "luatime=<ms>" / "luasteps=<n>" tokens, or at runtime with "lua on|off".
@@ -275,6 +275,9 @@ toJsonSafe = function(v, depth, seen)
   if t == "thread" then return "<thread>" end
   if t == "table" then
     if seen[v] then return "<cycle>" end
+    -- A part an op converted on its own (__jsonsafe, 0.63.0) is taken as it is: its depth counted from its own top.
+    local mt = getmetatable(v)
+    if type(mt) == "table" and rawget(mt, "__jsonsafe") then return v end
     if depth >= MAX_DEPTH then return "<table: max depth>" end
     seen[v] = true
     -- array-like?
@@ -8016,6 +8019,22 @@ local function objectRefInfo(h)
   return out
 end
 
+-- objectRefInfo for one read (0.63.0): hundreds of rows name the same few presets, each is looked up once. `slim` keeps
+-- what tells which preset it is. A handle without a readable identity is looked up every time.
+local function refReader(slim)
+  local known = {}
+  return function(h)
+    if not isHandle(h) then return nil end
+    local okK, key = pcall(HandleToStr, h)
+    if not okK or type(key) ~= "string" or key == "" then key = nil end
+    if key and known[key] then return known[key] end
+    local info = objectRefInfo(h)
+    if slim and info and info.valid then info = { valid = true, pool = info.pool, no = info.no } end
+    if key then known[key] = info end
+    return info
+  end
+end
+
 -- Fixture type of a (sub)fixture: a cell has none of its own, its fixture's applies.
 local function fixtureTypeOf(sf)
   local h = sf
@@ -8028,7 +8047,7 @@ local function fixtureTypeOf(sf)
   return nil
 end
 
-local function presetRow(fixtureKey, attr, ch, typeCache)
+local function presetRow(fixtureKey, attr, ch, typeCache, refInfo)
   local ui = tonumber(ch.ui_channel_index)
   local sfIndex
   if ui then
@@ -8053,7 +8072,7 @@ local function presetRow(fixtureKey, attr, ch, typeCache)
     cooked = (tonumber(ch.mask_cooked) or 0) ~= 0,
     hasAbsolute = flags.has_absolute == 1 or flags.has_absolute == true, hasRelative = flags.has_relative == 1 or flags.has_relative == true,
     fade = ch.fade, delay = ch.delay, speed = ch.speed, phase = ch.phase, measure = ch.measure, speedMaster = ch.speed_master, stepCount = #ch,
-    absPreset = objectRefInfo(ch.abs_preset), relPreset = objectRefInfo(ch.rel_preset),
+    absPreset = refInfo(ch.abs_preset), relPreset = refInfo(ch.rel_preset),
   }
   if #ch == 1 and type(ch[1]) == "table" then
     row.value = ch[1].absolute; row.valueRaw = ch[1].absolute_value; row.relative = ch[1].relative
@@ -8064,7 +8083,7 @@ local function presetRow(fixtureKey, attr, ch, typeCache)
     for i, st in ipairs(ch) do
       if type(st) == "table" then
         row.steps[#row.steps + 1] = { step = i, absolute = st.absolute, relative = st.relative, accel = st.accel, decel = st.decel, accelType = st.accel_type, decelType = st.decel_type,
-          trans = st.trans, width = st.width, integrated = objectRefInfo(st.integrated) }
+          trans = st.trans, width = st.width, integrated = refInfo(st.integrated) }
       end
     end
   end
@@ -8108,13 +8127,14 @@ ops["preset.read"] = function(args)
   local okP, data = callApi("GetPresetData", h, false, true)
   if not okP or type(data) ~= "table" then raise("[unreadable] GetPresetData of " .. tostring(args.ref) .. " failed: " .. (okP and ("it returned " .. type(data)) or tostring(data))) end
   local typeCache = {}
+  local refInfo = refReader(false)
   if type(data.by_fixtures) == "table" then
     out.byFixtures = true
     for fixtureKey, attrs in pairs(data.by_fixtures) do
       if type(attrs) == "table" then
         for attr, ch in pairs(attrs) do
           if #out.rows >= PRESET_MAX_ROWS then out.truncated = true; break end
-          if type(ch) == "table" then out.rows[#out.rows + 1] = presetRow(fixtureKey, attr, ch, typeCache) end
+          if type(ch) == "table" then out.rows[#out.rows + 1] = presetRow(fixtureKey, attr, ch, typeCache, refInfo) end
         end
       end
     end
@@ -8142,6 +8162,129 @@ ops["preset.read"] = function(args)
     end
   end
   emptyArray(out.rows); emptyArray(out.dependencies)
+  return out
+end
+
+-- cue.values (0.63.0): what chosen fixtures have stored in many cues, for a state with tracking counted in. One request
+-- goes on for budgetMs and says where to go on, so hundreds of cues need a few requests and hold no frame for long.
+-- args: { sequence, to? (No x 1000), fixtures? = ["101", ...] (their cells included; all without it), resume?, budgetMs?,
+--   listed? = [No x 1000, ...] }
+-- With listed, only the state in those cues counts: a value that a later cue of the same answer stores again before the
+-- next listed one is left out (most of a long list is). Without it every value is there.
+-- -> { cues = [{ no, name, release, break, parts = [{ part, ownData, trackingDistance, wide, rows, unread }], unread }], next? }
+-- `wide`: the part holds global or universal values. A row holds the value and its layers only, no type and no timing.
+local function slimRow(fixtureKey, attr, ch, refInfo)
+  local flags = type(ch.dict_flags) == "table" and ch.dict_flags or {}
+  local row = { fixture = tostring(fixtureKey), attribute = tostring(attr), stepCount = #ch,
+    hasAbsolute = flags.has_absolute == 1 or flags.has_absolute == true, hasRelative = flags.has_relative == 1 or flags.has_relative == true,
+    absPreset = refInfo(ch.abs_preset), relPreset = refInfo(ch.rel_preset) }
+  if #ch == 1 and type(ch[1]) == "table" then
+    row.value = ch[1].absolute; row.relative = ch[1].relative
+  elseif #ch > 1 then
+    row.steps = {}
+    for i, st in ipairs(ch) do
+      if type(st) == "table" then row.steps[#row.steps + 1] = { step = i, absolute = st.absolute, relative = st.relative, integrated = refInfo(st.integrated) } end
+    end
+    emptyArray(row.steps)
+  end
+  -- Converted here: this deep in the answer it would be cut at the depth limit.
+  return setmetatable(toJsonSafe(row), { __jsonsafe = true })
+end
+
+ops["cue.values"] = function(args)
+  local n = tonumber(args.sequence)
+  if not n or n < 1 or n ~= math.floor(n) then raise("[bad-args] args.sequence (a number) is required") end
+  local seq = resolve(args.ref or ("Sequence " .. math.floor(n)))
+  if safeCall(seq, "GetClass") ~= "Sequence" then raise("[bad-args] " .. tostring(args.ref) .. " is not a sequence") end
+  local to = tonumber(args.to)
+  local budget = math.max(1, math.min(tonumber(args.budgetMs) or 100, 1000)) / 1000
+  local want
+  if type(args.fixtures) == "table" then
+    want = {}
+    for _, f in ipairs(args.fixtures) do want[tostring(f)] = true end
+  end
+  local listed
+  if type(args.listed) == "table" then
+    listed = {}
+    for _, no in ipairs(args.listed) do listed[tostring(math.floor(tonumber(no) or -1))] = true end
+  end
+  local kids = safeCall(seq, "Children")
+  if type(kids) ~= "table" then raise("[unreadable] the cues of Sequence " .. n .. " could not be listed") end
+  local refInfo = refReader(true)
+  local out = { cues = {}, tracking = textProp(seq, "Tracking"), total = #kids }
+  local started = now()
+  local i = math.max(1, tonumber(args.resume) or 1)
+  local held = 0
+  while i <= #kids do
+    local c = kids[i]
+    local no = tonumber((getProp(c, "No")))
+    if no and no > 0 and safeCall(c, "GetClass") == "Cue" and (not to or no <= to) then
+      local cue = { no = no, name = safeProp(c, "name"), release = textProp(c, "Release"), ["break"] = textProp(c, "Break"), parts = {} }
+      local parts = safeCall(c, "Children")
+      if type(parts) ~= "table" then cue.unread = "its parts could not be listed"; parts = {} end
+      for _, p in ipairs(parts) do
+        local part = { part = numProp(p, "Part"), ownData = yesNo(textProp(p, "OwnDataPresent")), trackingDistance = textProp(p, "TrackingDistance"), rows = {} }
+        -- OwnDataPresent No: nothing is stored.
+        if part.ownData ~= false then
+          local okP, data = callApi("GetPresetData", p, false, true)
+          if not okP or type(data) ~= "table" then
+            part.unread = "GetPresetData failed: " .. (okP and ("it returned " .. type(data)) or tostring(data))
+          elseif type(data.by_fixtures) ~= "table" then
+            part.unread = "the console gave no values by fixture"
+          else
+            for key, attrs in pairs(data.by_fixtures) do
+              local text = tostring(key)
+              local mine = not want or want[text] or want[text:match("^%d+") or ""]
+              if type(attrs) == "table" then
+                for attr, ch in pairs(attrs) do
+                  if type(ch) == "table" then
+                    local pm = tonumber(ch.preset_store_mode)
+                    if pm == 2 or pm == 3 then part.wide = true end
+                    if mine then part.rows[#part.rows + 1] = { text, tostring(attr), ch } end
+                  end
+                end
+              end
+            end
+            table.sort(part.rows, function(a, b) if a[1] ~= b[1] then return a[1] < b[1] end return a[2] < b[2] end)
+          end
+        end
+        if not listed or listed[tostring(math.floor(no))] then held = held + #part.rows end
+        cue.parts[#cue.parts + 1] = part
+      end
+      emptyArray(cue.parts)
+      out.cues[#out.cues + 1] = cue
+    end
+    i = i + 1
+    -- held: rows that stay in the answer for certain.
+    if i <= #kids and (now() - started >= budget or held > 3000) then out.next = i; break end
+  end
+  -- From the last cue back: `after` holds the layers a later cue stores again before a listed cue asks for the state.
+  local after = {}
+  for c = #out.cues, 1, -1 do
+    local cue = out.cues[c]
+    if not listed or listed[tostring(math.floor(cue.no))] then after = {} end
+    local stored = {}
+    for _, part in ipairs(cue.parts) do
+      local rows = {}
+      for _, raw in ipairs(part.rows) do
+        local flags = type(raw[3].dict_flags) == "table" and raw[3].dict_flags or {}
+        local abs = flags.has_absolute == 1 or flags.has_absolute == true
+        local rel = flags.has_relative == 1 or flags.has_relative == true
+        local key = raw[1] .. "|" .. raw[2]
+        local a = after[key]
+        -- A row that says neither layer is always kept and replaces nothing.
+        if not (a and (abs or rel) and (not abs or a.abs) and (not rel or a.rel)) then rows[#rows + 1] = slimRow(raw[1], raw[2], raw[3], refInfo) end
+        if listed and (abs or rel) then stored[#stored + 1] = { key, abs, rel } end
+      end
+      part.rows = emptyArray(rows)
+    end
+    for _, x in ipairs(stored) do
+      local a = after[x[1]] or {}
+      a.abs = a.abs or x[2]; a.rel = a.rel or x[3]
+      after[x[1]] = a
+    end
+  end
+  emptyArray(out.cues)
   return out
 end
 
@@ -8477,6 +8620,74 @@ local function errorReply(id, opName, err)
   return encode({ id = id, ok = false, error = firstLine, code = code, detail = detail })
 end
 
+function state._busyError(guard, busy)
+  return { code = "busy", message = string.format("%s is refused while input ownership is active: %s. Reads stay available; the owner ends its interaction (input.end), releases its keys, or the sequence finishes first",
+                                                   guard, tostring(busy.description)), reason = busy.reason, owner = busy.owner, interaction = busy.interaction, sequence = busy.sequence, hold = busy.hold, remainingMs = busy.remainingMs,
+            module = busy.module, device = busy.device, control = busy.control }
+end
+
+-- batch (0.63.0): small requests one after the other within one frame, each exactly as if it had been sent alone (the same
+-- admission, too). A client that waits for every reply pays a console frame per request; a recipe line is about five.
+-- args: { steps = [{ op, args, expect? }] (at most 200), stopOnError? (default true), budgetMs? (default 100) }
+-- -> { replies = [{ ok, result | error, code, detail }] }: as many as were run. It ends early once budgetMs are used, and
+-- with stopOnError after the first step that did not go through: an error, a command the console did not answer with OK,
+-- or a set that does not read back as `expect`. The steps after it were not run; the client decides whether to go on.
+do -- (a block: the 200-locals limit)
+local BATCH_OPS = { cmd = true, set = true, objects = true, children = true }
+local function readsAs(expect, got)
+  local a, b = tostring(expect):lower(), tostring(got == nil and "" or got):lower()
+  if a == b then return true end
+  local x, y = tonumber(a), tonumber(b)
+  return x ~= nil and y ~= nil and math.abs(x - y) < 1e-3
+end
+ops.batch = function(args, ctx)
+  local steps = args.steps
+  if type(steps) ~= "table" or #steps == 0 or #steps > 200 then raise("[bad-args] args.steps (1 to 200) is required") end
+  for i, s in ipairs(steps) do
+    if type(s) ~= "table" or not BATCH_OPS[s.op or ""] then raise("[bad-args] step " .. i .. ": op must be cmd, set, objects or children") end
+  end
+  local budget = math.max(1, math.min(tonumber(args.budgetMs) or 100, 1000)) / 1000
+  local stop = args.stopOnError ~= false
+  local replies, started = {}, now()
+  for i, s in ipairs(steps) do
+    local reply, clean
+    local busy = GUARDED_OPS[s.op] and inputBusy()
+    if busy then
+      local e = state._busyError(GUARDED_OPS[s.op], busy)
+      reply = { ok = false, error = "[busy] " .. e.message, code = "busy", detail = e }
+    else
+      local okR, result = xpcall(function() return ops[s.op](s.args or {}, ctx) end, debug.traceback)
+      if okR then
+        reply = { ok = true, result = result }
+        if s.op == "cmd" then clean = tostring(result.feedback):upper() == "OK"
+        elseif s.op == "set" and s.expect ~= nil then clean = readsAs(s.expect, result.value)
+        else clean = true end
+      else
+        -- As errorReply: one line, its [code], and the module's table when the op raised one.
+        local isTable = type(result) == "table"
+        local msg = tostring(isTable and (result.message or result.code) or result):match("^([^\n]*)")
+        local code = isTable and result.code or msg:match("^%[([%w%-%.]+)%]")
+        if isTable and code then msg = "[" .. tostring(code) .. "] " .. msg end
+        reply = { ok = false, error = msg, code = code, detail = isTable and result or nil }
+      end
+    end
+    replies[i] = reply
+    -- Converted here: inside the list of replies an answer would be cut at the depth limit it fits alone.
+    if reply.result ~= nil then
+      local safe = toJsonSafe(reply.result)
+      if type(safe) == "table" then
+        local mt = getmetatable(safe)
+        setmetatable(safe, { __jsonsafe = true, __jsontype = type(mt) == "table" and mt.__jsontype or nil })
+      end
+      reply.result = safe
+    end
+    if stop and not clean then break end
+    if now() - started >= budget then break end
+  end
+  return { replies = emptyArray(replies) }
+end
+end
+
 local function handleLine(client, line)
   state.requests = state.requests + 1
   local okD, req = pcall(json.decode, line)
@@ -8495,9 +8706,7 @@ local function handleLine(client, line)
   if guard then
     local busy = inputBusy()
     if busy then
-      local e = { code = "busy", message = string.format("%s is refused while input ownership is active: %s. Reads stay available; the owner ends its interaction (input.end), releases its keys, or the sequence finishes first",
-                                                         guard, tostring(busy.description)), reason = busy.reason, owner = busy.owner, interaction = busy.interaction, sequence = busy.sequence, hold = busy.hold, remainingMs = busy.remainingMs,
-                  module = busy.module, device = busy.device, control = busy.control }
+      local e = state._busyError(guard, busy)
       return errorReply(id, req.op, e)
     end
   end
@@ -8535,12 +8744,12 @@ state._opClass = {
   ["bitmap.list"] = "read", ["dmx.output"] = "read", ["vars.get"] = "read",
   tags = "read", ["tags.of"] = "read", ["show.files"] = "read", ["dialog.read"] = "read",
   ["recipe.editState"] = "read", ["osc.read"] = "read",
-  ["group.read"] = "read", ["selection.grid"] = "read", ["preset.read"] = "read", ["preset.context"] = "read", ["timecode.read"] = "read",
+  ["group.read"] = "read", ["selection.grid"] = "read", ["preset.read"] = "read", ["cue.values"] = "read", ["preset.context"] = "read", ["timecode.read"] = "read",
   -- Cleanup & disk-only file I/O (intentionally unguarded)
   stop = "cleanup", ["undo.close"] = "cleanup",
   ["patch.libraryAdd"] = "file-io",
-  -- Conditional guard (inline inputBusy() when not previewing)
-  ["undo.undo"] = "conditional",
+  -- Conditional guard (inline inputBusy(): undo.undo when not previewing, batch per step)
+  ["undo.undo"] = "conditional", batch = "conditional",
   -- Input & continuous-control modules (own admission)
   ["input.open"] = "input", ["input.renew"] = "input", ["input.close"] = "input",
   ["input.begin"] = "input", ["input.extend"] = "input", ["input.end"] = "input",

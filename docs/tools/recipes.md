@@ -162,12 +162,17 @@ and a cook at the end. This tool checks the references once, writes per cue part
      lines that were there before unchanged (append), the name and the note (exactly). The item's line has the count and
      only the mismatches.
 
+   With bridge 0.63.0 a part's steps go out together (`batch`): one request up to each new or deleted line, one for the rest
+   of it, each ending at the first step that does not go through.
    A part's steps stop at its first failure; what was sent stays (nothing is undone or retried) and its summary says
    which step stopped it. Other parts go on unless `stop_on_failure: true`; a request without a reply stops the rest
    of the call.
-5. `cook` (a `gma3_cook_recipes` mode), only when every part was written and matched: each part is cooked with
-   `gma3_cook_recipes` (its inspection, its `replace_uncooked` refusal and, unless `verify_cook: false`, its read-back),
-   one after the other. A cook that does not succeed leaves the call `partial`; the parts stay written.
+5. `cook` (a `gma3_cook_recipes` mode), only when every part was written and matched: the `Cook` commands go out together,
+   then one small read per part takes the console's own word for it: each line's FailedCookedPart (a mismatch) and
+   EmptyLastCooking (a warning), whether the part holds data and, after overwrite, no data that no recipe made. No preset
+   and no value is read. `verify_cook: true` cooks part by part with `gma3_cook_recipes` instead and compares every value
+   with the prediction (slow). So does a merge or overwrite of an existing cue without `replace_uncooked: true`, which is
+   refused while the part holds uncooked values. `verify_cook: false` reads nothing. A cook that does not succeed leaves the call `partial`; the parts stay written.
 
 `preview: true` runs steps 1–3 and returns the plan per part (lines before, deletions, lines, requests, `alreadyDone`;
 `detail: true` every command and write). The call sends progress notifications when the client asks for them: one

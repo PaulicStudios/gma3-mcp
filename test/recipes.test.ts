@@ -94,6 +94,9 @@ class Console {
   strayLine = false;
   /** A Cook that answers OK and changes nothing. */
   cookNoop = false;
+  /** Names of lines the console reports as failed or empty after a cook. */
+  failedCook = new Set<string>();
+  emptyCook = new Set<string>();
   /** Line properties a set answers for and leaves unchanged; Assign kinds that answer OK and do nothing. */
   ignoreSet = new Set<string>();
   ignoreAssign = new Set<string>();
@@ -217,7 +220,7 @@ class Console {
             Selection: l.group !== null ? { name: `Group ${l.group}`, class: "Group", index: l.group, addr: `g.${l.group}` } : "",
             Values: l.preset ? { name: this.presetOf(l.preset)?.[0] ?? "?", class: "Preset", addr: l.preset } : "",
             MAtricks: l.matricks !== null ? { name: `M${l.matricks}`, class: "MAtrick", index: l.matricks } : "",
-            Filter: l.filter ? { name: l.filter, class: "Filter" } : "", SelectionMode: l.mode, SelectionFromValue: l.sfv ?? false, FailedCookedPart: "None", EmptyLastCooking: false,
+            Filter: l.filter ? { name: l.filter, class: "Filter" } : "", SelectionMode: l.mode, SelectionFromValue: l.sfv ?? false, FailedCookedPart: this.failedCook.has(l.name ?? "") ? "Values" : "None", EmptyLastCooking: this.emptyCook.has(l.name ?? ""),
             X: l.props?.X ?? "None", Y: l.props?.Y ?? "None", Z: l.props?.Z ?? "None",
           },
           ...(this.failFields.has("Filter") ? { fieldErrors: { Filter: "read failed" } } : {}),
@@ -261,7 +264,11 @@ class Console {
       const p0 = this.cues.get(String(args.ref).replace(/ Part 0$/, ""));
       if (p0) return { items: [{ name: p0.name, fields: { ...p0.props } }] };
       if (/^Sequence \d+$/.test(String(args.ref))) return { items: [{ name: String(args.ref) }] };
+      const part = this.targets.get(String(args.ref));
+      if (part && (args.fields as string[] | undefined)?.includes("OwnDataPresent")) return { items: [{ name: "Part", fields: { OwnDataPresent: part.rows.length ? "Yes" : "No", OwnNonCookedDataPresent: part.rows.some((r) => !r.cooked) ? "Yes" : "No" } }] };
       if (/^Sequence /.test(String(args.ref))) return { items: [] };
+      const preset = this.presets.get(String(args.ref).replace("Preset ", ""));
+      if (preset) return { items: [{ name: String(args.ref), class: "Preset", addr: preset.addr }] };
       const n = Number(String(args.ref).replace("MAtricks ", ""));
       if (!this.matricks.has(n)) throw new Error(`no object found for '${args.ref}'`);
       return { items: [{ name: `M${n}` }] };
@@ -750,7 +757,8 @@ test("replace over several cues: the old lines are deleted from the last, the ne
   assert.equal(result.linesSent, 3);
   // The references were read once for the whole call: Group 908 and Preset 1.11 are used twice.
   assert.equal(h.fake.requests.filter((r) => r.op === "group.read" && r.args.ref === "Group 908").length, 1);
-  assert.equal(h.fake.requests.filter((r) => r.op === "preset.read" && r.args.ref === "Preset 1.11").length, 1);
+  assert.equal(h.fake.requests.filter((r) => r.op === "objects" && r.args.ref === "Preset 1.11").length, 1);
+  assert.equal(h.fake.requests.some((r) => r.op === "preset.read"), false, "no preset's values are read to write a line");
 });
 
 test("create_missing: new cues are created empty in one Store, then written like the others", async () => {
@@ -1002,6 +1010,24 @@ test("cook: every written cue part is cooked with gma3_cook_recipes afterwards",
   assert.ok(con.commands.includes("Cook Sequence 9060 Cue 1 Part 0 /Overwrite"));
 });
 
+test("cook: the console's own cook state is read once per part, no value is; what it reports is named", async () => {
+  for (const c of [1, 2, 3, 4]) con.cue(9060, c);
+  const cues = [1, 2, 3, 4].map((c) => ({ cue: c, lines: [line(908, "4.4", { name: `l${c}` })] }));
+  con.emptyCook.add("l4");
+  const good = await store({ mode: "replace", cues, cook: "overwrite", replace_uncooked: true });
+  assert.equal(good.isError, false, JSON.stringify(good.result));
+  assert.deepEqual(good.result.cook.map((c: { verification: string }) => c.verification), ["matched", "matched", "matched", "matched"]);
+  assert.match(good.result.warnings.join("\n"), /Cue 4 Part 0 line 1 gave no values/);
+  assert.equal(h.fake.requests.some((r) => r.op === "preset.read"), false);
+  assert.equal(con.commands.filter((c) => c.startsWith("Cook")).length, 4);
+  con.failedCook.add("l2");
+  con.reject = /^Cook Sequence 9060 Cue 3 /;
+  const bad = await store({ mode: "append", cues, cook: "merge_low_priority" });
+  assert.equal(bad.isError, true);
+  assert.deepEqual(bad.result.cook.map((c: { outcome: string; verification: string }) => `${c.outcome} ${c.verification}`), ["succeeded matched", "succeeded mismatched", "failed not_requested", "succeeded matched"], "a refused cook says nothing about the next part");
+  assert.match(bad.result.cook[1].summary, /line 1 failed to cook \(Values\)/);
+});
+
 test("already done (#145): replace sent again after a lost answer writes nothing for the cue parts that read as asked", async () => {
   con.cue(9060, 1);
   con.cue(9060, 2);
@@ -1215,7 +1241,7 @@ test("a line whose X column selects one block is not predicted, so the cook is n
   con.groups.set(912, [401, 402, 403, 404].map((f, i) => ({ fixture: String(f), sfIndex: 63 + i })));
   con.cue(9060, 1);
   con.cue(9060, 2);
-  const { result, isError } = await store({ mode: "append", cook: "merge_low_priority", cues: [{ cue: 1, lines: [line(912, "4.4", { x: { blocks: 2, select: 1 } })] }, { cue: 2, lines: [line(912, "4.4")] }] });
+  const { result, isError } = await store({ mode: "append", cook: "merge_low_priority", verify_cook: true, cues: [{ cue: 1, lines: [line(912, "4.4", { x: { blocks: 2, select: 1 } })] }, { cue: 2, lines: [line(912, "4.4")] }] });
   assert.equal(isError, false, JSON.stringify(result.verification));
   assert.equal(result.verification.status, "matched");
   assert.deepEqual(result.cook.map((c: { verification: string }) => c.verification), ["matched", "matched"]);

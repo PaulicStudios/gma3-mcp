@@ -11,7 +11,7 @@ import type { Gma3Bridge } from "../bridge.js";
 import { aheadTimeout, mapAhead } from "../ahead.js";
 import { timeToSeconds } from "../results.js";
 import { ValidationError, Validator, cueNumber, objectName, objectNumber, oneOf } from "../validate.js";
-import { cueUnread, isSet, listCues, readCue, unconfirmedListings, type CueRead } from "./analysis.js";
+import { cueUnread, isSet, listCues, readCue, readCueValues, unconfirmedListings, type CueRead } from "./analysis.js";
 import { json, type RegisterTools, type ToolContext } from "./context.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
 import { expandFixtures, fixtureRuns } from "./groups.js";
@@ -185,9 +185,17 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
   let tracking = true;
   if (state && pick.length) {
     const upTo = list.cues.filter((c) => c.no <= pick[pick.length - 1].no);
-    const read = await mapAhead(upTo, (c) => readCue(bridge, sequence, c.cue, t));
-    for (const c of read) full.set(c.cue, c);
-    const wide = read.filter((c) => c.parts.some((p) => p.rows.some((r) => r.mode === "global" || r.mode === "universal"))).map((c) => c.cue);
+    const slim = await readCueValues(bridge, sequence, pick[pick.length - 1].no, everyone ? undefined : state, pick.map((c) => c.no), t);
+    const read = slim ? slim.cues : await mapAhead(upTo, (c) => readCue(bridge, sequence, c.cue, t));
+    // An older bridge: the whole cues, which the sheet then needs not read again.
+    if (!slim) for (const c of read) full.set(c.cue, c);
+    else {
+      const got = new Set(read.map((c) => c.cue));
+      const lost = upTo.filter((c) => !got.has(c.cue)).map((c) => c.cue);
+      if (lost.length) throw new Error(`the values of cue ${lost.slice(0, 10).join(", ")} were not answered`);
+    }
+    const wide = slim ? slim.wide : read.filter((c) => c.parts.some((p) => p.rows.some((r) => r.mode === "global" || r.mode === "universal"))).map((c) => c.cue);
+    for (const c of slim ? read : []) if (cueUnread(c) && !pick.some((p) => p.cue === c.cue)) problems.push(`cue ${c.cue}: ${cueUnread(c)}`);
     if (wide.length) problems.push(`state: global or universal values in cue ${wide.slice(0, 10).join(", ")}${wide.length > 10 ? ", ..." : ""} apply to more fixtures than the one they are stored on; they are shown on that one only`);
     tracking = read.every((c) => c.tracking !== false);
     if (read.length && read.every((c) => c.tracking === null)) problems.push("whether the sequence tracks could not be read; tracking was assumed on");
@@ -216,8 +224,8 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
         if (text(cmd.text)) cell.command = `${text(cmd.text)}${cmd.enabled === false ? " (off)" : ""}${isSet(cmd.delay) && timeToSeconds(text(cmd.delay)) !== 0 ? ` (delay ${text(cmd.delay)})` : ""}`;
         // Phaser recipe lines are among the other children.
         if (part.recipes?.length || part.otherChildren?.length) {
-          const lines = (await readLines(bridge, target, t)) ?? [];
-          const cols = await readColumns(bridge, target, LINE_COLUMN_PROPS, t);
+          const [read, cols] = await Promise.all([readLines(bridge, target, t), readColumns(bridge, target, LINE_COLUMN_PROPS, t)]);
+          const lines = read ?? [];
           if (lines.length) cell.lines = lines.map((l) => lineText(l, cols.get(l.line), names));
         }
         if (no === 0) Object.assign(out, cell);

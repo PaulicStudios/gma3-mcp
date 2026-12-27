@@ -33,6 +33,7 @@
  */
 import { progressSteps } from "../progress.js";
 import { z } from "zod";
+import { aheadTimeout, mapAhead } from "../ahead.js";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { expandFixtures } from "./groups.js";
@@ -1087,14 +1088,12 @@ export async function buildPhaser(ctx: ToolContext, raw: BuildArgs): Promise<Ope
               }
               const missing: string[] = [];
               const unsupported: string[] = [];
-              for (const m of members) {
-                let fa: { subfixtureIndex?: number; attributes?: Array<{ attribute?: string; activationGroup?: string }> };
-                try {
-                  fa = (await bridge.request("fixtureAttributes", { ref: m.ref, limit: 500 }, t)) as typeof fa;
-                } catch (err) {
-                  if (err instanceof BridgeError && /no objects? found|no object at address/i.test(err.message)) { missing.push(m.id); continue; }
-                  throw err;
-                }
+              type Attributes = { subfixtureIndex?: number; attributes?: Array<{ attribute?: string; activationGroup?: string }> };
+              const read = await mapAhead(members, (m) =>
+                (bridge.request("fixtureAttributes", { ref: m.ref, limit: 500 }, aheadTimeout(t)) as Promise<Attributes>).catch((err: unknown) => (err instanceof BridgeError && /no objects? found|no object at address/i.test(err.message) ? null : Promise.reject(err))));
+              for (const [i, m] of members.entries()) {
+                const fa = read[i];
+                if (!fa) { missing.push(m.id); continue; }
                 if (typeof fa.subfixtureIndex === "number") m.sfIndex = fa.subfixtureIndex;
                 const have = new Map((fa.attributes ?? []).map((a) => [String(a.attribute), a.activationGroup]));
                 const lacking = attrs.filter((a) => !have.has(a));

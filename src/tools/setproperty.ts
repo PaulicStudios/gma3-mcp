@@ -15,9 +15,10 @@
  *   line's Command and Wait, Tags, durations and other display-converted values. The read-back is returned with the
  *   typed tool that checks it.
  */
-import { BridgeError, type Gma3Bridge } from "../bridge.js";
+import type { Gma3Bridge } from "../bridge.js";
 import { stepFromError } from "../results.js";
-import { readFields } from "./common.js";
+import { answeredBy, sendMany, type Reply, type SmallRequest } from "../requestmany.js";
+import { isNotFoundError, readFields } from "./common.js";
 import { fixtureRuns } from "./groups.js";
 
 const LOCK_FIELDS = ["Lock", "SystemLocked"];
@@ -158,6 +159,7 @@ export async function setPropertyChecked(bridge: Gma3Bridge, args: SetPropertyAr
   return { result: { ...base, verification: "failed", verified: false, error }, failed: true };
 }
 
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const MAX_WRITES = 300;
 
 /** "Fixture 101 Thru 104" as its objects; anything else is one object. The range is only read where the last word is a number. */
@@ -199,13 +201,14 @@ export async function setPropertyMany(bridge: Gma3Bridge, raw: { refs?: unknown;
   if (!props.length) throw new Error("give property and value, or properties {name: value}");
   if (refs.length * props.length > MAX_WRITES) throw new Error(`${refs.length * props.length} writes; at most ${MAX_WRITES} per call`);
   const missing: string[] = [];
-  for (const ref of refs) {
-    const there = await readFields(bridge, ref, ["Name"]).catch((err: unknown) => {
-      if (err instanceof BridgeError && /no objects? found|no object at address|path not found/i.test(err.message)) return null;
-      throw err;
-    });
-    if (there === null) missing.push(ref);
-  }
+  let unreadable: unknown;
+  await sendMany(bridge, refs.map((ref) => ({ op: "objects" as const, args: { ref, fields: ["Name"], limit: 1 } })), (i, r) => {
+    if (!r.ok && !isNotFoundError(r.error)) { unreadable = r.error; return false; }
+    const item = r.ok ? (r.result as { items?: Array<{ invalid?: boolean }> } | null)?.items?.[0] : undefined;
+    if (!item || item.invalid) missing.push(refs[i]);
+    return true;
+  }, { stopOnError: false });
+  if (unreadable) throw unreadable;
   if (missing.length) return { result: { verification: "failed", error: `not in the show: ${missing.join(", ")}; nothing was written` }, failed: true };
   const problems: Array<Record<string, unknown>> = [];
   let verified = 0;
@@ -215,14 +218,28 @@ export async function setPropertyMany(bridge: Gma3Bridge, raw: { refs?: unknown;
   const all: Array<Record<string, unknown>> = [];
   let stopped: string | undefined;
   const was = new Map<string, string[]>();
-  outer: for (const [property, value] of props) for (const ref of refs) {
+  /** Already judged after its write, so the raw read that follows says nothing more. */
+  let judgedEarly: SetPropertyArgs | undefined;
+  let lastError: string | undefined;
+  const writes = props.flatMap(([property, value]) => refs.map((ref) => ({ ref, property, value })));
+  // As setPropertyChecked sends them for one write: the values before, the write, and the raw value.
+  const requests = writes.flatMap(({ ref, property, value }): SmallRequest[] => {
+    const lock = LOCK_FIELDS.some((f) => f.toLowerCase() === property.toLowerCase());
+    return [
+      { op: "objects", args: { ref, fields: lock ? LOCK_FIELDS : [property, ...LOCK_FIELDS], limit: 1 } },
+      { op: "set", args: { ref, property, value }, expect: String(value) },
+      { op: "objects", args: { ref, fields: [property], limit: 1, asText: false } },
+    ];
+  });
+  let replies: Reply[] = [];
+  const judge = async ({ ref, property, value }: SetPropertyArgs): Promise<boolean> => {
     sent++;
     try {
-      const { result: r, failed, uncertain } = await setPropertyChecked(bridge, { ref, property, value });
+      const { result: r, failed, uncertain } = await setPropertyChecked(answeredBy(bridge, ...replies), { ref, property, value });
       if (raw.detail === true) all.push({ ref, property, before: r.before ?? null, reads: r.value ?? null, verification: r.verification });
       if (failed) problems.push({ ref, property, reads: r.value ?? null, error: r.error });
-      if (uncertain) { stopped = `${ref} ${property} could not be read back, so whether it was applied is unknown; the writes after it were not sent`; break outer; }
-      if (failed) continue;
+      if (uncertain) { stopped = `${ref} ${property} could not be read back, so whether it was applied is unknown; the writes after it were not sent`; return false; }
+      if (failed) return true;
       if (r.verified === true) {
         verified++;
         const b = String(r.before ?? "");
@@ -232,12 +249,35 @@ export async function setPropertyMany(bridge: Gma3Bridge, raw: { refs?: unknown;
         unverified++;
         problems.push({ ref, property, reads: r.value ?? null, unverified: r.note, ...(r.hint ? { hint: r.hint } : {}) });
       }
+      return true;
     } catch (err) {
       const step = stepFromError("set", err, { op: "set" });
       problems.push({ ref, property, error: step.error, outcome: step.status });
-      if (step.status === "unknown") { stopped = `${ref} ${property}: no answer, so whether it was applied is unknown; the writes after it were not sent`; break outer; }
+      if (step.status !== "unknown") return true;
+      stopped = `${ref} ${property}: no answer, so whether it was applied is unknown; the writes after it were not sent`;
+      return false;
     }
-  }
+  };
+  // The bridge ends a batch after a write that does not read back as asked, so nothing follows one that is judged unknown.
+  const done = await sendMany(bridge, requests, async (i, r) => {
+    replies.push(r);
+    // A write that raised, or without a value read back, is judged at once.
+    const w = writes[Math.floor(i / 3)];
+    const blind = i % 3 === 1 && (!r.ok || (r.result as { value?: unknown } | null)?.value === undefined || (r.result as { value?: unknown }).value === null);
+    if (!r.ok) lastError = errorText(r.error);
+    if (i % 3 !== 2 && !blind) return true;
+    if (i % 3 === 2 && judgedEarly === w) { replies = []; return true; }
+    const go = await judge(w);
+    replies = [];
+    if (i % 3 === 1) judgedEarly = w;
+    return go;
+  });
+  if (done.lost) {
+    const first = writes[Math.floor((done.lost.from - 1) / 3)];
+    const end = Math.floor((done.lost.to - 1) / 3);
+    sent = end + 1;
+    stopped = `no answer (${lastError}): whether the writes from ${first.ref} ${first.property} to ${writes[end].ref} ${writes[end].property}, sent together, were applied is unknown; nothing was sent after them`;
+  } else if (sent < writes.length && !stopped) stopped = `${lastError ?? "the bridge stopped answering"}; the writes after it were not sent`;
   const total = refs.length * props.length;
   const bad = problems.length - unverified;
   return {

@@ -151,6 +151,43 @@ export async function readCue(bridge: Gma3Bridge, sequence: number, cue: string,
   return out;
 }
 
+/** How long the bridge collects cues for one cue.values answer. */
+const CUE_VALUES_BUDGET_MS = 100;
+
+/**
+ * The stored values of `fixtures` (their cells included; all without it) in every cue up to `to`, for a state with
+ * tracking counted in: bridge op cue.values (0.63.0), many cues per request. A cue holds only what foldState needs.
+ * Right only for the state in the `listed` cues: what a later cue stores again before one of them is left out.
+ * null when the bridge predates it.
+ */
+export async function readCueValues(bridge: Gma3Bridge, sequence: number, to: number, fixtures: string[] | undefined, listed: number[], t: number): Promise<{ cues: CueRead[]; wide: string[] } | null> {
+  const cues: CueRead[] = [];
+  const wide: string[] = [];
+  let resume: number | undefined;
+  for (;;) {
+    let r: Row;
+    try {
+      r = asRow(await bridge.request("cue.values", { ref: `Sequence ${sequence}`, sequence, to: Math.round(to * 1000), ...(fixtures ? { fixtures } : {}), listed: listed.map((n) => Math.round(n * 1000)), budgetMs: CUE_VALUES_BUDGET_MS, ...(resume !== undefined ? { resume } : {}) }, t));
+    } catch (err) {
+      if (/unknown op/i.test(errText(err))) return null;
+      throw err;
+    }
+    for (const raw of asList(r.cues)) {
+      const c = asRow(raw);
+      const cue = cueText(Number(c.no) / 1000);
+      const parts = asList(c.parts).map((x): PartRead => {
+        const p = asRow(x);
+        return { part: typeof p.part === "number" ? p.part : null, name: null, timing: { trackingDistance: p.trackingDistance }, command: {}, mib: {}, ownDataPresent: typeof p.ownData === "boolean" ? p.ownData : null, recipes: [], rows: asList(p.rows) as PartRead["rows"], ...(typeof p.unread === "string" ? { unread: p.unread } : {}) };
+      });
+      if (asList(c.parts).some((p) => asRow(p).wide === true)) wide.push(cue);
+      cues.push({ sequence, cue, ref: `Sequence ${sequence} Cue ${cue}`, name: strOrNull(c.name), props: { release: c.release, break: c.break }, tracking: parseConsoleBoolean(String(r.tracking ?? "")), parts, ...(typeof c.unread === "string" ? { error: c.unread } : {}) });
+    }
+    if (typeof r.next !== "number") return { cues, wide };
+    if (resume !== undefined && r.next <= resume) throw new Error("the bridge did not get on with the cues' values");
+    resume = r.next;
+  }
+}
+
 /** Why a cue's data is not fully known, or undefined when every part was read. */
 export function cueUnread(c: CueRead): string | undefined {
   if (c.error) return c.error;

@@ -24,6 +24,9 @@ export interface CapturedTool {
   call(args: Record<string, unknown>): Promise<ToolResult>;
 }
 
+/** GMA3_TEST_BATCH=n: the fake bridge knows `batch` (0.63.0) and answers at most n steps at a time, for a run of the tests against both kinds of bridge. */
+const withBatchFromEnv = (fake: FakeBridge) => (process.env.GMA3_TEST_BATCH ? fake.withBatch(Number(process.env.GMA3_TEST_BATCH)) : fake);
+
 export function captureTools(register: RegisterTools, ctx: ToolContext): Map<string, CapturedTool> {
   const tools = new Map<string, CapturedTool>();
   const stub = {
@@ -66,7 +69,7 @@ export interface Harness {
 }
 
 export async function startHarness(register: RegisterTools, opts: { requestTimeoutMs?: number } = {}): Promise<Harness> {
-  const fake = new FakeBridge();
+  const fake = withBatchFromEnv(new FakeBridge());
   const port = await fake.listen();
   const bridge = new Gma3Bridge({ host: "127.0.0.1", port, requestTimeoutMs: opts.requestTimeoutMs ?? 400, connectTimeoutMs: 1000 });
   const ctx: ToolContext = { bridge, mutations: new MutationLock(), requestTimeoutMs: opts.requestTimeoutMs ?? 400, luaToolAllowed: true };

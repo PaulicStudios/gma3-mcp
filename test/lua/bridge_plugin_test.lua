@@ -1175,6 +1175,8 @@ do
     check("GUARDED_OPS matches the mutation class exactly", #missingGuard == 0 and #extraGuard == 0,
       "missing=" .. table.concat(missingGuard, ",") .. " extra=" .. table.concat(extraGuard, ","))
     check("every mutation op is refused [busy] while an interaction is open", #unrefused == 0, table.concat(unrefused, ", "))
+    local rBatch = request("batch", { steps = { { op = "cmd", args = { command = "Fixture 1" } }, { op = "objects", args = { ref = "Fixture 1" } } } }, nil, B)
+    check("batch: a mutating step is refused [busy] like the op alone, and nothing after it runs", rBatch.ok and #rBatch.result.replies == 1 and rBatch.result.replies[1].ok == false and rBatch.result.replies[1].code == "busy" and rBatch.result.replies[1].error:find("^%[busy%]") ~= nil, J(rBatch))
     local rClose = request("undo.close", {}, nil, B)
     check("undo.close (cleanup) is never refused [busy]", rClose.ok == true and rClose.result.closed == false, J(rClose))
     local rUpload = request("patch.libraryAdd", {}, nil, B)
@@ -1412,6 +1414,39 @@ do
   state.running = false
 end
 
+-- batch (0.63.0)
+do
+  start("")
+  local savedCmd, savedObjects, savedChildren, savedSet = Cmd, state._ops.objects, state._ops.children, state._ops.set
+  local ran = {}
+  Cmd = function(c) ran[#ran + 1] = c; return c:find("Bad") and "Illegal object" or "OK" end
+  state._ops.objects = function(a) ran[#ran + 1] = "read " .. a.ref; if a.ref == "Gone" then error("no objects found for 'Gone'", 0) end return { items = { { fields = { Values = { class = "Preset", addr = "1.2", deep = { x = 1 } } } } } } end
+  state._ops.set = function(a) ran[#ran + 1] = "set " .. a.value; return { value = a.property == "Same" and "2.00" or "None" } end
+  local cmd = function(c) return { op = "cmd", args = { command = c } } end
+  r = request("batch", { steps = { cmd("One"), { op = "objects", args = { ref = "Preset 1.2" } }, { op = "set", args = { ref = "x", property = "Same", value = "2" }, expect = "2" }, cmd("Two") } })
+  local rep = r.ok and r.result.replies or {}
+  check("batch: every step in order with its own answer, not cut by the depth of the list", #rep == 4 and table.concat(ran, ";") == "One;read Preset 1.2;set 2;Two" and rep[1].ok and rep[1].result.feedback == "OK" and rep[2].result.items[1].fields.Values.deep.x == 1, J(r))
+  ran = {}
+  r = request("batch", { steps = { cmd("One"), cmd("Bad"), cmd("Three") } })
+  check("batch: a refused command ends it", #r.result.replies == 2 and r.result.replies[2].result.feedback == "Illegal object" and #ran == 2, J(r))
+  r = request("batch", { steps = { { op = "set", args = { ref = "x", property = "Other", value = "3" }, expect = "3" }, cmd("Two") } })
+  check("batch: a set that does not read back as expected ends it", #r.result.replies == 1 and r.result.replies[1].ok and r.result.replies[1].result.value == "None", J(r))
+  r = request("batch", { steps = { { op = "objects", args = { ref = "Gone" } }, cmd("Two") } })
+  check("batch: an error ends it with its text", #r.result.replies == 1 and r.result.replies[1].ok == false and r.result.replies[1].error:find("no objects found") ~= nil, J(r))
+  r = request("batch", { steps = { { op = "objects", args = { ref = "Gone" } }, cmd("Two") }, stopOnError = false })
+  check("batch: independent steps go on", #r.result.replies == 2 and r.result.replies[2].ok, J(r))
+  ran = {}
+  r = request("batch", { steps = { cmd("One"), { op = "lua", args = { code = "x" } } } })
+  check("batch: only cmd, set, objects and children; nothing runs otherwise", r.ok == false and r.code == "bad-args" and #ran == 0, J(r))
+  local sock = require("socket")
+  local real, t = sock.gettime, 0
+  sock.gettime = function() t = t + 1; return t end
+  r = request("batch", { steps = { cmd("One"), cmd("Two"), cmd("Three") }, budgetMs = 1 })
+  sock.gettime = real
+  check("batch: a used up budget ends it after a whole step", #r.result.replies == 1 and r.result.replies[1].ok, J(r))
+  Cmd, state._ops.objects, state._ops.children, state._ops.set = savedCmd, savedObjects, savedChildren, savedSet
+end
+
 -------------------------------------------------------------------------------
 -- KB-05: interactions, admission across connections, sequences, text and structured errors
 -------------------------------------------------------------------------------
@@ -1600,7 +1635,7 @@ do
   r = request("feedback.read", {}, nil, C)
   check("feedback.read without items is refused with a code", r.ok == false and r.code == "no-items", r.error)
   r = request("feedback.read", { readers = { "commandText", "lastCommand", "blind", "solo", "page", "freeze", "selectedSequence", "previewBar", "sequenceActive" }, displays = { 1, 2, 9 }, executors = { 201, 202 }, sequences = { 5, 6 } }, nil, C)
-  check("feedback.read answers with Lua disabled", r.ok and r.result.atomic == false and r.result.epoch == 1 and r.result.bridgeVersion == "0.62.0" and r.result.module.version == feedbackModule.VERSION and r.result.identity.showFile == "mcp-test-disposable", J(r))
+  check("feedback.read answers with Lua disabled", r.ok and r.result.atomic == false and r.result.epoch == 1 and r.result.bridgeVersion == "0.63.0" and r.result.module.version == feedbackModule.VERSION and r.result.identity.showFile == "mcp-test-disposable", J(r))
   local by = {}
   if r.ok then for _, it in ipairs(r.result.items) do by[it.key] = it end end
   check("feedback.read: command text and last command are raw observations", by.commandText and by.commandText.value == "Store " and by.lastCommand.value == "Go+ Sequence 5 : OK" and by.lastCommand.note:find("not confirmation"), J(by.lastCommand))
@@ -1713,7 +1748,7 @@ do
   end
   local C = { id = 71 }
   r = request("feedback.context", { executors = { 201, 202 } }, nil, C)
-  check("feedback.context answers with Lua and input disabled", r.ok and r.result.bridgeVersion == "0.62.0" and r.result.module.version == feedbackModule.VERSION and r.result.atomic == false and r.result.generation == 1 and r.result.generationChanged == false and r.result.identity.showFile == "mcp-test-disposable" and r.result.identity.dataPool.name == "Default", J(r))
+  check("feedback.context answers with Lua and input disabled", r.ok and r.result.bridgeVersion == "0.63.0" and r.result.module.version == feedbackModule.VERSION and r.result.atomic == false and r.result.generation == 1 and r.result.generationChanged == false and r.result.identity.showFile == "mcp-test-disposable" and r.result.identity.dataPool.name == "Default", J(r))
   check("feedback.context: authoritative display, bank/page, slots with availability and value", r.ok and r.result.authoritativeDisplay.rule == "configured" and r.result.encoder.value.bank.name == "Color" and r.result.encoder.value.page.name == "RGB" and r.result.slots.value.slots[1].name == "ColorRGB_R" and r.result.slots.value.slots[1].availability == "available" and r.result.slots.value.slots[1].absolute == 50 and r.result.slots.value.slots[1].unit == "None" and r.result.slots.value.slots[2].valueState == "empty" and r.result.executorPage.no == 1, J(r.result.slots))
   check("feedback.context: executor targets with functions, level and playback-target status", r.ok and #r.result.executors == 2 and r.result.executors[1].value.functions.keyPress == "Temp" and r.result.executors[1].value.level.value == 100 and r.result.executors[1].value.playbackTarget == true and r.result.executors[2].value.empty == true and r.result.executors[2].value.reserved == nil, J(r.result.executors))
   check("feedback.context: nested fields survive the serialiser depth bound", r.ok and type(r.result.slots.value.slots[1].feature) == "string" and type(r.result.executors[1].value.assigned.name) == "string")
