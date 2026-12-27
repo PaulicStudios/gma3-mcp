@@ -1211,6 +1211,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
 
     // 1c. The cue events: planned and checked like the real edit, before anything is sent.
     let events: Array<Record<string, unknown>> = [];
+    const coming = new Set(toCreate.map((c) => `Sequence ${sequence} Cue ${Number(c)}`));
     if (timecode !== undefined && timed.length) {
       const checked = await runSteps([
         {
@@ -1220,7 +1221,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
               const e = await gotoEdits(bridge, timecode, sequence, timed.map((c) => ({ cue: c.target.cue, at: c.at! })), t);
               if ("error" in e) return asRead({ name: "check_timecode", status: "failed", op: "timecode.read", error: e.error });
               events = e.edits;
-              const plan = await editTimecode(ctx, { timecode, sequence, edits: events, preview: true }, new Set(toCreate.map((c) => `Sequence ${sequence} Cue ${Number(c)}`)));
+              const plan = await editTimecode(ctx, { timecode, sequence, edits: events, preview: true }, { coming });
               // A bridge without the needed operation is only a warning of the preview: here it refuses, too.
               const no = plan.outcome !== "succeeded" ? (plan.steps.find((x) => x.status !== "succeeded")?.error ?? plan.summary) : plan.warnings?.find((w) => w.startsWith("the real call would be refused"));
               if (no) return asRead({ name: "check_timecode", status: "failed", op: "timecode.read", error: no });
@@ -1553,7 +1554,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
       else if (r.verification.status === "mismatched") stop = `${name} did not read back as written`;
     };
     if (withTimes.length) await follow("cue_times", "gma3_edit_cues", "the cues' times", (held) => editCues(held, { sequence, edits: withTimes.map((c) => ({ cue: c.target.cue, ...c.times })) }));
-    if (events.length) await follow("goto_events", "gma3_edit_timecode", `the cue events in Timecode ${timecode}`, (held) => editTimecode(held, { timecode, sequence, edits: events }));
+    if (events.length) await follow("goto_events", "gma3_edit_timecode", `the cue events in Timecode ${timecode}`, (held) => editTimecode(held, { timecode, sequence, edits: events }, { coming }));
     const result: OperationResult = { ...batch, operation: op, target, ...(toCreate.length ? { createdCues: toCreate } : {}), steps: [...inspect.steps, ...batch.steps, ...cookSteps, ...followSteps], ...(warnings.length || batch.warnings?.length || cookWarnings.length || after.some((a) => a.result.warnings?.length) ? { warnings: [...new Set([...warnings, ...(batch.warnings ?? []), ...cookWarnings, ...after.flatMap((a) => a.result.warnings ?? [])])] } : {}) };
     // The cue parts were written: a cook that did not succeed leaves the call partial.
     if (cookSteps.some((s) => s.name !== "cook" && s.status !== "succeeded") && result.outcome === "succeeded") result.outcome = "partial";

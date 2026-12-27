@@ -43,8 +43,12 @@ Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
   - **Go** (`Go+` with the cue as destination) sends only what the cue stores, so running effects run on. After an off, a
     jump or skipped cues the values of the cues in between are missing.
   - So give a cue event only `at` and `cue`: `action: "auto"`, the default for an event with a cue, takes go where the cue
-    directly before it in the sequence was called last on that track, and goto everywhere else, the first event included.
-    When the sequence's cues cannot be listed, the build takes goto and says so.
+    directly before it in the sequence was called last, and goto everywhere else, the first event included. All tracks of
+    the show that call the sequence count together, and a kill on another sequence too. Goto is also taken after anything
+    that leaves the sequence's cue uncertain: a flash, two tracks at the same time, a cue that is gone, a next cue that
+    starts by itself (Follow, Time).
+    When that cannot be judged (cues not readable, a track with several or shifted time ranges, a sequence of another data
+    pool), the build takes goto and says so, and an edit refuses `auto`.
   - An explicit `go` or `goto` that does not fit is stored as asked, with a warning.
   - `go` without a cue is the next cue, wherever the sequence is: started in the middle, the show can be off by cues.
   - Starting a show in the middle relies on its setting Assert Previous Events (on by default; the tools warn when it is off).

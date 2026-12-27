@@ -42,8 +42,7 @@ import {
   type Verification,
 } from "../results.js";
 import { ValidationError, Validator, finiteNumber } from "../validate.js";
-import { listCues } from "./analysis.js";
-import { ASSERT_WARNING, cueFlow, flowWarnings } from "./cueflow.js";
+import { ASSERT_WARNING, decideFlow, type FlowSlot } from "./cueflow.js";
 import { editTimecode, editTimecodeSchema } from "./timecodeedit.js";
 
 // ---------------------------------------------------------------------------
@@ -297,6 +296,26 @@ export function tcSlotOf(v: unknown): { source: "internal" | "selected" | "slot"
   return null;
 }
 
+/** The events of the sequence tracks for cueflow.ts. A Go or Goto to a cue that is gone or unreadable leads nobody knows where. */
+export function flowSlots(r: TimecodeRead): FlowSlot[] {
+  const target = new Map(r.tracks.flatMap((x) => (x.target?.class === "Sequence" && !x.target.invalid && typeof x.target.no === "number" ? [[`${x.group}.${x.track}`, x.target.no] as const] : [])));
+  return r.events.flatMap((e): FlowSlot[] => {
+    const lane = `${e.group}.${e.track}`;
+    const sequence = target.get(lane);
+    if (sequence === undefined || e.raw === null) return [];
+    const action = actionOf(e.token ?? e.name, e.status);
+    const lost = !!e.cue && (!!e.cue.invalid || typeof e.cue.no !== "number" || (e.cue.sequence !== undefined && e.cue.sequence !== sequence));
+    return [{ raw: e.raw, lane, sequence, action: lost ? null : action, cue: e.cue && !lost ? e.cue.no! / 1000 : null, own: false, changed: false, was: e }];
+  });
+}
+/** Tracks whose stored event times do not say when the events run. */
+export const shiftedTracks = (r: TimecodeRead): Set<string> =>
+  new Set(r.tracks.map((x): string => `${x.group}.${x.track}`).filter((lane) => {
+    const mine = r.ranges.filter((x) => `${x.group}.${x.track}` === lane);
+    return mine.length !== 1 || mine.some((x) => x.rawStart !== 0 || displaySeconds(x.offset) !== 0 || Number(x.speedFactor) !== 1);
+  }));
+export const sequenceAddresses = (r: TimecodeRead): Map<number, string> => new Map(r.tracks.flatMap((x) => (x.target?.class === "Sequence" && typeof x.target.no === "number" && x.target.addr ? [[x.target.no, x.target.addr] as const] : [])));
+
 /** The show as a tool presents it: times in seconds and as timecode, actions by name, problems named. */
 export function presentShow(r: TimecodeRead, fps?: Fps) {
   const problems: string[] = [];
@@ -310,6 +329,7 @@ export function presentShow(r: TimecodeRead, fps?: Fps) {
       .map((e) => {
         const action = actionOf(e.token ?? e.name, e.status);
         if (!action) problems.push(`group ${tr.group} track ${tr.track} event ${e.index}: token ${JSON.stringify(e.token ?? e.name)} is not modelled`);
+        if (action === "go" && e.cue?.invalid) problems.push(`group ${tr.group} track ${tr.track} event ${e.index}: Go to a cue that no longer exists`);
         if (action === "goto" && (!e.cue || e.cue.invalid)) problems.push(`group ${tr.group} track ${tr.track} event ${e.index}: Goto without a ${e.cue?.invalid ? "valid " : ""}cue`);
         return {
           range: e.range,
@@ -635,18 +655,15 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
       },
     ]);
     const warnings: string[] = [];
-    // Go or Goto per cue event, from the cues of the sequence; without the full list Goto, which always gives the whole look.
-    if (inspect.outcome === "succeeded") for (const [i, tr] of ordered.entries()) {
-      if (!tr.events.some((e) => e.cueNo !== undefined)) continue;
-      const list = await listCues(bridge, tr.sequence, t);
-      if (!list.answered || !list.complete) {
-        warnings.push(`the cues of Sequence ${tr.sequence} could not be listed completely (${list.reason ?? "no answer"}): whether go or goto fits is not checked${tr.events.some((e) => e.auto) ? "; auto became goto" : ""}`);
-        continue;
-      }
-      const asked = tr.events.map((e) => ({ action: e.auto ? "auto" : e.action, cue: e.cueNo ?? null }));
-      const flow = cueFlow(asked, list.cues.map((c) => c.no));
-      tr.events.forEach((e, k) => { if (e.auto && flow[k].best) e.action = flow[k].best!; });
-      warnings.push(...flowWarnings(asked, flow, () => true).map((w) => `${ordered.length > 1 ? `track ${i + 1}: ` : ""}${w}`));
+    // Go or Goto per cue event; where it cannot be decided Goto (as parsed), which always gives the whole look.
+    if (inspect.outcome === "succeeded") {
+      const old = before as TimecodeRead | null;
+      const there = old ? flowSlots(old) : [];
+      const stays = mode === "append" ? there : [];
+      const first = (old && mode === "append" ? old.groups.length : 0) + 1;
+      const made = ordered.flatMap((tr, i) => tr.events.map((e): FlowSlot => ({ raw: e.raw, lane: `${first}.${i + 1}`, sequence: tr.sequence, action: e.auto ? "auto" : e.action, cue: e.cueNo ?? null, own: true, changed: true, ...(e.auto ? { put: (a: "go" | "goto") => void (e.action = a) } : {}) })));
+      const flow = await decideFlow(bridge, { slots: [...stays, ...made], before: stays, shifted: old && mode === "append" ? shiftedTracks(old) : new Set(), addresses: old && mode === "append" ? sequenceAddresses(old) : new Map() }, t);
+      warnings.push(...flow.warnings, ...flow.undecided.map((x) => `${x}: auto became goto`));
     }
     const plan = ordered.map((tr, i) => ({ track: i + 1, sequence: tr.sequence, events: tr.events.map((e) => ({ at: formatTime(e.raw, fps), seconds: fromRaw(e.raw), action: e.action, ...(e.cueNo !== undefined ? { cue: e.cueNo } : {}) })) }));
     const shared = sameTimeAcrossTracks(ordered);

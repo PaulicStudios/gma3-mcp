@@ -203,7 +203,7 @@ export async function deleteCues(ctx: ToolContext, raw: Row): Promise<OperationR
       });
       removed = edits.length;
       if (edits.length) {
-        events = await editTimecode(held, { timecode, edits });
+        events = await editTimecode(held, { timecode, edits }, { leaving: new Set(cues.map((c) => `Sequence ${sequence} Cue ${Number(c)}`)) });
         if (!itemOk(events) || events.verification.status !== "matched") return { ...events, operation: op, target, summary: `No cue was deleted: ${events.summary}` };
       }
     }
@@ -216,6 +216,7 @@ export async function deleteCues(ctx: ToolContext, raw: Row): Promise<OperationR
       target,
       summary: clean ? `${cues.length} cue(s) deleted: ${names.join(", ")}${timecode !== undefined ? `; ${removed} cue event(s) removed from Timecode ${timecode}` : ""}.` : `${removed ? `${removed} cue event(s) removed from Timecode ${timecode}. ` : ""}${batch.summary}`,
       ...(clean && raw.detail !== true ? { items: undefined } : {}),
+      ...(events?.warnings?.length || batch.warnings?.length ? { warnings: [...(batch.warnings ?? []), ...(events?.warnings ?? [])] } : {}),
     };
   });
 }

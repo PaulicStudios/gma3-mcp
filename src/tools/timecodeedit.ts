@@ -10,10 +10,9 @@ import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { asRead, buildResult, commandStep, notRequested, requestStep, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { ValidationError, Validator, finiteNumber } from "../validate.js";
-import { listCues } from "./analysis.js";
 import { exists } from "./common.js";
 import type { ToolContext } from "./context.js";
-import { ASSERT_WARNING, cueFlow, flowWarnings } from "./cueflow.js";
+import { ASSERT_WARNING, decideFlow, type FlowSlot } from "./cueflow.js";
 import {
   ACTIONS,
   ASKED_ACTIONS,
@@ -26,11 +25,14 @@ import {
   durationText,
   edit,
   formatTime,
+  flowSlots,
   fpsOf,
   fromRaw,
   pairProblems,
   parseTime,
   readTimecode,
+  sequenceAddresses,
+  shiftedTracks,
   timeSchema,
   toRaw,
   type Action,
@@ -209,8 +211,11 @@ export interface EditTimecodeArgs {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** `coming`: cues ("Sequence S Cue C") the caller creates before the real call, so a preview does not miss them. */
-export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, coming: ReadonlySet<string> = new Set()): Promise<OperationResult> {
+/**
+ * `around`: cues ("Sequence S Cue C") the caller creates for this call (a preview does not miss them), and cues it deletes
+ * right after it (Go and Goto are judged without them).
+ */
+export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, around: { coming?: ReadonlySet<string>; leaving?: ReadonlySet<string> } = {}): Promise<OperationResult> {
   const op = "edit_timecode";
   const v = new Validator();
   const n = v.check(() => finiteNumber("timecode", raw.timecode, { integer: true, min: 1, max: 99999 }));
@@ -313,7 +318,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, comi
           const action = actionOf(x.token ?? x.name, x.status);
           // In a time range a new action is for the cue events; the others stay.
           if (range && e.newAction && e.newCue === undefined && !(eventCue(x) !== null && (action === "go" || action === "goto"))) { p.by.delete("change"); continue; }
-          if (action !== "goto" && eventCue(x) === null) return void errors.push(`${f}: ${describe(x, fps)} names no cue; remove it and add one with its cue`);
+          if (eventCue(x) === null && (action !== "goto" || e.newCue === undefined)) return void errors.push(`${f}: ${describe(x, fps)} names no cue; remove it and add one with its cue`);
           if (e.newAction && action !== "go" && action !== "goto") return void errors.push(`${f}: ${describe(x, fps)} is neither go nor goto; remove it and add another`);
           if (x.cue && !x.cue.invalid && x.cue.sequence !== sequence) return void errors.push(`${f}: ${describe(x, fps)} names a cue of Sequence ${x.cue.sequence}, not of the track's sequence; change it by hand`);
           if (e.newCue !== undefined) p.newCue = e.newCue;
@@ -343,42 +348,20 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, comi
     });
     if (planned.size + added.length > MAX_TOUCHED) errors.push(`${planned.size + added.length} events; at most ${MAX_TOUCHED} per call`);
     if (errors.length) return refuse("plan", `${errors.slice(0, 10).join("; ")}${errors.length > 10 ? `; and ${errors.length - 10} more` : ""}`);
-    // Go or Goto, on every touched track as it will be.
-    for (const tr of b.tracks) {
-      const mine = (e: { group: number; track: number }) => e.group === tr.group && e.track === tr.track;
-      const edited = [...planned.values()].filter((p) => mine(p.event));
-      const news = added.filter(mine);
-      if (!edited.length && !news.length) continue;
-      type Slot = { raw: number; action: string | null; cue: number | null; own: boolean; was?: RawEvent; put?: (a: "go" | "goto") => void };
-      const slots: Slot[] = b.events.filter((e) => mine(e) && e.raw !== null && !planned.get(e)?.remove).map((e) => {
-        const p = planned.get(e);
-        return { raw: p?.raw ?? e.raw!, action: p?.newAction ?? actionOf(e.token ?? e.name, e.status), cue: p?.newCue ?? eventCue(e), own: !!p?.newAction, was: e, ...(p?.newAction === "auto" ? { put: (a: "go" | "goto") => void (p.newAction = a) } : {}) };
-      });
-      slots.push(...news.map((a): Slot => ({ raw: a.raw, action: a.action, cue: a.cue ?? null, own: true, ...(a.action === "auto" ? { put: (x: "go" | "goto") => void (a.action = x) } : {}) })));
-      // Same time: storage order, new events last. The sort keeps it.
-      slots.sort((x, y) => x.raw - y.raw);
-      const open = slots.filter((s) => s.put);
-      const goes = slots.some((s) => s.action === "go" && s.cue !== null);
-      if (!open.length && !goes && !slots.some((s) => s.own && s.action === "goto")) continue;
-      const sequence = tr.target!.no as number;
-      const read = await listCues(bridge, sequence, t);
-      if (!read.answered || !read.complete) {
-        const why = `the cues of Sequence ${sequence} could not be listed completely (${read.reason ?? "no answer"})`;
-        if (open.length) return refuse("check_cues", `${why}, so go or goto cannot be chosen; give the action`);
-        warnings.push(`${why}: whether go or goto fits is not checked`);
-        continue;
-      }
-      const numbers = [...new Set([...read.cues.map((c) => c.no), ...(raw.preview === true ? [...coming].flatMap((r) => { const m = r.match(/^Sequence (\d+) Cue ([\d.]+)$/); return m && Number(m[1]) === sequence ? [Number(m[2])] : []; }) : [])])].sort((x, y) => x - y);
-      const flow = cueFlow(slots, numbers);
-      // What the show already had is not this call's doing.
-      const old = b.events.filter((e) => mine(e) && e.raw !== null).sort((x, y) => x.raw! - y.raw!);
-      const oldFlow = cueFlow(old.map((e) => ({ action: actionOf(e.token ?? e.name, e.status), cue: eventCue(e) })), numbers);
-      const wasWrong = new Set(old.filter((e, i) => actionOf(e.token ?? e.name, e.status) === "go" && oldFlow[i].best === "goto"));
-      const at = slots.map((s, i) => ({ s, f: flow[i] })).filter(({ s }) => s.own || !s.was || !wasWrong.has(s.was));
-      warnings.push(...flowWarnings(at.map((x) => x.s), at.map((x) => x.f), (i) => at[i].s.own));
-      slots.forEach((s, i) => { if (s.put && flow[i].best) { s.put(flow[i].best!); s.action = flow[i].best; } });
-      if (b.settings.AssertPrevEvents === "No" && slots.some((s) => s.own && s.action === "go" && s.cue !== null)) warnings.push(ASSERT_WARNING);
-    }
+    // Go or Goto, per sequence, on the show as it will be.
+    const flowBefore = flowSlots(b);
+    const slots = flowBefore.flatMap((x): FlowSlot[] => {
+      const p = planned.get(x.was as RawEvent);
+      if (!p) return [x];
+      if (p.remove) return [];
+      return [{ ...x, raw: p.raw ?? x.raw, action: p.newAction ?? (p.newCue !== undefined && x.action === null ? actionOf(p.event.token ?? p.event.name, p.event.status) : x.action), cue: p.newCue ?? x.cue, own: !!p.newAction, changed: true, ...(p.newAction === "auto" ? { put: (a: "go" | "goto") => void (p.newAction = a) } : {}) }];
+    });
+    // At the same time: storage order, new events last.
+    slots.push(...added.map((a): FlowSlot => ({ raw: a.raw, lane: `${a.group}.${a.track}`, sequence: a.sequence, action: a.action, cue: a.cue ?? null, own: true, changed: true, ...(a.action === "auto" ? { put: (x: "go" | "goto") => void (a.action = x) } : {}) })));
+    const flow = await decideFlow(bridge, { slots, before: flowBefore, shifted: shiftedTracks(b), addresses: sequenceAddresses(b), coming: around.coming, leaving: around.leaving }, t);
+    if (flow.undecided.length) return refuse("check_cues", `${flow.undecided.join("; ")}, so go or goto cannot be chosen; give the action`);
+    warnings.push(...flow.warnings);
+    if (b.settings.AssertPrevEvents === "No" && ([...planned.values()].some((p) => p.newAction === "go") || added.some((a) => a.action === "go" && a.cue !== undefined))) warnings.push(ASSERT_WARNING);
     for (const f of chosen) f();
     const newToken = (p: Planned) => p.newAction !== undefined && tokenOf(p.newAction) !== p.event.token;
     // An event that already is as asked needs no write.
@@ -408,7 +391,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, comi
     const refs = [...new Set([...added.filter((a) => a.cue !== undefined).map((a) => `Sequence ${a.sequence} Cue ${a.cue}`), ...work.filter((p) => p.newCue !== undefined).map((p) => `Sequence ${b.tracks.find((x) => x.group === p.event.group && x.track === p.event.track)!.target!.no} Cue ${p.newCue}`)])];
     const missing: string[] = [];
     for (const r of refs) {
-      if (raw.preview === true && coming.has(r)) continue;
+      if (raw.preview === true && around.coming?.has(r)) continue;
       const e = await exists(bridge, r);
       if (e.exists === "unknown") return refuse("check_cues", `${r} could not be checked: ${e.error}`);
       if (!e.exists) missing.push(r);

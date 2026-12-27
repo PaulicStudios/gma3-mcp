@@ -76,6 +76,8 @@ class Console {
   ignoreDuration = false;
   /** An event address that is another event; a Token the console does not take; a cue list that cannot be read. */
   addressOff = 0;
+  seqAddr?: string;
+  triggers: Record<number, string> = {};
   ignoreToken = false;
   failCueList = false;
   /** Fields the read leaves out. */
@@ -192,7 +194,7 @@ class Console {
         const q = this.seqs.get(Number(m[1]));
         if (!q) return { items: [] };
         for (const s of this.shows.values()) this.tick(s);
-        return { items: [{ name: ref, fields: { CurrentCue: q.cue !== null ? { addr: `cue.${m[1]}.${q.cue}` } : undefined } }] };
+        return { items: [{ name: ref, ...(this.seqAddr ? { addr: this.seqAddr } : {}), fields: { CurrentCue: q.cue !== null ? { addr: `cue.${m[1]}.${q.cue}` } : undefined } }] };
       }
       if ((m = ref.match(/^Timecode (\d+)\.(\d+)\.(\d+)\.1\.1\.(\d+)$/))) {
         const e = this.shows.get(Number(m[1]))!.groups[Number(m[2]) - 1][Number(m[3]) - 1].events[Number(m[4]) - 1];
@@ -217,7 +219,7 @@ class Console {
     h.fake.on("children", (args) => {
       const m = String(args.ref).match(/^Sequence (\d+)$/);
       if (m && this.failCueList) throw new Error("busy");
-      if (m) return { items: [{ fields: {} }, { fields: { No: 0 } }, ...this.seqs.get(Number(m[1]))!.cues.map((c) => ({ addr: `cue.${m[1]}.${c}`, fields: { No: c * 1000 } }))] };
+      if (m) return { items: [{ fields: {} }, { fields: { No: 0 } }, ...this.seqs.get(Number(m[1]))!.cues.map((c) => ({ addr: `cue.${m[1]}.${c}`, fields: args.asText === false ? { No: c * 1000 } : { No: String(c), TrigType: this.triggers[c] ?? "Go" } }))] };
       if (args.ref === "DataPool.Timecodes") return { items: [...this.shows].map(([n, s]) => ({ index: n, name: s.name, childCount: s.groups.length, fields: { Name: s.name } })) };
       return { items: [] };
     });
@@ -772,7 +774,7 @@ test("edit: nth picks one of two equal events; no event moves past the console's
 });
 
 test("cue flow: go only when the cue directly before was called last", () => {
-  const best = (xs: Array<[string, number?]>) => cueFlow(xs.map(([action, cue]) => ({ action, cue: cue ?? null })), [1, 2, 2.5, 3]).map((f) => f.best);
+  const best = (xs: Array<[string, number?]>) => cueFlow(xs.map(([action, cue]) => ({ action, cue: cue ?? null })), [1, 2, 2.5, 3].map((no) => ({ no })));
   assert.deepEqual(best([["auto", 1], ["auto", 2], ["auto", 2.5], ["auto", 3]]), ["goto", "go", "go", "go"], "the first event gives the whole look");
   assert.deepEqual(best([["goto", 1], ["auto", 2.5], ["auto", 2], ["auto", 2]]), ["goto", "goto", "goto", "goto"], "skipped, back, again");
   assert.deepEqual(best([["goto", 1], ["off"], ["auto", 2]]), ["goto", null, "goto"]);
@@ -782,13 +784,57 @@ test("cue flow: go only when the cue directly before was called last", () => {
   assert.deepEqual(best([["goto", 9], ["auto", 1]]), ["goto", "goto"], "a cue that is not in the list");
 });
 
+test("cue flow: two tracks at one time, a cue that is gone, and a next cue that starts by itself make goto", () => {
+  const cues = [1, 2, 3, 4].map((no) => ({ no }));
+  const e = (raw: number, lane: string, action: string | null, cue: number | null) => ({ raw, lane, action, cue });
+  assert.deepEqual(cueFlow([e(1, "1.1", "goto", 1), e(2, "1.1", "auto", 2), e(2, "1.2", "goto", 2), e(3, "1.1", "auto", 3), e(4, "1.1", "auto", 4)], cues), ["goto", "goto", "goto", "goto", "go"]);
+  assert.deepEqual(cueFlow([e(1, "1.1", "goto", 1), e(2, "1.1", null, null), e(3, "1.1", "auto", 3)], cues), ["goto", null, "goto"]);
+  assert.deepEqual(cueFlow([e(1, "a", "goto", 1), e(2, "a", "auto", 2), e(3, "a", "auto", 3)], [{ no: 1 }, { no: 2, self: true }, { no: 3 }]), ["goto", "goto", "go"], "cue 2 follows cue 1 by itself, so a call of it is a second one");
+});
+
+test("build and edit: every track of the sequence counts, and a kill on another one", async () => {
+  const tracks = (kill: boolean) => [{ sequence: 908, events: [{ at: 1, cue: 1 }, { at: 5, cue: 2 }] }, kill ? { sequence: 909, events: [{ at: 3, action: "kill" }] } : { sequence: 908, events: [{ at: 3, cue: 3 }, { at: 4, action: "off" }] }];
+  for (const [n, kill] of [[901, false], [902, true]] as const) {
+    const r = await h.callJson("gma3_build_timecode", { timecode: n, mode: "create", tracks: tracks(kill) });
+    assert.equal(r.result.verification.status, "matched", r.text);
+    assert.deepEqual(con.shows.get(n)!.groups[0][0].events.map((e) => e.token), ["Goto", "Goto"]);
+  }
+  const e = await h.callJson("gma3_edit_timecode", { timecode: 901, group: 1, track: 1, edits: [{ op: "change", cue: 2, new_action: "auto" }] });
+  assert.deepEqual(e.result.edits[0].newAction, "goto", e.text);
+  // An appended off makes an existing go wrong: said, though this call did not write it.
+  await h.callJson("gma3_build_timecode", { timecode: 903, mode: "create", tracks: [tracks(true)[0]] });
+  assert.deepEqual(con.shows.get(903)!.groups[0][0].events.map((x) => x.token), ["Goto", "Go+"]);
+  const a = await h.callJson("gma3_build_timecode", { timecode: 903, mode: "append", tracks: [{ sequence: 908, events: [{ at: 2, action: "off" }] }] });
+  assert.match(a.result.warnings.join(), /go to cue 2, but it is not certain/);
+});
+
+test("go or goto is not guessed: shifted time ranges, another data pool; a Follow cue makes goto; an event without its cue", async () => {
+  await song();
+  const auto = (o = {}) => h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "change", cue: 2, new_action: "auto", ...o }] });
+  con.shows.get(901)!.groups[0][0].rawStart = 5;
+  assert.match((await auto()).text, /order of the events is not known, so go or goto cannot be chosen/);
+  assert.match((await auto({ new_action: "go" })).result.warnings.join("\n"), /not checked/);
+  con.shows.get(901)!.groups[0][0].rawStart = undefined;
+  await auto({ new_action: "goto" });
+  con.seqAddr = "other.908";
+  assert.match((await auto()).text, /another data pool, so go or goto/);
+  con.seqAddr = undefined;
+  con.triggers = { 2: "Follow" };
+  assert.equal((await auto()).result.edits[0].newAction, "goto");
+  con.triggers = {};
+  assert.equal((await auto()).result.edits[0].newAction, "go");
+  // A goto without a cue: no action makes sense for it.
+  con.shows.get(901)!.groups[0][0].events[1].cue = undefined;
+  for (const new_action of ["auto", "go"]) assert.match((await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "change", at: 2, new_action }] })).text, /names no cue/);
+});
+
 test("build: a cue event without an action becomes go or goto; explicit ones that do not fit are named", async () => {
   const r = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: [{ sequence: 908, events: [{ at: 1, cue: 1 }, { at: 2, cue: 2 }, { at: 3, action: "auto", cue: 3 }, { at: 4, cue: 1 }, { at: 5, action: "off" }, { at: 6, cue: 2 }] }] });
   assert.equal(r.result.verification.status, "matched", r.text);
   assert.deepEqual(eventsOf(), ["Goto 1@1", "Go+ 2@2", "Go+ 3@3", "Goto 1@4", "Off@5", "Goto 2@6"]);
   assert.equal(r.result.warnings, undefined);
   const p = await h.callJson("gma3_build_timecode", { timecode: 902, mode: "create", preview: true, settings: { assert_previous_events: false }, tracks: [{ sequence: 908, events: [{ at: 1, action: "goto", cue: 1 }, { at: 2, action: "goto", cue: 2 }, { at: 3, action: "go", cue: 1 }] }] });
-  assert.match(p.result.warnings.join("\n"), /go to cue 1, but the cue directly before is not/);
+  assert.match(p.result.warnings.join("\n"), /go to cue 1, but it is not certain/);
   assert.match(p.result.warnings.join("\n"), /goto cue 2 right after the cue before it: effects .* start over/);
   assert.match(p.result.warnings.join("\n"), /Assert Previous Events is off/);
   con.failCueList = true;
@@ -825,7 +871,7 @@ test("edit: an added cue is go or goto; a go event whose cue before went away is
   assert.equal(a.result.edits[0].action, "go");
   assert.deepEqual(eventsOf().sort(), ["Go+ 2@2", "Go+ 3@3", "Goto 1@1"]);
   const gone = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "remove", cue: 2 }] });
-  assert.match(gone.result.warnings.join(), /go to cue 3, but the cue directly before is not/);
+  assert.match(gone.result.warnings.join(), /go to cue 3, but it is not certain/);
   const later = await h.callJson("gma3_edit_timecode", { timecode: 901, edits: [{ op: "move", cue: 1, to: 0.5 }] });
   assert.equal(later.result.warnings, undefined, "what was so before is not said again");
 });

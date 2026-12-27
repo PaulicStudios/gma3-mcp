@@ -151,6 +151,23 @@ test("delete several cues: a sequence on two tracks of the timecode show", async
   } finally { await h.close(); }
 });
 
+test("delete several cues: a go event that loses the cue before it is named; one that then follows is not", async () => {
+  const { h, st, del } = await setup();
+  try {
+    st.events = [["1", 0], ["2.5", 4], ["3", 8, "Go+"]];
+    const a = await del({ cues: ["2.5"], timecode: 7 });
+    assert.equal(a.isError, false, a.text);
+    assert.match(a.result.warnings.join(), /go to cue 3, but it is not certain/, "cue 2 exists and is never called");
+  } finally { await h.close(); }
+  const two = await setup();
+  try {
+    two.st.events = [["1", 0], ["2", 2], ["2.5", 4, "Go+"], ["3", 8, "Go+"]];
+    const b = await two.del({ cues: ["2.5"], timecode: 7 });
+    assert.equal(b.isError, false, b.text);
+    assert.equal(b.result.warnings, undefined);
+  } finally { await two.h.close(); }
+});
+
 test("swap: refusals send nothing", async () => {
   const { h, st, swap } = await setup();
   try {
