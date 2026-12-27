@@ -406,3 +406,12 @@ read-back tells cooked values apart by their step presets.
 bridge 0.24.0. It uses Sequence 906, Groups 910–911, Presets 23.931 and 4.931, the fixtures 401–404
 (`GMA3_LIVE_RECIPE_FIXTURES`) and the presets 4.4 and 1.11 (`GMA3_LIVE_RECIPE_COLOR`, `_DIMMER`), refuses to run when
 those objects exist, and deletes them at the end.
+
+## `gma3_swap_preset`
+
+`{sequence, preset: "6.1", with: "6.3", cues | from / to | all_cues, groups?, preview?}`: every standard recipe line of
+the chosen cues whose values are `preset` gets `with`, each through `gma3_edit_recipe` (`set`), read back, stopping at the
+first failure. All cues are read before anything is sent; an unreadable or missing cue refuses the call. The console cooks
+an edited line itself a moment later, so the cues' stored values are read for up to about 3 s until no cooked value of the
+old preset is left; a cue that keeps one is named and the outcome is `partial`. Values that hold the old preset outside a
+recipe line are not changed and are named. Presets of two pools are refused without `other_pool: true`.

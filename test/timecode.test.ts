@@ -463,6 +463,14 @@ test("read lists the pool and one show; a deleted target is a problem", async ()
   assert.equal(short.result.tracks[0].actions.goto, 1);
   assert.match(short.result.problems.join(), /has no target/);
   assert.equal((await h.callJson("gma3_timecodes", { summary: true })).isError, true);
+  // Only some events.
+  const some = await h.callJson("gma3_timecodes", { timecode: 901, cues: [1, 77] });
+  assert.deepEqual(some.result.tracks.flatMap((t: any) => t.events.map((e: any) => e.cue.cue)), [1]);
+  assert.deepEqual(some.result.cuesWithoutEvent, [77]);
+  const at = one.result.tracks[0].events[1].seconds;
+  const part = await h.callJson("gma3_timecodes", { timecode: 901, from: at, until: at });
+  assert.ok(part.result.listed >= 1 && part.result.tracks.every((t: any) => t.events.every((e: any) => e.seconds === at)), part.text);
+  assert.equal((await h.callJson("gma3_timecodes", { timecode: 901, cues: [1], summary: true })).isError, true);
 });
 
 test("play checks the crossed events against the observed cue changes in order; stop, rewind and seek are verified", async () => {

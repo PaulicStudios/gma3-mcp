@@ -17,6 +17,7 @@
 | `GMA3_NET_OUTPUT_SACN_PORT` / `GMA3_NET_OUTPUT_ARTNET_PORT` | `5568` / `6454` | Ports the listener binds (`0`: ephemeral) |
 | `GMA3_NET_OUTPUT_MULTICAST` | `1` | `0`: the listener joins no sACN multicast groups |
 | `GMA3_NET_OUTPUT_IDLE_MS` | `60000` | The listener closes after this long with no call |
+| `GMA3_CHANGE_LOG` | `~/.gma3-mcp/changes.jsonl` | Where `gma3_change_log` keeps the writes of this server; `0`: nowhere |
 | `GMA3_FULL_ANSWERS` | off | `1`: every answer and every tool description in full, as before the short forms ([below](#short-answers-and-descriptions)) |
 | `GMA3_AFTER_SAVE_HOOK` | *(none)* | Program started after every verified `gma3_save_show`, with the saved show's name (for example to commit show files to git); see [show.md](tools/show.md) |
 | `GMA3_BACKUP_DIR` | `backups` in the console's shows folder | Folder for the copies `gma3_save_show` makes with `backup`; see [show.md](tools/show.md#backup-copy) |

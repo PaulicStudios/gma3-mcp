@@ -126,6 +126,8 @@ export const MAX_WIDTH = 3200;
 /** SU-13: no tool-side cap below what a preset holds; the console builds and stores this many without trouble. */
 export const MAX_FIXTURES = 1024;
 const VALUE_TOLERANCE = 0.5;
+/** A small movement is a small number: 0.1 % is not 0.5 %. */
+const relativeTolerance = (want: number) => Math.min(VALUE_TOLERANCE, Math.max(0.03, Math.abs(want) * 0.05));
 const LAYER_TOLERANCE = 0.05;
 const REPEAT_PROPERTY = { groups: "XGroup", wings: "XWings", blocks: "XBlock" } as const;
 
@@ -421,7 +423,8 @@ export interface Selector {
  */
 export function effectCommands(e: Effect, overrides: Override[] = [], select?: Selector): string[] {
   const out: string[] = [];
-  const kw = e.unit === "physical" ? " Physical" : "";
+  // Without a unit the console reads the number in the attribute's own readout: degrees for Pan and Tilt.
+  const kw = e.unit === "physical" ? " Physical" : " Percent";
   const write = (attr: string, v: StepValue) => {
     if (v.absolute !== undefined) out.push(`Attribute "${attr}" At Absolute${kw} ${formatValue(v.absolute)}`);
     if (v.relative !== undefined) out.push(`Attribute "${attr}" At Relative${kw} ${formatValue(v.relative)}`);
@@ -577,6 +580,21 @@ export function phaseStepConflict(ph: PhaserLayers, n: number): string | undefin
  * the right number of steps, values, step layers, step presets and phaser layers; the phase spreads from -> to over the
  * transformed grid positions. `implied` attributes (activation-group siblings) may be present; anything else may not.
  */
+/** "101 Pan step 1: text" of many fixtures once per text (numbers read to 2 digits), with the fixtures as a count. */
+export function mergeProblems(problems: string[], max = 6): string {
+  const groups = new Map<string, { first: string; ids: Set<string> }>();
+  for (const p of problems) {
+    const m = p.match(/^(\d+(?:\.\d+)*)( .*|: .*)$/s);
+    if (!m) { groups.set(p, { first: p, ids: new Set() }); continue; }
+    const key = m[2].replace(/-?\d+\.\d+/g, (x) => Number(x).toPrecision(1));
+    const g = groups.get(key);
+    if (g) g.ids.add(m[1]);
+    else groups.set(key, { first: p, ids: new Set([m[1]]) });
+  }
+  const all = [...groups.values()].map((g) => `${g.first}${g.ids.size > 1 ? ` (and alike on ${g.ids.size - 1} more: ${[...g.ids].slice(1, 13).join(", ")}${g.ids.size > 13 ? ", ..." : ""})` : ""}`);
+  return `${all.slice(0, max).join("; ")}${all.length > max ? `; and ${all.length - max} more kinds` : ""}`;
+}
+
 export function verifyBuild(input: {
   effect: Effect;
   rows: BuildRow[];
@@ -628,7 +646,7 @@ export function verifyBuild(input: {
           if (v?.[kind] === undefined) continue;
           const want = expectedPercent(v[kind]!, kind, effect.unit, r);
           if (typeof want === "string") problems.push(`${where} step ${i + 1}: ${want}`);
-          else if (!near(st[kind], want, VALUE_TOLERANCE)) problems.push(`${where} step ${i + 1}: ${kind} ${formatValue(want)} % expected, ${st[kind] ?? "none"} read`);
+          else if (!near(st[kind], want, kind === "relative" ? relativeTolerance(want) : VALUE_TOLERANCE)) problems.push(`${where} step ${i + 1}: ${kind} ${formatValue(want)} % expected, ${st[kind] ?? "none"} read`);
         }
         for (const [k, layer] of [["width", "width"], ["transition", "trans"], ["accel", "accel"], ["decel", "decel"]] as const) {
           const want = s[k] ?? STEP_DEFAULTS[layer];
@@ -1227,7 +1245,7 @@ export async function buildPhaser(ctx: ToolContext, raw: BuildArgs): Promise<Ope
                 rep.problems = b.problems;
                 rep.implied = b.implied;
                 rep.phases = pl.effect.phaser.phase ? summarizePhases(s.rows, pl.members.map((m) => ({ sf: m.sfIndex, id: m.id }))) : null;
-                if (b.problems.length) return failed(name, `the built phaser does not match the request: ${b.problems.join("; ")}`, { problems: b.problems });
+                if (b.problems.length) return failed(name, `the built phaser does not match the request: ${mergeProblems(b.problems)}`, { problems: b.problems.slice(0, 20) });
                 return asRead({ name, status: "succeeded", op: "programmer", detail: { values: s.rows.length, implied: b.implied } });
               } catch (err) {
                 return readStepFromError(name, "programmer", err);

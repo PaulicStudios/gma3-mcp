@@ -158,10 +158,12 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
     else only = raw.cues.map((c, i) => String(Number(v.check(() => cueNumber(`cues[${i}]`, c)))));
   }
   let state: string[] | undefined;
-  if (raw.state !== undefined) {
+  const everyone = raw.state === "all";
+  if (everyone) state = [];
+  else if (raw.state !== undefined) {
     if (!Array.isArray(raw.state) || !raw.state.length) v.fail('state must list fixture ids or "a Thru b" ranges');
     else state = [...new Set(raw.state.flatMap((f, i) => v.check(() => expandFixtures(`state[${i}]`, f)) ?? []))];
-    if (state && state.length > 12) v.fail(`state: ${state.length} fixtures; at most 12 (one per lamp type or group is usually enough)`);
+    if (state && state.length > 12) v.fail(`state: ${state.length} fixtures; at most 12, or "all" (fixtures that do the same are shown together)`);
   }
   const ctx = v.check(() => inDataPool(ctx0, raw as { data_pool?: number }));
   if (!v.ok || sequence === undefined || !ctx) throw new ValidationError(v.errors.join("; "), "input");
@@ -189,6 +191,7 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
     if (wide.length) problems.push(`state: global or universal values in cue ${wide.slice(0, 10).join(", ")}${wide.length > 10 ? ", ..." : ""} apply to more fixtures than the one they are stored on; they are shown on that one only`);
     tracking = read.every((c) => c.tracking !== false);
     if (read.length && read.every((c) => c.tracking === null)) problems.push("whether the sequence tracks could not be read; tracking was assumed on");
+    if (everyone) state = [...new Set(read.flatMap((c) => c.parts.flatMap((p) => p.rows.map((r) => r.fixture.match(/^\d+/)?.[0] ?? r.fixture))))].sort((a, b) => Number(a) - Number(b) || (a < b ? -1 : 1));
     states = foldState(read, state, tracking);
   }
   const names: Names = { groups: {}, presets: {}, matricks: {} };
@@ -435,7 +438,7 @@ export const registerCueSheetTools: RegisterTools = (server, ctx) => {
       title: "Many cues of a sequence in one short table",
       description:
         "Read-only. The cues of a sequence (all, cues or from/to; up to 200 per call): name, note, trigger when it is not Go, fade, delay, out times and transition when they are set, the command, and the recipe lines in short (\"Group 31 < Preset 4.2 MAtricks 3 XBlock=2\": group, values, then only what differs from a plain line), with the names of the groups, presets and MAtricks once at the end. " +
-        "state: a few fixtures (up to 12, e.g. one per lamp type): what each of them does in every cue with tracking counted in, as preset or value per attribute; all of it at the first cue listed (~ marks what tracks in from an earlier one), after that only what is different from the cue listed before; * marks an effect, the relative layer is named on its own. It reads every cue from the start of the sequence. It is computed from stored data: a cue with Release ends what was before, after a Break it says unknown, as for values of a part with a TrackingDistance from the next cue on, and other running sequences are not seen. " +
+        "state: \"all\" or a few fixtures (up to 12): what each of them does in every cue with tracking counted in, as preset or value per attribute; all of it at the first cue listed (~ marks what tracks in from an earlier one), after that only what is different from the cue listed before; * marks an effect, the relative layer is named on its own. It reads every cue from the start of the sequence. It is computed from stored data: a cue with Release ends what was before, after a Break it says unknown, as for values of a part with a TrackingDistance from the next cue on, and other running sequences are not seen. " +
         "complete: false with problems when something could not be read. Every stored value: gma3_stored_values; the difference of two cues: gma3_cue_diff.",
       inputSchema: {
         ...dataPoolShape,
@@ -443,7 +446,7 @@ export const registerCueSheetTools: RegisterTools = (server, ctx) => {
         cues: z.array(z.union([z.number(), z.string()])).optional(),
         from: z.union([z.number(), z.string()]).optional(),
         to: z.union([z.number(), z.string()]).optional(),
-        state: z.array(z.union([z.number(), z.string()])).optional().describe("Fixtures whose tracked state is shown per cue."),
+        state: z.union([z.literal("all"), z.array(z.union([z.number(), z.string()]))]).optional().describe('Fixtures whose tracked state is shown per cue; "all": every fixture that stores something.'),
       },
     },
     async (args) => { try { return json(await cueSheet(ctx, args as Row)); } catch (err) { return failed(err); } },

@@ -176,3 +176,21 @@ re-import the plugin into that show and save it. There is no undo.
 
 Live-tested by silly82 on macOS with the keystroke restart (`test/live/load-show.live.ts`, 3/3, in its fork as bridge
 0.45.0); the OSC restart and the `saveNeeded` refusal are not live-tested yet (see the probe's open items).
+
+## Follow-ups in the same call
+
+`src/followup.ts` adds arguments to the tools that write cues, presets, groups, macros and timecode:
+
+- `save: true | "label"`: after a verified success the show is saved as `gma3_save_show` does (a text also makes a backup copy
+  with that label). The answer has `saved`; it starts with `NO` when the show was not saved, and the write itself is never
+  hidden by a failed save.
+- `wait_stopped: {timecode, seconds}` (also on `gma3_save_show`): waits until that timecode show stops playing. Still
+  playing after `seconds`, or not readable: refused, nothing sent.
+- `now` (recipe cue writes that cook: `gma3_store_recipe_cues`, `gma3_swap_preset`, `gma3_cook_recipes`): what every fixture
+  does in the written cues, tracking counted in, up to 40 cues. `now: false` leaves it out.
+
+## `gma3_change_log`
+
+Every call that may have written to the console adds one line to `~/.gma3-mcp/changes.jsonl` (`GMA3_CHANGE_LOG`: another file,
+or `0` for none): time, show, tool, outcome, summary and input. Text typed with the keyboard tools, dialog input and
+console variables are never written. The file stays on this computer; above 4 MB it moves to `changes.jsonl.1`.

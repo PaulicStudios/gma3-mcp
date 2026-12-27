@@ -55,6 +55,8 @@ const WORKFLOW_TOOLS = [
   "gma3_set_cue_trigger",
   "gma3_goto_cue",
   "gma3_delete_cue",
+  "gma3_swap_preset",
+  "gma3_change_log",
   "gma3_assign_to_executor",
   "gma3_label_executor",
   "gma3_fixture_attributes",
@@ -181,7 +183,7 @@ test("gma3_status reports the server build, and a server run from source carries
   assert.equal(status.bridge.connected, true);
   // SU-10: instructions on every start, without the stale warning on a current build.
   const instructions = client.getInstructions() ?? "";
-  assert.match(instructions, /Map from task to tools/);
+  assert.match(instructions, /Tools by task/);
   assert.doesNotMatch(instructions, /WARNING: this gma3-mcp server build is out of date/);
 });
 

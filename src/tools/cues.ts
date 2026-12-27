@@ -624,11 +624,11 @@ async function gotoCue(ctx: ToolContext, args: GotoArgs): Promise<OperationResul
 // Delete
 // ---------------------------------------------------------------------------
 
-interface DeleteArgs extends TargetArgs {
+export interface DeleteArgs extends TargetArgs {
   verify?: boolean;
 }
 
-async function deleteCue(ctx: ToolContext, args: DeleteArgs): Promise<OperationResult> {
+export async function deleteCue(ctx: ToolContext, args: DeleteArgs): Promise<OperationResult> {
   const op = "delete_cue";
   const v = new Validator();
   const target = validateTarget(v, args);
@@ -774,12 +774,21 @@ export const registerCueTools: RegisterTools = (server, ctx) => {
   server.registerTool(
     "gma3_delete_cue",
     {
-      title: "Delete one cue",
+      title: "Delete one cue or several",
       description:
         "Delete exactly one explicit cue with `Delete Sequence n Cue c /NoConfirmation`. Ranges (Thru, +) are rejected. Checks the cue exists first and refuses (nothing sent) when it does not. " +
+        `Batch form: cues (a list, with sequence) deletes up to 100; every one must exist, else nothing is sent; stops at the first failure; with timecode their goto events in that timecode show are removed first (any number per cue). ` +
         `Verifies by reading existence back: matched when gone, mismatched when it still exists, unavailable when unreadable. Does not change the selection or the programmer. Never retried. ${LOCK_CAVEAT}`,
-      inputSchema: { ...dataPoolShape, ...sequenceShape, ...cueShape, ...verifyShape },
+      inputSchema: {
+        ...dataPoolShape,
+        ...sequenceShape,
+        cue: cueShape.cue.optional(),
+        cues: z.array(z.union([z.number(), z.string()])).optional().describe("Several cues instead of cue."),
+        timecode: z.number().optional().describe("With cues: also remove their goto events from this timecode show."),
+        detail: z.boolean().optional(),
+        ...verifyShape,
+      },
     },
-    (args) => operation(() => deleteCue(inDataPool(ctx, args), args as DeleteArgs)),
+    (args) => operation(async () => (args.cues !== undefined || args.timecode !== undefined ? (await import("./cuework.js")).deleteCues(inDataPool(ctx, args), args.cues === undefined && args.cue !== undefined ? { ...args, cue: undefined, cues: [args.cue] } : args) : deleteCue(inDataPool(ctx, args), args as DeleteArgs))),
   );
 };

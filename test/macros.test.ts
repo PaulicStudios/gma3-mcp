@@ -520,6 +520,9 @@ test("gma3_macros lists the pool and reads one macro exactly, with its reference
   assert.equal(one.result.lines[1].name, "custom");
   assert.deepEqual(one.result.references.map((c: any) => c.refs), [[{ ref: "Sequence 1 Cue 2", status: "exists" }], [{ ref: "Group 9", status: "missing" }]]);
   assert.equal(one.result.running, null);
+  const part = await h.callJson("gma3_macros", { macro: 5, offset: 1, limit: 1 });
+  assert.deepEqual([part.result.lines.length, part.result.lines[0].name, part.result.totalLines, part.result.next], [1, "custom", 2, undefined]);
+  assert.equal((await h.callJson("gma3_macros", { macro: 5, limit: 1 })).result.next, 1);
   const missing = await h.callJson("gma3_macros", { macro: 99 });
   assert.equal(missing.result.exists, false);
 });

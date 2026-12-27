@@ -832,7 +832,11 @@ test("store_preset batch: a table of values per fixture becomes looks; equal row
     const no = await store({ mode: "selective", presets: [{ preset: "23.3", table }] });
     assert.equal(no.isError, true, JSON.stringify(table));
   }
+  const odd = await store({ mode: "selective", presets: [{ preset: "23.3", fixtures: [401, 402], table: { attributes: ["Dimmer"], rows: [[401, 1]] } }] });
+  assert.match(odd.text, /name different fixtures \(402\)/);
   const both = await store({ mode: "selective", presets: [{ preset: "23.3", intensity: 5, table: { attributes: ["Dimmer"], rows: [[401, 1]] } }] });
   assert.match(both.text, /not both/);
   assert.equal(con.commands.length, sent);
+  const alike = await store({ mode: "selective", presets: [{ preset: "23.4", fixtures: [401], table: { attributes: ["Dimmer"], unit: "percent", rows: [[401, 1]] } }] });
+  assert.doesNotMatch(alike.text, /name different fixtures|not both/);
 });

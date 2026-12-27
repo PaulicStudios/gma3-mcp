@@ -95,9 +95,16 @@ export function validatePresetItems(items: Array<Record<string, unknown>>): { it
       return { ...l, fixtures: ids ? selectionOf(list as unknown[]) : undefined };
     };
     if (raw.table !== undefined) {
-      if (raw.looks !== undefined || raw.presets !== undefined || raw.intensity !== undefined || raw.values !== undefined || raw.fixtures !== undefined) v.fail(`${path}: give table (its rows name the fixtures), or looks / fixtures / presets / intensity / values, not both`);
+      if (raw.looks !== undefined || raw.presets !== undefined || raw.intensity !== undefined || raw.values !== undefined) v.fail(`${path}: give table (its rows name the fixtures), or looks / fixtures / presets / intensity / values, not both`);
+      const listed = raw.fixtures === undefined ? undefined : idsOf(v, `${path}.fixtures`, raw.fixtures);
       raw = { ...raw, looks: tableLooks(v, `${path}.table`, raw.table), fixtures: undefined, table: undefined };
       if (!(raw.looks as unknown[]).length) return;
+      // fixtures next to a table says the same thing twice; accepted when it does.
+      if (listed) {
+        const rows = new Set((raw.looks as Array<{ fixtures?: unknown[] }>).flatMap((l) => (l.fixtures ?? []).flatMap((f) => { try { return expandFixtures("table", f); } catch { return []; } })));
+        const odd = [...new Set([...listed.filter((x) => !rows.has(x)), ...[...rows].filter((x) => !listed.includes(x))])];
+        if (odd.length) v.fail(`${path}: fixtures and the table's rows name different fixtures (${odd.slice(0, 8).join(", ")}${odd.length > 8 ? ", ..." : ""}); the rows are enough, leave fixtures out`);
+      }
     }
     const content: Record<string, unknown> = Object.fromEntries(CONTENT_KEYS.filter((k) => raw[k] !== undefined).map((k) => [k, raw[k]]));
     if (Array.isArray(raw.looks)) content.looks = (raw.looks as Array<Record<string, unknown>>).map((l, j) => toLook(l ?? {}, `${path}.looks[${j}]`, raw.fixtures));

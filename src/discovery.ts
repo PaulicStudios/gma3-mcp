@@ -19,8 +19,8 @@ export const TASK_TOOLS: ReadonlyArray<{ task: string; tools: readonly string[] 
   { task: "phasers (movement, colour)", tools: ["gma3_build_phaser", "gma3_phaser_release"] },
   { task: "cues, cue lists, chases", tools: ["gma3_store_cues", "gma3_edit_cues", "gma3_build_chase", "gma3_store_cue", "gma3_set_cue_timing", "gma3_set_cue_trigger", "gma3_cue_contents", "gma3_delete_cue"] },
   { task: "executors, playback", tools: ["gma3_assign_to_executor", "gma3_configure_executor", "gma3_configure_sequence", "gma3_playback", "gma3_goto_cue", "gma3_set_fader"] },
-  { task: "speed masters, tempo sync", tools: ["gma3_configure_speed_master", "gma3_speed_master_action", "gma3_speed_masters", "gma3_tempo_sync_status", "gma3_configure_tempo_sync"] },
-  { task: "recipes, many cues per call", tools: ["gma3_recipes", "gma3_edit_recipe", "gma3_store_recipe_cues", "gma3_cook_recipes", "gma3_edit_phaser_recipe"] },
+  { task: "speed, tempo sync", tools: ["gma3_configure_speed_master", "gma3_speed_master_action", "gma3_speed_masters", "gma3_tempo_sync_status", "gma3_configure_tempo_sync"] },
+  { task: "recipes, many cues per call", tools: ["gma3_recipes", "gma3_edit_recipe", "gma3_swap_preset", "gma3_store_recipe_cues", "gma3_cook_recipes", "gma3_edit_phaser_recipe"] },
   { task: "macros, dialogs", tools: ["gma3_store_macro", "gma3_edit_macro_line", "gma3_run_macro", "gma3_macros", "gma3_dialog"] },
   { task: "console variables ($name)", tools: ["gma3_variables", "gma3_set_variable"] },
   { task: "tags, kill types, tagged objects", tools: ["gma3_tags", "gma3_assign_tag", "gma3_store_tag", "gma3_delete_tag", "gma3_configure_tag"] },
@@ -28,7 +28,7 @@ export const TASK_TOOLS: ReadonlyArray<{ task: string; tools: readonly string[] 
   { task: "DMX output, Art-Net, sACN", tools: ["gma3_dmx_output", "gma3_configure_dmx_output", "gma3_dmx", "gma3_fixture_output", "gma3_network_output"] },
   { task: "OSC", tools: ["gma3_osc", "gma3_configure_osc", "gma3_test_osc_input"] },
   { task: "save, load, list shows; undo", tools: ["gma3_save_show", "gma3_load_show", "gma3_show_files", "gma3_undo"] },
-  { task: "cue sheet, stored values, usage, what changed", tools: ["gma3_cue_sheet", "gma3_stored_values", "gma3_preset_usage", "gma3_snapshot", "gma3_cue_diff", "gma3_tracking_leaks"] },
+  { task: "cue sheet, stored values, usage, what changed", tools: ["gma3_cue_sheet", "gma3_stored_values", "gma3_preset_usage", "gma3_snapshot", "gma3_change_log", "gma3_cue_diff", "gma3_tracking_leaks"] },
   { task: "pool objects, filters, appearances", tools: ["gma3_pool_objects", "gma3_store_filter", "gma3_set_appearance", "gma3_pool_details"] },
   { task: "read show data, live state", tools: ["gma3_objects", "gma3_get_object", "gma3_list_children", "gma3_programmer", "gma3_fixture_attributes", "gma3_cues", "gma3_sequences", "gma3_pool_usage"] },
 ];
@@ -60,20 +60,23 @@ export const BATCH_TOOLS: ReadonlyArray<{ tool: string; list: string }> = [
   { tool: "gma3_set_property", list: "refs" },
 ];
 
-const BATCH_NOTE = `Many objects at once: ${BATCH_TOOLS.map((b) => `${b.tool} (${b.list})`).join(", ")} take a list per call (per-item checks, read-back, one line each); never loop over them in Lua.`;
+const BATCH_NOTE = `Many objects at once: ${BATCH_TOOLS.map((b) => `${b.tool} (${b.list})`).join(", ")} take a list per call; never loop over them in Lua.`;
 
-const OBSERVE_NOTE = `Watching over time: ${OBSERVING_TOOLS.map((o) => `${o.tool} (${o.what})`).join(", ")}. They sample server-side; never write a Lua waiting or polling loop (gma3_lua has a 5 s budget).`;
+const OBSERVE_NOTE = `Watching over time: ${OBSERVING_TOOLS.map((o) => `${o.tool} (${o.what})`).join(", ")}. So never write a Lua waiting or polling loop.`;
+
+const FOLLOW_NOTE = "Writes take save and wait_stopped; recipe cue writes answer with `now` (what every fixture does then).";
 
 /** The server instructions: sent on every start; a stale build's warning comes first. */
 export function serverInstructions(staleWarning?: string): string {
   const map = TASK_TOOLS.map((t) => `- ${t.task}: ${t.tools.join(", ")}`).join("\n");
   return [
     ...(staleWarning ? [staleWarning, ""] : []),
-    "gma3-mcp controls a grandMA3 console. Structured tools check first, never retry, report steps and read back. Map from task to tools:",
+    "gma3-mcp controls a grandMA3 console. Structured tools check first and read back, never retry. Tools by task:",
     map,
     BATCH_NOTE,
+    FOLLOW_NOTE,
     OBSERVE_NOTE,
-    "Fallbacks, only for what no structured tool covers: gma3_command (syntax: gma3_help) and gma3_lua (off by default, short scripts). gma3_status: bridge and build.",
+    "Fallbacks, only for what no structured tool covers: gma3_command (syntax: gma3_help) and gma3_lua (off by default). gma3_status: bridge and build.",
   ].join("\n");
 }
 

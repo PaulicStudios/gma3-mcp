@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { condense, fixtureRanges, groupFixtures, presetNumber, roundNumber, shortenResult, shortForm, toTable, fullAnswers } from "../src/shorten.ts";
+import { condense, fixtureRanges, groupFixtures, presetNumber, roundNumber, shortenResult, shortForm, toTable, fullAnswers, shortLines, cueSheetForm, storedValuesForm } from "../src/shorten.ts";
 
 const result = (o: unknown, isError?: boolean) => ({ content: [{ type: "text" as const, text: JSON.stringify(o) }], ...(isError ? { isError } : {}) });
 const read = (r: { content: Array<{ text: string }> }) => JSON.parse(r.content[0].text);
@@ -183,7 +183,7 @@ test("a write with any failed, unverified or odd part keeps its steps, items and
 
 test("save_show: name, size and time from the summary; a failed read-back stays whole", () => {
   const full = { operation: "save_show", outcome: "succeeded", summary: "Saved A.show (10 bytes, 2026-01-01 10:00:00 console time).", current: "A", dialog: "none (x)", path: "/shows", target: { name: "A" }, verification: { status: "matched", checked: "A.show", expected: { file: "A.show" }, actual: { size: 10 } }, file: { size: 10 }, previous: { current: "A" }, steps: [{ name: "save", status: "succeeded" }], hook: { started: true } };
-  assert.deepEqual(shortForm("gma3_save_show", full), { operation: "save_show", outcome: "succeeded", summary: full.summary, current: "A", verification: { status: "matched", checked: "A.show" }, hook: { started: true } });
+  assert.deepEqual(shortForm("gma3_save_show", full), { outcome: "succeeded", summary: full.summary, verification: { status: "matched" }, hook: { started: true } });
   const bad = { ...full, verification: { ...full.verification, status: "unavailable" } };
   assert.deepEqual(shortForm("gma3_save_show", bad), bad);
 });
@@ -325,4 +325,38 @@ test("types, programmer references, timecode steps: only what says something", (
   const added = { name: "add", status: "succeeded", detail: { added: [{ time: 1, note: "", cue: 3 }] } };
   assert.equal((shortForm("gma3_edit_timecode", wrote({ steps: [added] })) as any).steps, undefined);
   assert.equal((shortForm("gma3_edit_timecode", wrote({ steps: [{ ...added, note: "said" }] })) as any).steps.length, 1);
+});
+
+test("recipe lines: one group or the same presets joined, the order kept, own settings in brackets", () => {
+  assert.equal(shortLines(["Group 31 < Preset 4.2", "Group 31 < Preset 6.1 XBlock=2", "Group 32 < Preset 4.2", "Group 32 < Preset 6.1 XBlock=2"]), "31+32 < 4.2, 6.1 (XBlock=2)");
+  assert.equal(shortLines(["Group 31 < Preset 4.2", "Group 32 < Preset 4.3", "Group 31 < Preset 6.1"]), "31 < 4.2; 32 < 4.3; 31 < 6.1", "a later line wins, so it does not move up");
+  assert.equal(shortLines(["Group 31 < Preset 4.2", "odd line"]), "31 < 4.2; odd line");
+});
+
+test("cue sheet: fixtures that do the same together; a state that is not text stays", () => {
+  const s = cueSheetForm({ cues: [{ cue: "1", lines: ["Group 1 < Preset 4.2"], state: { 1: "ColorRGB_B,ColorRGB_G,ColorRGB_R Preset 4.2", 2: "ColorRGB_B,ColorRGB_G,ColorRGB_R Preset 4.2", 3: "Dimmer 0" } }], stateLegend: "~ tracks in" }) as any;
+  assert.equal(s.cues[0].state, "1-2: RGB P4.2 | 3: Dimmer 0");
+  assert.match(s.legend, /own settings.*~ tracks in/);
+  assert.deepEqual((cueSheetForm({ cues: [{ cue: "1", state: { 1: { odd: 1 } } }] }) as any).cues[0].state, { 1: { odd: 1 } });
+});
+
+test("stored values: an effect as one text; rows that differ only in the phase joined, other differences not", () => {
+  const wave = (phase: number, speed = 1) => ({ steps: 2, stepValues: [0, 100], stepWidth: [100, 100], speed, phase, preset: 'Preset 21.3 "wave"' });
+  const s = storedValuesForm({ values: [{ ref: "Cue 1", rows: [{ fixtures: "1", Dimmer: wave(0) }, { fixtures: "2", Dimmer: wave(180) }, { fixtures: "3", Dimmer: wave(0, 2) }] }] }) as any;
+  assert.deepEqual(s.values[0].rows, [{ Dimmer: "0/100, speed 1, phase 0; 180, = P21.3", fixtures: "1; 2" }, { fixtures: "3", Dimmer: "0/100, speed 2, phase 0, = P21.3" }]);
+  assert.deepEqual(s.presets, { "21.3": "wave" });
+  const two = storedValuesForm({ values: [{ ref: "x", rows: [{ fixtures: "1", Pan: wave(0), Tilt: wave(90) }, { fixtures: "2", Pan: wave(180), Tilt: wave(270) }] }] }) as any;
+  assert.equal(two.values[0].rows.length, 2, "two phases per fixture are not joined");
+});
+
+test("cues: the cue's own number, never the address, which holds the next cue's", () => {
+  const s = shortForm("gma3_cues", { total: 1, count: 1, offset: 0, items: [{ name: "A", class: "Cue", index: 3, addr: "Sequence 1 Cue 2", childCount: 1, fields: { No: "1.000", Name: "A" } }] });
+  assert.equal(JSON.stringify(s).includes("Cue 2"), false);
+  assert.match(JSON.stringify(s), /"cue":"1(\.000)?"/);
+});
+
+test("snapshot: cues that changed alike in one row", () => {
+  const s = shortForm("gma3_snapshot", { changed: ["1", "2", "3"].map((c) => ({ ref: `Sequence 1 Cue ${c}`, name: c, what: ["times"] })).concat([{ ref: "Preset 4.1", name: "r", what: ["name"] }]) });
+  assert.match(JSON.stringify(s), /Sequence 1 Cue 1, 2, 3/);
+  assert.match(JSON.stringify(s), /Preset 4\.1/);
 });

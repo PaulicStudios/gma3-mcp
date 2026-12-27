@@ -360,7 +360,7 @@ export function summarizeShow(show: ReturnType<typeof presentShow>, maxProblems 
   };
 }
 
-export async function readTimecodes(ctx: ToolContext, raw: { timecode?: unknown; fps?: unknown; slots?: boolean; summary?: boolean }): Promise<unknown> {
+export async function readTimecodes(ctx: ToolContext, raw: { timecode?: unknown; fps?: unknown; slots?: boolean; summary?: boolean; cues?: unknown; from?: unknown; until?: unknown }): Promise<unknown> {
   const bridge = ctx.bridge;
   const t = ctx.requestTimeoutMs;
   const fps = fpsOf("fps", raw.fps);
@@ -374,6 +374,18 @@ export async function readTimecodes(ctx: ToolContext, raw: { timecode?: unknown;
     const r = await readTimecode(bridge, n, t);
     if (!r) return { timecode: n, exists: false };
     const show = presentShow(r, fps);
+    const v = new Validator();
+    const cues = raw.cues === undefined ? undefined : new Set((raw.cues as unknown[]).map((c, i) => Number(v.check(() => cueNumber(`cues[${i}]`, c)))));
+    const from = raw.from === undefined ? undefined : parseTime("from", raw.from, fps).raw;
+    const until = raw.until === undefined ? undefined : parseTime("until", raw.until, fps).raw;
+    if (!v.ok) throw new ValidationError(v.errors.join("; "), "cues");
+    if (raw.summary && (cues || from !== undefined || until !== undefined)) throw new ValidationError("summary lists no events: leave out cues, from and until", "summary");
+    if (cues || from !== undefined || until !== undefined) {
+      for (const tr of show.tracks) tr.events = tr.events.filter((e) => (!cues || (e.cue !== undefined && "cue" in e.cue && typeof e.cue.cue === "number" && cues.has(e.cue.cue))) && (from === undefined || (e.raw !== null && e.raw >= from)) && (until === undefined || (e.raw !== null && e.raw <= until)));
+      const found = new Set(show.tracks.flatMap((tr) => tr.events.map((e) => (e.cue && "cue" in e.cue ? e.cue.cue : null))));
+      const missing = [...(cues ?? [])].filter((c) => !found.has(c));
+      Object.assign(out, { listed: show.tracks.reduce((n, tr) => n + tr.events.length, 0), ...(missing.length ? { cuesWithoutEvent: missing } : {}) });
+    }
     Object.assign(out, raw.summary ? summarizeShow(show) : show);
   }
   if (raw.slots) {
@@ -1072,6 +1084,9 @@ export const registerTimecodeTools: RegisterTools = (server, ctx) => {
         timecode: z.number().optional(),
         fps: z.number().optional(),
         slots: z.boolean().optional(),
+        cues: z.array(z.union([z.number(), z.string()])).optional().describe("Only the events of these cues."),
+        from: timeSchema.optional().describe("Only events from this time on."),
+        until: timeSchema.optional(),
         summary: z.boolean().optional().describe("With timecode: per track its target, the number of events per action and the first and last time, without the events. Start with this: a long show's full listing is large."),
       },
     },

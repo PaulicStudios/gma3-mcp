@@ -925,7 +925,7 @@ test("SU-14 a look with a phaser: built in Preview after the look's values, chec
     assert.equal(isError, false, JSON.stringify(result).slice(0, 3000));
     assert.equal(result.cues[0].verification, "matched");
     const pre = c.commands.slice(c.commands.indexOf("[P] At 100") + 1);
-    assert.deepEqual(pre.slice(0, 6), ["[P] Step 1", '[P] Attribute "ColorRGB_R" At Absolute 100', "[P] Step 2", '[P] Attribute "ColorRGB_R" At Absolute 0', "[P] At Speed 120", "[P] At Phase 0 Thru 180"]);
+    assert.deepEqual(pre.slice(0, 6), ["[P] Step 1", '[P] Attribute "ColorRGB_R" At Absolute Percent 100', "[P] Step 2", '[P] Attribute "ColorRGB_R" At Absolute Percent 0', "[P] At Speed 120", "[P] At Phase 0 Thru 180"]);
     // A phaser that does not take (the console refuses the phase) is a mismatch and the cue is not stored.
     c.reject = /^At Phase/;
     const bad = await h.callJson("gma3_store_cues", { sequence: 967, mode: "create", exclusive: true, cues: [{ cue: 1, fixtures: "101 + 102", phaser: { steps: [{ values: { ColorRGB_R: 100 } }, { values: { ColorRGB_R: 0 } }], phaser: { phase: { from: 0, to: 180 } } } }] });

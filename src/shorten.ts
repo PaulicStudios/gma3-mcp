@@ -280,7 +280,10 @@ function editRecipe(r: Json): Json {
     unchangedLines: after.length - changedAfter.length,
   };
   const c = r.coverage;
-  if (isObject(c) && isObject(c.before) && isObject(c.after) && text(c.before) === text(c.after)) out.coverage = { unchanged: true, ...c.after };
+  if (isObject(c) && isObject(c.before) && isObject(c.after)) out.coverage = text(c.before) === text(c.after) ? "the same fixtures and attributes as before" : c;
+  if (isObject(r.target)) out.target = r.target.ref ?? r.target;
+  if (typeof out.summary === "string" && /^\w+ succeeded\. read-back matched\.$/.test(out.summary)) delete out.summary;
+  if (isObject(r.intended)) out.intended = without(r.intended, "commands", "line");
   return out;
 }
 
@@ -506,7 +509,11 @@ const tags = (r: Json): Json => (text(r).includes("protectUnreadable\":") ? r : 
 function saveShow(r: Json): Json {
   if (!cleanWrite(r)) return r;
   const out = without(write(r), "target", "file", "previous", "path");
-  out.verification = without(r.verification as Json, "expected", "actual");
+  out.verification = { status: "matched" };
+  delete out.operation;
+  // The summary names the show and the backup.
+  if (typeof r.summary === "string" && typeof r.current === "string" && r.summary.includes(r.current)) delete out.current;
+  if (isObject(r.backup) && typeof r.backup.path === "string" && String(r.summary).includes(r.backup.path)) delete out.backup;
   if (typeof r.dialog === "string" && r.dialog.startsWith("none")) delete out.dialog;
   return out;
 }
@@ -656,6 +663,204 @@ function refusal(r: Json): Json {
 }
 
 // ---------------------------------------------------------------------------
+// Cue sheet, stored values, timecode, attributes, snapshot
+// ---------------------------------------------------------------------------
+
+/** Consecutive recipe lines of one group, then consecutive groups with the same presets, as one entry each: "31+32 < 4.2, 6.1". Their order (a later line wins) is kept. */
+export function shortLines(lines: readonly string[]): string {
+  const runs: Array<{ groups: string[]; values: string[] }> = [];
+  for (const l of lines) {
+    const m = l.match(/^Group (\d+) < Preset ([\d.]+)(?: (.*))?$/);
+    if (!m) { runs.push({ groups: [], values: [l] }); continue; }
+    const value = `${m[2]}${m[3] ? ` (${m[3]})` : ""}`;
+    const last = runs[runs.length - 1];
+    if (last?.groups[0] === m[1]) last.values.push(value);
+    else runs.push({ groups: [m[1]], values: [value] });
+  }
+  const out: typeof runs = [];
+  for (const r of runs) {
+    const last = out[out.length - 1];
+    if (r.groups.length && last?.groups.length && text(last.values) === text(r.values)) last.groups.push(...r.groups);
+    else out.push({ groups: [...r.groups], values: r.values });
+  }
+  return out.map((r) => (r.groups.length ? `${r.groups.join("+")} < ${r.values.join(", ")}` : r.values.join(", "))).join("; ");
+}
+
+/** The three colour channels under one name; presets as P4.2. */
+const shortState = (s: string): string => s.replace(/\bColorRGB_([RGB]),ColorRGB_([RGB]),ColorRGB_([RGB])(?=[, ])/g, (m, a, b, c) => (new Set([a, b, c]).size === 3 ? "RGB" : m)).replace(/\bPreset (?=\d)/g, "P");
+
+/** What each fixture does, with the fixtures that do the same together: "101-106: Dimmer P21.1*; 301: ...". */
+function shortStates(state: Json): string | Json {
+  const { unsure, ...by } = state;
+  if (!Object.values(by).every((x) => typeof x === "string")) return state;
+  const groups = new Map<string, string[]>();
+  for (const [f, x] of Object.entries(by)) { const k = shortState(String(x)); groups.set(k, [...(groups.get(k) ?? []), f]); }
+  return [...[...groups].map(([k, ids]) => `${fixtureRanges(ids)}: ${k}`), ...(unsure !== undefined ? [String(unsure)] : [])].join(" | ");
+}
+
+const LINES_LEGEND = "lines: group < presets in line order, (own settings of a line)";
+export function cueSheetForm(r: Json): Json {
+  if (!Array.isArray(r.cues)) return r;
+  const cell = (c: Json): Json => {
+    const out = { ...c };
+    if (Array.isArray(c.lines) && c.lines.every((l) => typeof l === "string")) out.lines = shortLines(c.lines as string[]);
+    if (isObject(c.state)) out.state = shortStates(c.state);
+    for (const [k, v] of Object.entries(c)) if (/^part \d+$/.test(k) && isObject(v)) out[k] = cell(v);
+    return out;
+  };
+  const cues = r.cues.map((c) => (isObject(c) ? cell(c) : c));
+  const legend = [...(cues.some((c) => isObject(c) && "lines" in c) ? [LINES_LEGEND] : []), ...(typeof r.stateLegend === "string" ? [`state: P = preset; ${r.stateLegend}`] : [])].join(". ");
+  return { ...without(r, "stateLegend"), cues, ...(legend ? { legend } : {}) };
+}
+
+const num = (x: unknown): string => (typeof x === "number" ? String(roundNumber(x)) : "-");
+const perStep = (xs: unknown[]): string => (xs.every((x) => text(x) === text(xs[0])) ? num(xs[0]) : xs.map(num).join("/"));
+/** The phase is marked, so that rows that differ only in it can be joined. */
+const PHASE = "\u0001";
+/** A phaser in one text: "0/100, speed 0.271, phase 120, measure 200, relative 5/-5 = P21.3". Width and transition are named when not 100, accel and decel when not 0. */
+function effectText(v: Json): unknown {
+  if (typeof v.steps !== "number" || !Array.isArray(v.stepValues)) return v;
+  const { steps, stepValues, stepRelative, stepWidth, stepTransition, stepAccel, stepDecel, stepPresets, speed, phase, measure, speedMaster, preset, relPreset, ...more } = v;
+  const list = (x: unknown): unknown[] | undefined => (Array.isArray(x) ? x : undefined);
+  const out: string[] = [];
+  const values = stepValues as unknown[];
+  if (values.some((x) => x !== null)) out.push(values.map(num).join("/"));
+  if (list(stepRelative)) out.push(`relative ${list(stepRelative)!.map(num).join("/")}`);
+  if (!out.length) out.push(`${steps} steps`);
+  if (list(stepPresets)) out.push(`step presets ${list(stepPresets)!.map((x) => x ?? "-").join(" / ")}`);
+  const layer = (name: string, xs: unknown, plain: number) => { const l = list(xs); if (l && !l.every((x) => x === plain)) out.push(`${name} ${perStep(l)}`); };
+  layer("width", stepWidth, 100);
+  layer("transition", stepTransition, 100);
+  if (list(stepAccel) && text(stepAccel) === text(stepDecel)) layer("accel+decel", stepAccel, 0);
+  else { layer("accel", stepAccel, 0); layer("decel", stepDecel, 0); }
+  if (speed !== undefined) out.push(`speed ${num(speed)}`);
+  if (speedMaster !== undefined) out.push(`speedMaster ${num(speedMaster)}`);
+  if (phase !== undefined) out.push(`phase ${PHASE}${num(phase)}${PHASE}`);
+  if (measure !== undefined && measure !== 100) out.push(`measure ${num(measure)}`);
+  if (preset !== undefined) out.push(`= ${String(preset)}`);
+  if (relPreset !== undefined) out.push(`relative = ${String(relPreset)}`);
+  for (const [k, x] of Object.entries(more)) out.push(`${k} ${typeof x === "number" ? num(x) : typeof x === "string" ? x : text(x)}`);
+  return out.join(", ");
+}
+
+/** Stored values: effects as one text, a preset's name once at the end, fixtures that differ only in the phase in one row. */
+export function storedValuesForm(r: Json): Json {
+  if (!Array.isArray(r.values)) return r;
+  // A number with two names (two data pools) keeps them where they are.
+  const names = new Map<string, Set<string>>();
+  for (const m of text(r.values).matchAll(/Preset (\d+\.\d+) \\"((?:[^"\\]|\\\\.)*?)\\"/g)) names.set(m[1], (names.get(m[1]) ?? new Set()).add(m[2]));
+  const used: Json = {};
+  const plain = (s: string): string => s.replace(/\bPreset (\d+\.\d+) "([^"]*)"/g, (m, no: string, name: string) => { if (names.get(no)?.size !== 1) return m; used[no] = name; return `P${no}`; });
+  const cell = (v: unknown): unknown => {
+    const x = isObject(v) ? effectText(v) : v;
+    return typeof x === "string" ? plain(x) : Array.isArray(x) ? x.map(cell) : isObject(x) ? mapValues(x, cell) : x;
+  };
+  let joined = false;
+  const values = r.values.map((s) => {
+    if (!isObject(s) || !Array.isArray(s.rows) || !s.rows.every(isObject)) return s;
+    const rows = (s.rows as Json[]).map((row) => mapValues(row, (v, k) => (k === "fixtures" || k === "mode" || k === "fixtureType" ? v : cell(v))));
+    const groups = new Map<string, Json[]>();
+    const marked = new RegExp(`${PHASE}[^${PHASE}]*${PHASE}`, "g");
+    for (const row of rows) { const k = text(without(row, "fixtures")).replaceAll("\\u0001", PHASE).replace(marked, PHASE); groups.set(k, [...(groups.get(k) ?? []), row]); }
+    const strip = (v: unknown): unknown => (typeof v === "string" ? v.replaceAll(PHASE, "") : Array.isArray(v) ? v.map(strip) : isObject(v) ? mapValues(v, strip) : v);
+    const phases = (v: unknown): string[] => [...text(v).replaceAll("\\u0001", PHASE).matchAll(new RegExp(`${PHASE}([^${PHASE}]*)${PHASE}`, "g"))].map((m) => m[1]);
+    return {
+      ...s,
+      rows: [...groups.values()].flatMap((g) => {
+        // One list of phases per row: every effect of a fixture must have the same phase.
+        if (g.length < 2 || !g.every((row) => new Set(phases(without(row, "fixtures"))).size === 1)) return g.map((row) => strip(row) as Json);
+        joined = true;
+        const all = g.map((row) => phases(without(row, "fixtures"))[0]).join("; ");
+        const put = (v: unknown): unknown => (typeof v === "string" ? v.replace(marked, all) : Array.isArray(v) ? v.map(put) : v);
+        return [{ ...mapValues(without(g[0], "fixtures"), put), fixtures: g.map((row) => row.fixtures).join("; ") }];
+      }),
+    };
+  });
+  return {
+    ...r,
+    values,
+    ...(Object.keys(used).length ? { presets: used } : {}),
+    ...(joined ? { phases: 'fixtures "a; b" with phase "0; 120": a has 0, b has 120' } : {}),
+  };
+}
+
+/** Events as time, cue and action; the settings only with detail: true. */
+function timecodes(r: Json): Json {
+  if (!Array.isArray(r.tracks)) return r;
+  const out = without(r, "source", "playback", "recording", "frameReadout", "groups", "summaryNote");
+  const seq = (tr: Json) => tr.sequence;
+  out.tracks = r.tracks.map((tr) => {
+    if (!isObject(tr)) return tr;
+    const t = without(tr, "target", "ranges");
+    if (isObject(tr.target) && (tr.target.class !== "Sequence" || tr.target.invalid)) t.target = tr.target;
+    else if (!tr.target) t.target = null;
+    if (Array.isArray(tr.events)) t.events = tr.events.map((e) => {
+      if (!isObject(e)) return e;
+      const { seconds, action, token, cue, status, executeCommand, index } = e;
+      const c = isObject(cue) ? (cue.invalid ? "invalid" : cue.sequence === seq(tr) ? cue.cue : `Sequence ${String(cue.sequence)} Cue ${String(cue.cue)}`) : undefined;
+      return { seconds, ...(c !== undefined ? { cue: c } : {}), ...(action ? { action } : { token, index }), ...(status && !action ? { status } : {}), ...(executeCommand === false ? { executeCommand } : {}) };
+    });
+    return t;
+  });
+  if (Array.isArray(out.problems) && !out.problems.length) delete out.problems;
+  if (out.locked === false) delete out.locked;
+  return out;
+}
+
+/** The channel list repeats what each attribute's row says about its DMX; kept where it says more. */
+function fixtureAttributes(r: Json): Json {
+  const out = without(r, "tool");
+  const rows = Array.isArray(r.attributes) ? r.attributes.filter(isObject) : [];
+  const covered = new Set(rows.map((a) => (isObject(a.dmx) ? a.dmx.rtIndex : undefined)));
+  if (Array.isArray(r.channels)) {
+    const more = r.channels.filter((c) => !(isObject(c) && covered.has(c.rtIndex)));
+    // A page or a selection of attributes: the other channels were not asked for.
+    if (r.filtered === true || !more.length || rows.length < Number(r.total ?? r.rtChannelCount ?? 0)) delete out.channels;
+    else out.channels = more;
+  }
+  if (rows.length) out.attributes = rows.map((a) => {
+    const x = without(a, "color", "attributeIndex", ...(a.dmxChannel === null ? ["dmxChannel"] : []), ...(a.featureGroup === a.feature ? ["featureGroup"] : []), ...(a.pretty === a.attribute ? ["pretty"] : []));
+    if (Array.isArray(a.channelFunctions) && a.channelFunctions.length === 1 && a.channelFunctions[0] === a.channelFunction) delete x.channelFunctions;
+    if (isObject(a.dmx)) x.dmx = [a.dmx.coarse, a.dmx.fine, a.dmx.ultra].filter(Boolean).join(" + ");
+    return x;
+  });
+  return out;
+}
+
+/** Cues and presets that changed in the same way in one row. */
+function snapshotForm(r: Json): Json {
+  if (!Array.isArray(r.changed) || r.changed.length < 4 || !r.changed.every((c) => isObject(c) && typeof c.ref === "string")) return r;
+  const groups = new Map<string, { head: string; ids: string[]; rest: Json }>();
+  for (const c of r.changed as Json[]) {
+    const m = String(c.ref).match(/^(.*(?:Cue|Preset)) (\S+)$/);
+    if (!m) return r;
+    const rest = without(c, "ref", "name");
+    const k = `${m[1]}|${text(rest)}`;
+    const g = groups.get(k);
+    if (g) g.ids.push(m[2]);
+    else groups.set(k, { head: m[1], ids: [m[2]], rest });
+  }
+  return { ...r, changed: [...groups.values()].map((g) => ({ ref: `${g.head} ${g.ids.join(", ")}`, ...g.rest })) };
+}
+
+/** A cue listing: the console's address of a cue holds the number of the cue after it, so it is left out. */
+function cues(r: Json): Json {
+  if (Array.isArray(r.sequences)) return { ...r, sequences: r.sequences.map((x) => (isObject(x) ? cues(x) : x)) };
+  if (!Array.isArray(r.items)) return r;
+  const items = r.items.map((i) => {
+    if (!isObject(i)) return i;
+    const f = isObject(i.fields) ? i.fields : {};
+    const { No, Name, ...others } = f;
+    const { fields: _f, addr: _a, addrNative: _n, index: _i, class: cls, childCount, name, ...rest } = i;
+    return { cue: No ?? null, name, ...(Name !== undefined && Name !== name ? { Name } : {}), ...(cls !== "Cue" && cls !== undefined ? { class: cls } : {}), ...(typeof childCount === "number" && childCount > 1 ? { parts: childCount } : {}), ...rest, ...Object.fromEntries(Object.entries(others).filter(([, v]) => v !== "")) };
+  });
+  const { items: _x, ...head } = r;
+  if (head.offset === 0) delete head.offset;
+  if (head.total === head.count) delete head.total;
+  return { ...head, items };
+}
+
+// ---------------------------------------------------------------------------
 // Which tool gets which form
 // ---------------------------------------------------------------------------
 
@@ -675,7 +880,7 @@ export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
   gma3_status: { first: status },
   gma3_objects: { first: listing },
   gma3_list_children: { first: listing },
-  gma3_cues: { first: listing },
+  gma3_cues: { first: cues },
   gma3_sequences: { first: listing },
   gma3_pool: { first: listing },
   gma3_executors: { first: executors },
@@ -695,7 +900,7 @@ export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
   gma3_pool_objects: { first: write },
   gma3_clone_fixtures: { first: write },
   gma3_save_show: { first: saveShow },
-  gma3_fixture_attributes: { first: (r) => without(r, "tool") },
+  gma3_fixture_attributes: { first: fixtureAttributes },
   // Metres: 5 decimals keep a pose exact enough to write it back (the console's own read-back check is 0.1 mm).
   gma3_fixture_positions: { first: (r) => without(r, "axes", ...(allSucceeded(r.steps) ? ["steps"] : [])), decimals: 5 },
   gma3_programmer: { first: programmer },
@@ -704,10 +909,12 @@ export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
   gma3_edit_cues: { first: editCues },
   gma3_group_switch: { first: operation() },
   gma3_aim: { first: (r) => without(operation()(r), "operation", "outcome", "verification") },
-  gma3_cue_sheet: {},
-  gma3_snapshot: {},
+  gma3_cue_sheet: { first: cueSheetForm },
+  gma3_snapshot: { first: snapshotForm },
+  gma3_swap_preset: { first: (r) => without(operation()(r), "cues") },
+  gma3_change_log: {},
   gma3_build_timecode: { first: buildTimecode },
-  gma3_stored_values: { group: false },
+  gma3_stored_values: { first: storedValuesForm, group: false },
   gma3_layouts: { first: layouts, decimals: 5 },
   // What a scan never searches is in the description; what this one did not read is in complete and coverage.
   gma3_preset_usage: { first: (r) => ({ ...without(r, "tool", "consoleReferenceNote"), ...(Array.isArray(r.limitations) ? { limitations: r.limitations.filter((l) => !USAGE_LIMITS.test(String(l))) } : {}) }) },
@@ -745,7 +952,7 @@ export const SHORT_FORMS: Readonly<Record<string, Shape>> = {
   gma3_observe_values: { first: (r) => without(r, "tool") },
   gma3_observe_tempo: { first: (r) => without(r, "tool") },
   gma3_show_files: { first: (r) => without(r, "tool") },
-  gma3_timecodes: { decimals: 5 },
+  gma3_timecodes: { first: timecodes, decimals: 5 },
   gma3_timecode_transport: { first: operation(), decimals: 5 },
   gma3_edit_timecode: { first: operation(), decimals: 5 },
   gma3_agenda: { first: (r) => without(r, "tool") },

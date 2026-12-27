@@ -218,6 +218,7 @@ export const registerInspectionTools: RegisterTools = (server, ctx: ToolContext)
       inputSchema: {
         fixture: z.union([z.number(), z.string()]).describe('Fixture ID (101), subfixture ("501.3") or command reference ("Fixture 501.3"). One (sub)fixture only.'),
         include_channel_sets: z.boolean().optional().describe("Include each channel function's ChannelSets (named ranges such as gobo slots). Default false."),
+        attributes: z.array(z.string()).optional().describe('Only these attributes, e.g. ["Zoom"]; much shorter than the whole list.'),
         ...pageShape(100, 500),
       },
     },
@@ -228,7 +229,18 @@ export const registerInspectionTools: RegisterTools = (server, ctx: ToolContext)
         const { limit, offset } = pageArgs(v, args, 100, 500);
         if (!v.ok || !ref) return validationError("gma3_fixture_attributes", v.errors);
         const includeSets = args.include_channel_sets === true;
-        const res = await op(bridge, "fixtureAttributes", { ref, limit, offset, includeChannelSets: includeSets }, timeoutMs);
+        const only = args.attributes === undefined ? undefined : new Set(args.attributes.map((a) => a.toLowerCase()));
+        if (only && !only.size) return validationError("gma3_fixture_attributes", ["attributes must not be empty"]);
+        if (only && args.offset) return validationError("gma3_fixture_attributes", ["give attributes or offset, not both"]);
+        const res = await op(bridge, "fixtureAttributes", { ref, limit: only ? 500 : limit, offset, includeChannelSets: includeSets }, timeoutMs);
+        const missing: string[] = [];
+        if (only) {
+          const rows = asArray(res.attributes);
+          const has = (r: any, a: string) => [r.attribute, r.pretty].some((x) => String(x ?? "").toLowerCase() === a);
+          for (const a of only) if (!rows.some((r) => has(r, a))) missing.push(a);
+          res.attributes = rows.filter((r) => [...only].some((a) => has(r, a)));
+          res.channels = [];
+        }
         const keys = includeSets ? [...ATTRIBUTE_ROW_KEYS, "channelSets"] : [...ATTRIBUTE_ROW_KEYS];
         return {
           tool: "gma3_fixture_attributes",
@@ -238,6 +250,8 @@ export const registerInspectionTools: RegisterTools = (server, ctx: ToolContext)
           subfixtures: asArray(res.subfixtures),
           channels: asArray(res.channels),
           source: res.source ?? null,
+          ...(only ? { filtered: true, count: asArray(res.attributes).length } : {}),
+          ...(missing.length ? { attributesNotFound: missing } : {}),
           limitations: stringList(res.limitations),
           notes: [NULL_NOTE, "programmer and output values are not part of discovery; use gma3_programmer and gma3_fixture_output", "selection and programmer were not changed"],
         };

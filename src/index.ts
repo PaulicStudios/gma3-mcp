@@ -62,6 +62,9 @@ import { registerWorldFilterTools } from "./tools/worldsfilters.js";
 import { registerMvrTools } from "./tools/mvr.js";
 import { UndoGroups, inToolScope } from "./undo.js";
 import { withProgress } from "./progress.js";
+import { changeLogPath, changeOf, logChange, readChanges } from "./changelog.js";
+import { followUpShape, withFollowUps } from "./followup.js";
+import { registerCueWorkTools } from "./tools/cuework.js";
 import { DETAIL_ARG, SHORT_FORMS, fullAnswers, shortenResult } from "./shorten.js";
 import { clientDescription, clientSchema, fullToolText } from "./descriptions.js";
 
@@ -98,6 +101,12 @@ const server = new McpServer(
 
 // Short answers and descriptions (src/shorten.ts, src/descriptions.ts), unless GMA3_FULL_ANSWERS=1.
 const shortText = !fullAnswers();
+/** Where the changes are written (src/changelog.ts); null: nowhere. */
+const changeLog = changeLogPath();
+const showNow = async (): Promise<string | undefined> => {
+  const r = (await bridge.request("ping", {}, 2000).catch(() => null)) as { showfile?: unknown } | null;
+  return typeof r?.showfile === "string" ? r.showfile : undefined;
+};
 /** Each tool's own description, for gma3_help; the client gets the short one. */
 const fullDescriptions = new Map<string, string>();
 /** The tool list with every schema as the tools register it. */
@@ -126,16 +135,25 @@ let listFullTools: () => Promise<ListToolsResult> = async () => ({ tools: [] });
     // A tool with a detail argument of its own keeps it (detail: true then also means the unshortened answer).
     const ownDetail = config.inputSchema !== undefined && "detail" in config.inputSchema;
     fullDescriptions.set(name, config.description ?? "");
+    const follow = followUpShape(name);
+    const follows = Object.keys(follow).length > 0;
+    const inputSchema = follows ? { ...config.inputSchema, ...follow } : config.inputSchema;
     const shown = {
       ...config,
+      ...(inputSchema ? { inputSchema } : {}),
       ...(shortText ? { description: clientDescription(name, config.description) } : {}),
-      ...(shortens && !ownDetail ? { inputSchema: { ...config.inputSchema, detail: z.boolean().optional().describe(DETAIL_ARG) } } : {}),
+      ...(shortens && !ownDetail ? { inputSchema: { ...inputSchema, detail: z.boolean().optional().describe(DETAIL_ARG) } } : {}),
     };
     return register(name, shown, async (...args: unknown[]) => {
       const { detail, ...rest } = shortens ? (args[0] as { detail?: unknown }) : { detail: undefined };
       const passed = shortens && !ownDetail ? [rest, ...args.slice(1)] : args;
       // The SDK passes the request's `extra` last: its progressToken turns on progress notifications (src/progress.ts).
-      const result = await inToolScope(name, () => withProgress(args[args.length - 1], () => (handler as Handler)(...passed)));
+      const call = (first: unknown) => (handler as Handler)(first, ...passed.slice(1)) as Promise<ToolResult>;
+      const result = await inToolScope(name, () => withProgress(args[args.length - 1], () => (follows ? withFollowUps(() => toolContext, name, passed[0] as Record<string, unknown>, call) : (handler as Handler)(...passed))));
+      if (changeLog) {
+        const change = changeOf(name, passed[0], result as ToolResult);
+        if (change) void showNow().then((show) => logChange(changeLog, { ...change, ...(show ? { show } : {}) }));
+      }
       return shortens && detail !== true ? shortenResult(name, result as ToolResult) : result;
     });
   };
@@ -645,7 +663,7 @@ server.registerTool(
       if (sequences !== undefined && (sequences.length < 1 || sequences.length > 20)) throw new Error("sequences must list 1 to 20 sequences");
       const read = async (s: number | string) => {
         const ref = typeof s === "number" ? `Sequence ${s}` : `Sequence "${s}"`;
-        const cues = (await b.request("children", { ref, fields: fields ?? ["No", "Name", "TrigType", "TrigTime", "Command", "Note"], limit, offset })) as Record<string, unknown>;
+        const cues = (await b.request("children", { ref, fields: fields ? [...new Set(["No", ...fields])] : ["No", "Name", "TrigType", "TrigTime", "Command", "Note"], limit, offset })) as Record<string, unknown>;
         const state = await readTargetState(b, ref).catch(() => null);
         const playback = state && !state.notRead
           ? { active: state.active, currentCue: state.currentCue, ...(state.lastCue ? { lastCue: state.lastCue } : {}), ...(state.observedCue ? { observedCue: state.observedCue } : {}) }
@@ -800,6 +818,26 @@ registerPoolUsageTools(server, toolContext);
 registerAnalysisTools(server, toolContext);
 registerStoredValueTools(server, toolContext);
 registerCueSheetTools(server, toolContext);
+registerCueWorkTools(server, toolContext);
+
+server.registerTool(
+  "gma3_change_log",
+  {
+    title: "What these tools changed, across sessions",
+    description:
+      "Read-only. The calls of this server that wrote to a show, newest last, with time (UTC), show, tool, outcome and summary; input: true adds what was sent (a preset's values, an effect's steps, a group's order). Kept in a file on this computer, so it also holds what earlier sessions did; use it instead of searching a chat. " +
+      "contains (all words must occur, e.g. a preset number or a name), tool, since and show narrow it; default the last 20. What was done at the console itself or by other programs is not in it.",
+    inputSchema: {
+      contains: z.union([z.string(), z.array(z.string())]).optional(),
+      tool: z.string().optional(),
+      since: z.string().optional().describe("ISO time."),
+      show: z.string().optional(),
+      input: z.boolean().optional(),
+      limit: z.number().optional(),
+    },
+  },
+  async (args) => run(async () => (changeLog ? readChanges(changeLog, args) : { note: "the change log is switched off (GMA3_CHANGE_LOG)" })),
+);
 registerPoolObjectTools(server, toolContext);
 registerBitmapTools(server, toolContext);
 registerLayoutTools(server, toolContext);

@@ -580,7 +580,12 @@ export async function readMacros(ctx: ToolContext, raw: { macro?: unknown; offse
   const n = finiteNumber("macro", raw.macro, { integer: true, min: 1, max: 99999 })!;
   const m = await readMacro(bridge, n, t);
   if (!m.exists) return { macro: n, exists: false };
-  const out: Record<string, unknown> = { ...m, lines: m.lines!.map(presentLine) };
+  const v = new Validator();
+  const offset = v.check(() => finiteNumber("offset", raw.offset, { integer: true, min: 0, optional: true })) ?? 0;
+  const limit = v.check(() => finiteNumber("limit", raw.limit, { integer: true, min: 1, max: 1000, optional: true })) ?? 100;
+  if (!v.ok) throw new ValidationError(v.errors.join("; "));
+  const all = m.lines!.length;
+  const out: Record<string, unknown> = { ...m, ...(offset > 0 || all > limit ? { totalLines: all } : {}), lines: m.lines!.slice(offset, offset + limit).map(presentLine), ...(offset + limit < all ? { next: offset + limit } : {}) };
   if (raw.check_references) out.references = await checkReferences(bridge, n, m.lines!, 1);
   out.about = "commands are exactly as stored; a name of null is the default \"MacroLine <n>\". running is the line the macro is on now (null when idle).";
   return out;

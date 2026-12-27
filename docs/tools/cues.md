@@ -215,3 +215,9 @@ What the live run confirms that the unit tests cannot: that the console accepts 
 /NoConfirmation` and `Store ... Part p` forms without a pop-up, that `Set()` of `Name` (on the part), `CueInFade`,
 `CueOutFade`, `CueInDelay`, `SnapDelay`, `TrigType`, `TrigTime` accepts the text values the tools send, and the
 display format of the read-back values.
+
+## Several cues in `gma3_delete_cue`
+
+`cues: [..]` with `sequence` (at most 100). Every cue must exist, otherwise nothing is sent. With `timecode`, all goto events
+of these cues in that timecode show are removed first; if that fails, no cue is deleted. The deletes stop at the first
+failure. There is no undo.
