@@ -3,7 +3,8 @@
  * later session can look up what was done without searching a chat. gma3_change_log reads it.
  *
  * GMA3_CHANGE_LOG: another file, or 0 / off for none. Default: ~/.gma3-mcp/changes.jsonl. The file stays on this
- * computer. Typed text and keys are never written, and neither are the values of console variables. Writing is best
+ * computer. Typed text and keys are never written; in commands and scripts what follows SetUserVariable,
+ * SetGlobalVariable, SetVar, Login or a password is left out. Writing is best
  * effort: it never fails or delays a tool.
  */
 import { appendFile, mkdir, open, rename, stat } from "node:fs/promises";
@@ -29,6 +30,14 @@ const PRIVATE = /^gma3_(type|keyboard|hardkey|input_|set_variable|configure_osc|
 /** Steps that send nothing. */
 const READ_ONLY = /was not (?:attempted|performed)|nothing was sent|Preview only|^cannot connect to bridge/i;
 
+const SECRET = /\b(Set(?:User|Global|Addon)?Var(?:iable)?|Login|Password|Passwd|Token)\b[^;\n]*/gi;
+function redact(v: unknown): unknown {
+  if (typeof v === "string") return v.replace(SECRET, "$1 [not logged]");
+  if (Array.isArray(v)) return v.map(redact);
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, /password|passwd|token|secret/i.test(k) ? "[not logged]" : redact(x)]));
+  return v;
+}
+
 export function changeLogPath(env: Record<string, string | undefined> = process.env): string | null {
   const v = (env.GMA3_CHANGE_LOG ?? "").trim();
   if (/^(0|off|no|false)$/i.test(v)) return null;
@@ -44,26 +53,32 @@ export function changeOf(tool: string, args: unknown, result: ToolResult, now = 
   if (!modelled && !WRITERS.has(tool)) return null;
   const summary = typeof r.summary === "string" ? r.summary : undefined;
   if (result.isError && !modelled && READ_ONLY.test(text)) return null;
-  if (r.preview === true || (r.outcome !== "succeeded" && summary && READ_ONLY.test(summary))) return null;
+  if (r.preview === true) return null;
+  // A batch's summary quotes its first problem, so only a call that failed as a whole is judged by its text.
+  const sent = Array.isArray(r.steps) && r.steps.some((s) => (s as { kind?: string }).kind !== "read" && /^(succeeded|unknown)$/.test(String((s as { status?: string }).status)));
+  if (r.outcome === "failed" && !sent && summary && READ_ONLY.test(summary)) return null;
   if (modelled && Array.isArray(r.steps) && r.steps.length > 0 && r.steps.every((s) => (s as { kind?: string }).kind === "read")) return null;
   const { detail: _d, exclusive: _e, ...input } = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
-  const said = JSON.stringify(input);
+  const shown = redact(input);
+  const said = JSON.stringify(shown);
   return {
     time: now.toISOString(),
     tool,
     outcome: typeof r.outcome === "string" ? r.outcome : result.isError ? "failed" : "sent",
-    ...(PRIVATE.test(tool) ? {} : { ...(summary ? { summary: summary.slice(0, 600) } : result.isError ? { summary: text.slice(0, 300) } : {}) }),
-    input: PRIVATE.test(tool) ? "not logged" : said.length > MAX_INPUT ? `${said.slice(0, MAX_INPUT)}… (${said.length} characters)` : input,
+    ...(PRIVATE.test(tool) ? {} : { ...(summary ? { summary: String(redact(summary)).slice(0, 600) } : result.isError ? { summary: String(redact(text)).slice(0, 300) } : {}) }),
+    input: PRIVATE.test(tool) ? "not logged" : said.length > MAX_INPUT ? `${said.slice(0, MAX_INPUT)}… (${said.length} characters)` : shown,
   };
 }
 
 let queue: Promise<void> = Promise.resolve();
-export function logChange(path: string, change: Change): Promise<void> {
+/** In the order of the calls; the show name is read in the queue, so that a reader waits for it too. */
+export function logChange(path: string, change: Change, showNow?: () => Promise<string | undefined>): Promise<void> {
   queue = queue.then(async () => {
+    const show = await showNow?.().catch(() => undefined);
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     // One older file is kept.
     if (((await stat(path).catch(() => null))?.size ?? 0) > MAX_BYTES) await rename(path, `${path}.1`);
-    await appendFile(path, `${JSON.stringify(change)}\n`, { mode: 0o600 });
+    await appendFile(path, `${JSON.stringify(show ? { ...change, show } : change)}\n`, { mode: 0o600 });
   }).catch(() => {});
   return queue;
 }

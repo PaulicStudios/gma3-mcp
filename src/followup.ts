@@ -12,6 +12,7 @@ import type { ToolContext } from "./tools/context.js";
 import { cueSheet } from "./tools/cuesheet.js";
 import { waitStopped } from "./tools/cuework.js";
 import { backupLabel } from "./showBackup.js";
+import { inToolScope } from "./undo.js";
 import { saveShow } from "./tools/show.js";
 
 type Row = Record<string, unknown>;
@@ -27,7 +28,7 @@ export const SHOWING_TOOLS: ReadonlySet<string> = new Set(["gma3_store_recipe_cu
 const MAX_SHOWN = 40;
 const MAX_WAIT = 600;
 
-export const saveArg = z.union([z.boolean(), z.string()]).optional().describe("After success also save the show; a text also makes a backup copy with that label. exclusive use as for gma3_save_show.");
+export const saveArg = z.union([z.boolean(), z.string()]).optional().describe("After a verified success also save the show (not with verify: false); a text also makes a backup copy with that label. exclusive use as for gma3_save_show.");
 export const waitArg = z.object({ timecode: z.number(), seconds: z.number() }).optional().describe("First wait (up to seconds, at most 600) until this timecode show stops playing; nothing is sent if it still plays.");
 export const nowArg = z.boolean().optional().describe("false: leave out `now` (what every fixture does in these cues).");
 
@@ -92,7 +93,7 @@ export async function withFollowUps(ctx: () => ToolContext, tool: string, args: 
   if (save !== undefined && save !== false) {
     if (!ok) out.saved = "NO: the show was not saved, because this call was not a verified success";
     else {
-      const s = await saveShow(ctx(), { exclusive: true, ...(typeof save === "string" && save.trim() ? { backup: save } : {}) }).catch((err: unknown) => ({ outcome: "failed", summary: errText(err), verification: { status: "unavailable" } }) as never);
+      const s = await inToolScope("gma3_save_show", () => saveShow(ctx(), { exclusive: true, ...(typeof save === "string" && save.trim() ? { backup: save } : {}) })).catch((err: unknown) => ({ outcome: "failed", summary: errText(err), verification: { status: "unavailable" } }) as never);
       const saved = good(s as unknown as Row);
       out.saved = saved ? String(s.summary) : `NO: ${s.summary}`;
       if (!saved) out.warnings = [...(Array.isArray(r.warnings) ? r.warnings : []), "the change is in the show, but the show was NOT saved"];

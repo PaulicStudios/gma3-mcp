@@ -192,5 +192,6 @@ Live-tested by silly82 on macOS with the keystroke restart (`test/live/load-show
 ## `gma3_change_log`
 
 Every call that may have written to the console adds one line to `~/.gma3-mcp/changes.jsonl` (`GMA3_CHANGE_LOG`: another file,
-or `0` for none): time, show, tool, outcome, summary and input. Text typed with the keyboard tools, dialog input and
-console variables are never written. The file stays on this computer; above 4 MB it moves to `changes.jsonl.1`.
+or `0` for none): time, show, tool, outcome, summary and input. Text typed with the keyboard tools, dialog input
+and variables set with `gma3_set_variable` are never written; in commands, macros and scripts the rest of the command after
+`SetUserVariable`, `SetGlobalVariable`, `SetVar`, `Login` or a password is left out. Other values are written as sent. The file stays on this computer; above 4 MB it moves to `changes.jsonl.1`.

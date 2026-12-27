@@ -152,7 +152,7 @@ let listFullTools: () => Promise<ListToolsResult> = async () => ({ tools: [] });
       const result = await inToolScope(name, () => withProgress(args[args.length - 1], () => (follows ? withFollowUps(() => toolContext, name, passed[0] as Record<string, unknown>, call) : (handler as Handler)(...passed))));
       if (changeLog) {
         const change = changeOf(name, passed[0], result as ToolResult);
-        if (change) void showNow().then((show) => logChange(changeLog, { ...change, ...(show ? { show } : {}) }));
+        if (change) void logChange(changeLog, change, showNow);
       }
       return shortens && detail !== true ? shortenResult(name, result as ToolResult) : result;
     });

@@ -788,6 +788,9 @@ export function storedValuesForm(r: Json): Json {
 function timecodes(r: Json): Json {
   if (!Array.isArray(r.tracks)) return r;
   const out = without(r, "source", "playback", "recording", "frameReadout", "groups", "summaryNote");
+  if (isObject(r.source) || isObject(r.playback)) out.settings = "source and playback settings: detail: true";
+  // With fps the frame time was asked for.
+  const frames = r.fps !== undefined && r.fps !== null;
   const seq = (tr: Json) => tr.sequence;
   out.tracks = r.tracks.map((tr) => {
     if (!isObject(tr)) return tr;
@@ -798,7 +801,7 @@ function timecodes(r: Json): Json {
       if (!isObject(e)) return e;
       const { seconds, action, token, cue, status, executeCommand, index } = e;
       const c = isObject(cue) ? (cue.invalid ? "invalid" : cue.sequence === seq(tr) ? cue.cue : `Sequence ${String(cue.sequence)} Cue ${String(cue.cue)}`) : undefined;
-      return { seconds, ...(c !== undefined ? { cue: c } : {}), ...(action ? { action } : { token, index }), ...(status && !action ? { status } : {}), ...(executeCommand === false ? { executeCommand } : {}) };
+      return { seconds, ...(frames && e.time !== undefined ? { time: e.time } : {}), ...(c !== undefined ? { cue: c } : {}), ...(action ? { action } : { token, index }), ...(status && !action ? { status } : {}), ...(executeCommand === false ? { executeCommand } : {}) };
     });
     return t;
   });

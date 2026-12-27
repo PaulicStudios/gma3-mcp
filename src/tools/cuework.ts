@@ -12,7 +12,7 @@ import { hasUncertainStep, itemOk, runBatch } from "../batch.js";
 import { HeldLock } from "../mutations.js";
 import { asRead, buildResult, unavailable, validationFailure, type OperationResult, type StepResult } from "../results.js";
 import { Validator, cueNumber, finiteNumber, objectNumber } from "../validate.js";
-import { listCues, readCue } from "./analysis.js";
+import { listCues, readCue, type CueRead } from "./analysis.js";
 import { deleteCue } from "./cues.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { presetId } from "./presets.js";
@@ -37,9 +37,14 @@ const cueList = (v: Validator, raw: unknown): string[] => {
 };
 
 const linePreset = (l: Line): string | undefined => {
-  const at = l.values?.addr?.match(/^\d+(?:\.\d+){3}\.(\d+)\.(\d+)$/);
+  // ShowData.DataPools.1.PresetPools: a preset of another data pool is another preset.
+  const at = l.values?.addr?.match(/^\d+\.\d+\.1\.\d+\.(\d+)\.(\d+)$/);
   return at ? `${at[1]}.${at[2]}` : undefined;
 };
+
+/** Whether a stored row refers to the preset: its absolute or relative value, or a step of its effect. */
+const refersTo = (r: CueRead["parts"][number]["rows"][number], id: string): boolean =>
+  [r.absPreset, r.relPreset, ...(r.steps ?? []).map((s) => s.integrated)].some((x) => x && x.valid !== false && `${x.pool}.${x.no}` === id);
 
 /** How long the console may take to cook an edited line by itself before the swap calls it not done. */
 const COOK_WAIT = { tries: 8, ms: 400 };
@@ -73,14 +78,19 @@ export async function swapPreset(ctx: ToolContext, raw: Row): Promise<OperationR
     const pick = list.cues.filter((c) => (only ? only.includes(c.cue) : (from === undefined || c.no >= Number(from) - 1e-9) && (to === undefined || c.no <= Number(to) + 1e-9)));
     const hits: Array<{ cue: string; part: number; line: number; group?: number }> = [];
     const hard: string[] = [];
+    const others: string[] = [];
     const bad: string[] = [];
+    /** Cooked values of the new preset per part before the swap. */
+    const newBefore = new Map<string, number>();
     await mapAhead(pick, async (c) => {
       const read = await readCue(bridge, sequence, c.cue, t);
       if (read.error) return void bad.push(`cue ${c.cue}: ${read.error}`);
       for (const p of read.parts) {
         if (p.part === null || p.unread) { bad.push(`cue ${c.cue} part ${p.part ?? "?"}: ${p.unread ?? "no number"}`); continue; }
         // Values stored by hand with the old preset are not in a recipe line and stay.
-        if (p.rows.some((r) => !r.cooked && [r.absPreset, r.relPreset].some((x) => x && x.valid !== false && `${x.pool}.${x.no}` === old))) hard.push(c.cue);
+        if (p.rows.some((r) => !r.cooked && refersTo(r, old))) hard.push(c.cue);
+        if (p.otherChildren?.length) others.push(c.cue);
+        newBefore.set(`${c.cue}|${p.part}`, p.rows.filter((r) => r.cooked && refersTo(r, now)).length);
         if (!p.recipes.length && !p.otherChildren?.length) continue;
         try {
           for (const l of (await readLines(bridge, { kind: "part", sequence, cue: c.cue, part: p.part }, t)) ?? [])
@@ -92,7 +102,10 @@ export async function swapPreset(ctx: ToolContext, raw: Row): Promise<OperationR
     });
     if (bad.length) return refuse(op, target, `not everything could be read: ${bad.slice(0, 5).join("; ")}`);
     hits.sort((a, b) => Number(a.cue) - Number(b.cue) || a.part - b.part || a.line - b.line);
-    const warnings = hard.length ? [`cue ${[...new Set(hard)].join(", ")} also hold(s) values of Preset ${old} outside recipe lines; those stay`] : [];
+    const warnings = [
+      ...(hard.length ? [`cue ${[...new Set(hard)].join(", ")} also hold(s) values of Preset ${old} outside recipe lines; those stay`] : []),
+      ...(others.length ? [`cue ${[...new Set(others)].join(", ")} hold(s) phaser recipe lines, which were not looked at`] : []),
+    ];
     const lines = hits.map((h) => ({ cue: h.cue, ...(h.part ? { part: h.part } : {}), line: h.line, ...(h.group !== undefined ? { group: h.group } : {}) }));
     if (!hits.length) return refuse(op, target, `no recipe line in the ${pick.length} cue(s) uses Preset ${old}${groups ? ` with group ${groups.join(", ")}` : ""}${warnings.length ? `; ${warnings[0]}` : ""}`);
     if (hits.length > MAX_SWAPS) return refuse(op, target, `${hits.length} lines use Preset ${old}; at most ${MAX_SWAPS} per call: narrow with cues or from/to`);
@@ -107,26 +120,41 @@ export async function swapPreset(ctx: ToolContext, raw: Row): Promise<OperationR
     const done = batch.outcome === "succeeded" && batch.verification.status === "matched";
     // The console cooks an edited line itself, a moment later: the stored values are watched until the old preset is gone.
     let waiting: string[] = [];
+    let unconfirmed: string[] = [];
     if (done) {
-      // A line of another group may use the old preset too: only parts where none is left can be judged by it.
+      // A line of another group may still use the old preset: there only new values of the new preset can show the cook.
       const parts = [...new Map(hits.map((h) => [`${h.cue}|${h.part}`, h])).values()];
       const kept = new Set<string>();
       for (const h of parts) for (const l of (await readLines(bridge, { kind: "part", sequence, cue: h.cue, part: h.part }, t).catch(() => null)) ?? []) if (linePreset(l) === old) kept.add(`${h.cue}|${h.part}`);
-      let open = parts.filter((h) => !kept.has(`${h.cue}|${h.part}`));
+      type Hit = (typeof hits)[number];
+      const state = (h: Hit, c: CueRead): "old" | "no new" | "ok" => {
+        const p = c.parts.find((x) => x.part === h.part);
+        const k = `${h.cue}|${h.part}`;
+        if (c.error !== undefined || !p || p.unread) return "no new";
+        const cooked = p.rows.filter((r) => r.cooked);
+        if (!kept.has(k) && cooked.some((r) => refersTo(r, old))) return "old";
+        const fresh = cooked.filter((r) => refersTo(r, now)).length;
+        return fresh > (kept.has(k) ? newBefore.get(k) ?? 0 : 0) ? "ok" : "no new";
+      };
+      let open = parts;
+      let last = new Map<Hit, ReturnType<typeof state>>();
       for (let i = 0; open.length && i < COOK_WAIT.tries; i++) {
         if (i) await sleep(COOK_WAIT.ms);
         const read = await mapAhead(open, async (h) => ({ h, c: await readCue(bridge, sequence, h.cue, t) }));
-        open = read.filter(({ h, c }) => c.error !== undefined || c.parts.some((p) => p.part === h.part && (p.unread || p.rows.some((r) => r.cooked && [r.absPreset, r.relPreset].some((x) => x && x.valid !== false && `${x.pool}.${x.no}` === old))))).map((x) => x.h);
+        last = new Map(read.map(({ h, c }) => [h, state(h, c)]));
+        open = open.filter((h) => last.get(h) !== "ok");
       }
-      waiting = [...new Set(open.map((h) => h.cue))];
+      waiting = [...new Set(open.filter((h) => last.get(h) === "old").map((h) => h.cue))];
+      unconfirmed = [...new Set(open.filter((h) => last.get(h) !== "old").map((h) => h.cue))];
     }
-    const all = [...(batch.warnings ?? []).filter((w) => !/the console re-cooked the target/.test(w)), ...(waiting.length ? [`cue ${waiting.join(", ")} still hold(s) the old preset's values: cook them with gma3_cook_recipes`] : [])];
+    const all = [...(batch.warnings ?? []).filter((w) => !/the console re-cooked the target/.test(w)), ...(waiting.length ? [`cue ${waiting.join(", ")} still hold(s) the old preset's values: cook them with gma3_cook_recipes`] : []), ...(unconfirmed.length ? [`cue ${unconfirmed.join(", ")}: the lines are changed, but no new cooked value of Preset ${now} was found; a later line may cover it, or the cue is not cooked`] : [])];
     const { warnings: _w, ...rest } = batch;
     return {
       ...rest,
       target,
-      ...(done && !waiting.length ? { summary: `Preset ${old} -> Preset ${now} in ${hits.length} recipe line(s) of ${new Set(hits.map((h) => h.cue)).size} cue(s), read back and cooked.` } : {}),
+      ...(done ? { summary: `Preset ${old} -> Preset ${now} in ${hits.length} recipe line(s) of ${new Set(hits.map((h) => h.cue)).size} cue(s), lines read back${waiting.length || unconfirmed.length ? `; NOT confirmed as cooked: cue ${[...waiting, ...unconfirmed].join(", ")}` : " and cooked"}.` } : {}),
       ...(done && waiting.length ? { outcome: "partial" as const } : {}),
+      ...(done && !waiting.length && unconfirmed.length ? { verification: unavailable(`cooked values not confirmed in cue ${unconfirmed.join(", ")}`) } : {}),
       ...(done ? { items: undefined, lines } : {}),
       cues: [...new Set(hits.map((h) => h.cue))],
       ...(all.length ? { warnings: all } : {}),
@@ -162,12 +190,19 @@ export async function deleteCues(ctx: ToolContext, raw: Row): Promise<OperationR
       if (!tc) return refuse(op, target, `Timecode ${timecode} does not exist`);
       if (tc.readErrors || tc.truncated) return refuse(op, target, `Timecode ${timecode} could not be read completely`);
       const edits = cues.flatMap((cue) => {
-        const n = tc.events.filter((e) => actionOf(e.token ?? e.name, e.status) === "goto" && e.cue && !e.cue.invalid && e.cue.sequence === sequence && typeof e.cue.no === "number" && e.cue.no === Math.round(Number(cue) * 1000)).length;
-        return Array.from({ length: n }, (_, i) => ({ op: "remove", action: "goto", cue, ...(n > 1 ? { nth: i + 1 } : {}) }));
+        const mine = tc.events.filter((e) => actionOf(e.token ?? e.name, e.status) === "goto" && e.cue && !e.cue.invalid && e.cue.sequence === sequence && typeof e.cue.no === "number" && e.cue.no === Math.round(Number(cue) * 1000));
+        // Numbered within its track, as gma3_edit_timecode counts them.
+        const seen = new Map<string, number>();
+        const count = (e: (typeof mine)[number]) => mine.filter((x) => x.group === e.group && x.track === e.track).length;
+        return mine.map((e) => {
+          const k = `${e.group}.${e.track}`;
+          seen.set(k, (seen.get(k) ?? 0) + 1);
+          return { op: "remove", action: "goto", cue, group: e.group, track: e.track, ...(count(e) > 1 ? { nth: seen.get(k) } : {}) };
+        });
       });
       removed = edits.length;
       if (edits.length) {
-        events = await editTimecode(held, { timecode, sequence, edits });
+        events = await editTimecode(held, { timecode, edits });
         if (!itemOk(events) || events.verification.status !== "matched") return { ...events, operation: op, target, summary: `No cue was deleted: ${events.summary}` };
       }
     }
@@ -205,7 +240,7 @@ export const registerCueWorkTools: RegisterTools = (server, ctx) => {
       title: "Use another preset in the recipe lines of many cues",
       description:
         "In the cues of one sequence (cues, from and/or to, or all_cues: true), every standard recipe line whose values are Preset `preset` gets Preset `with` instead (groups: only lines of these groups). The other lines, their MAtricks, times and names stay. All cues are read first; nothing is sent when one cannot be read or a named cue is missing. " +
-        "Each line is changed as gma3_edit_recipe does and read back; it stops at the first failure. The console cooks the changed lines itself; the stored values are read until the old preset's are gone. Values that hold the old preset outside a recipe line stay and are named. Both presets must be of one pool unless other_pool: true. At most 100 lines per call. preview: true lists the lines and sends nothing. No undo: swap back with the two presets exchanged.",
+        "Each line is changed as gma3_edit_recipe does and read back; it stops at the first failure. The console cooks the changed lines itself; the stored values are read until they show it, and a cue that does not is named. Values that hold the old preset outside a recipe line stay and are named. Both presets must be of one pool unless other_pool: true. At most 100 lines per call. preview: true lists the lines and sends nothing. No undo: swap back with the two presets exchanged.",
       inputSchema: {
         sequence: z.number(),
         preset: z.string().describe('The preset used now, as the string "6.3".'),

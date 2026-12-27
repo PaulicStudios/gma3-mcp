@@ -386,7 +386,7 @@ export async function readTimecodes(ctx: ToolContext, raw: { timecode?: unknown;
       const missing = [...(cues ?? [])].filter((c) => !found.has(c));
       Object.assign(out, { listed: show.tracks.reduce((n, tr) => n + tr.events.length, 0), ...(missing.length ? { cuesWithoutEvent: missing } : {}) });
     }
-    Object.assign(out, raw.summary ? summarizeShow(show) : show);
+    Object.assign(out, fps ? { fps } : {}, raw.summary ? summarizeShow(show) : show);
   }
   if (raw.slots) {
     const s = (await bridge.request("children", { ref: "Root.TimecodeSlots", fields: ["Name", "TimeString"], limit: 32 }, t)) as Listing;

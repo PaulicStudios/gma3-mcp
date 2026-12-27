@@ -12,7 +12,7 @@ import { mergeProblems } from "../src/tools/phasers.ts";
 
 type Row = Record<string, unknown>;
 interface L { group: number; preset: string }
-interface C { name: string; lines: L[]; hard?: string }
+interface C { name: string; lines: L[]; hard?: string; step?: string; phaserLine?: boolean }
 
 /** Sequence 5 with recipe lines, Presets 6.1 / 6.2 / 6.3 / 4.1 on fixture 101, Timecode 7 with goto events. */
 async function setup() {
@@ -23,7 +23,7 @@ async function setup() {
     ["2.5", { name: "Drop", lines: [{ group: 32, preset: "6.1" }] }],
     ["3", { name: "End", lines: [] }],
   ]);
-  const st = { cues, events: [["1", 0], ["2.5", 4], ["2.5", 6], ["3", 8]] as Array<[string, number]>, commands: [] as string[], playing: false as unknown, cooks: true, ignoreRemove: false, refuse: undefined as RegExp | undefined, failCue: "" };
+  const st = { cues, secondTrack: false, events: [["1", 0], ["2.5", 4], ["2.5", 6], ["3", 8]] as Array<[string, number]>, commands: [] as string[], playing: false as unknown, cooks: true, ignoreRemove: false, refuse: undefined as RegExp | undefined, failCue: "" };
   const cooked = new Map<string, string[]>();
   const cook = (c: string) => cooked.set(c, cues.get(c)!.lines.map((l) => l.preset));
   for (const c of cues.keys()) cook(c);
@@ -45,13 +45,14 @@ async function setup() {
     const no = cueOf(String(a.ref))![1];
     if (no === st.failCue) throw new Error("the console is busy");
     const c = cues.get(no)!;
-    return { sequence: { tracking: "Yes" }, cue: { name: c.name }, parts: [{ part: 0, name: c.name, timing: {}, command: {}, mib: {}, ownDataPresent: true, recipes: c.lines.map((_, i) => ({ index: i + 1, class: "StandardRecipe" })) }] };
+    return { sequence: { tracking: "Yes" }, cue: { name: c.name }, parts: [{ part: 0, name: c.name, timing: {}, command: {}, mib: {}, ownDataPresent: true, recipes: c.lines.map((_, i) => ({ index: i + 1, class: "StandardRecipe" })), ...(c.phaserLine ? { otherChildren: [{ class: "PhaserRecipe", name: "x" }] } : {}) }] };
   });
+  const stepRow = (p: string) => ({ fixture: "120", sfIndex: 20, attribute: "Zoom", mode: "selective", value: null, stepCount: 2, cooked: false, steps: [{ step: 1, absolute: 0, integrated: pref(p) }, { step: 2, absolute: 5 }] });
   const row = (p: string, isCooked: boolean, i = 0) => ({ fixture: String(101 + i), sfIndex: 1 + i, attribute: "Zoom", mode: "selective", value: Number(p.split(".")[1]) * 10, stepCount: 1, cooked: isCooked, absPreset: pref(p) });
   h.fake.on("preset.read", (a) => {
     const ref = String(a.ref);
     const no = cueOf(ref)?.[1];
-    if (no) { const c = cues.get(no)!; return { ref, class: "Part", rows: [...(cooked.get(no) ?? []).map((p, i) => row(p, true, i)), ...(c.hard ? [row(c.hard, false, 8)] : [])], dependencies: [], byFixtures: true }; }
+    if (no) { const c = cues.get(no)!; return { ref, class: "Part", rows: [...(cooked.get(no) ?? []).map((p, i) => row(p, true, i)), ...(c.hard ? [row(c.hard, false, 8)] : []), ...(c.step ? [stepRow(c.step)] : [])], dependencies: [], byFixtures: true }; }
     const p = ref.replace(/^Preset /, "").replace("14.14.1.5.", "");
     if (!["6.1", "6.2", "6.3", "4.1"].includes(p)) throw new Error(`no object found for '${ref}'`);
     return { ref, class: "Preset", addr: addr(p), pool: { no: Number(p.split(".")[0]) }, no: Number(p.split(".")[1]), rows: [{ fixture: "G", sfIndex: 0, attribute: "Zoom", mode: "universal", value: 10 }], dependencies: [], types: {} };
@@ -75,7 +76,7 @@ async function setup() {
     if (a.timecode !== 7) throw new Error("[not-found] Timecode does not exist");
     const place = { group: 1, track: 1, range: 1 };
     return { no: 7, settings: { Name: "Song", RawDuration: 100 * 16777216, Lock: "" }, ...(st.playing === undefined ? {} : { playing: st.playing }), groups: [{ group: 1 }], truncated: false, eventCount: st.events.length,
-      tracks: [{ group: 1, track: 1, name: "Main", target: { class: "Sequence", no: 5, addr: "seq.5" } }], ranges: [{ ...place, rawStart: 0, offset: "0.00", speedFactor: "1.0" }], subtracks: [{ ...place, subtrack: 1, class: "CmdSubTrack", count: st.events.length }],
+      tracks: (st.secondTrack ? [1, 2] : [1]).map((track) => ({ group: 1, track, name: `T${track}`, target: { class: "Sequence", no: 5, addr: "seq.5" } })), ranges: (st.secondTrack ? [1, 2] : [1]).map((track) => ({ ...place, track, rawStart: 0, offset: "0.00", speedFactor: "1.0" })), subtracks: [{ ...place, subtrack: 1, class: "CmdSubTrack", count: st.events.length }],
       events: st.events.map(([cue, s], i) => ({ ...place, subtrack: 1, index: i + 1, raw: s * 16777216, token: "Goto", name: "Goto", cue: { sequence: 5, no: Math.round(Number(cue) * 1000), addr: `cue.${cue}` } })) };
   });
   h.fake.on("timecode.edit", (a) => {
@@ -117,6 +118,36 @@ test("swap: only some groups; stops at the first refusal; a cue the console does
     const c = await swap({ cues: ["2.5"] });
     assert.equal(c.result.outcome, "partial", c.text);
     assert.match(c.result.warnings.join(), /cue 2\.5 still hold\(s\) the old preset/);
+  } finally { await h.close(); }
+});
+
+test("swap: a part that keeps the old preset in another line is judged by the new values; other uses are named", async () => {
+  const { h, st, swap } = await setup();
+  try {
+    st.cues.get("2")!.hard = undefined;
+    st.cues.get("2")!.step = "6.1";
+    st.cues.get("3")!.phaserLine = true;
+    const p = await swap({ all_cues: true, preview: true });
+    assert.match(p.text, /cue 2 also hold\(s\) values of Preset 6\.1/);
+    assert.match(p.text, /cue 3 hold\(s\) phaser recipe lines/);
+    st.cooks = false;
+    const no = await swap({ cues: [1], groups: [32] });
+    assert.equal(no.result.verification.status, "unavailable", no.text);
+    assert.match(no.result.summary, /NOT confirmed as cooked: cue 1/);
+    st.cooks = true;
+    const yes = await swap({ cues: [1], groups: [31] });
+    assert.equal(yes.result.verification.status, "matched", yes.text);
+    assert.match(yes.result.summary, /read back and cooked/);
+  } finally { await h.close(); }
+});
+
+test("delete several cues: a sequence on two tracks of the timecode show", async () => {
+  const { h, st, del } = await setup();
+  try {
+    st.secondTrack = true;
+    const { isError, text } = await del({ cues: ["2.5"], timecode: 7 });
+    assert.equal(isError, false, text);
+    assert.deepEqual(st.events, [["1", 0], ["3", 8]]);
   } finally { await h.close(); }
 });
 
@@ -220,6 +251,11 @@ test("change log: writes only, private input never, found again by words, tool a
   assert.equal(changeOf("gma3_edit_cues", {}, answer({ ...ok, outcome: "failed", summary: "x was not performed; nothing was sent" }, true)), null);
   const typed = changeOf("gma3_type", { text: "geheim" }, answer({ ...ok, summary: "typed geheim" }));
   assert.equal(JSON.stringify(typed).includes("geheim"), false);
+  const partly = changeOf("gma3_store_group", {}, answer({ ...ok, outcome: "partial", summary: "2 item(s): 1 succeeded. First problem: Group 2 was not attempted; nothing was sent" }, true));
+  assert.equal(partly?.outcome, "partial", "a batch that wrote something is logged");
+  const said = JSON.stringify(changeOf("gma3_command", { command: 'SetUserVariable "pw" "hush"; Go+ Sequence 1' }, { content: [{ type: "text", text: "OK" }] }));
+  assert.equal(said.includes("hush"), false);
+  assert.match(said, /Go\+ Sequence 1/);
   const dir = await mkdtemp(path.join(tmpdir(), "gma3-log-"));
   try {
     const file = path.join(dir, "sub", "c.jsonl");

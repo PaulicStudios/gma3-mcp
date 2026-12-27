@@ -360,3 +360,11 @@ test("snapshot: cues that changed alike in one row", () => {
   assert.match(JSON.stringify(s), /Sequence 1 Cue 1, 2, 3/);
   assert.match(JSON.stringify(s), /Preset 4\.1/);
 });
+
+test("timecode: frame times stay when fps was given; what is left out is named", () => {
+  const show = (fps?: number) => ({ ...(fps ? { fps } : {}), timecode: 1, source: { autoStart: "Yes" }, playback: { loopMode: "Off" }, tracks: [{ sequence: 5, target: { class: "Sequence", no: 5 }, events: [{ index: 1, seconds: 1.5, time: "0:00:01:15", token: "Goto", action: "goto", cue: { sequence: 5, cue: 2 } }] }] });
+  assert.match(JSON.stringify(shortForm("gma3_timecodes", show(30))), /0:00:01:15/);
+  const s = JSON.stringify(shortForm("gma3_timecodes", show()));
+  assert.doesNotMatch(s, /0:00:01:15/);
+  assert.match(s, /detail: true/);
+});

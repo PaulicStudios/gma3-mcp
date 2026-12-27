@@ -412,6 +412,7 @@ those objects exist, and deletes them at the end.
 `{sequence, preset: "6.1", with: "6.3", cues | from / to | all_cues, groups?, preview?}`: every standard recipe line of
 the chosen cues whose values are `preset` gets `with`, each through `gma3_edit_recipe` (`set`), read back, stopping at the
 first failure. All cues are read before anything is sent; an unreadable or missing cue refuses the call. The console cooks
-an edited line itself a moment later, so the cues' stored values are read for up to about 3 s until no cooked value of the
-old preset is left; a cue that keeps one is named and the outcome is `partial`. Values that hold the old preset outside a
+an edited line itself a moment later, so the cues' stored values are read for up to about 3 s until they come from the new
+preset. A cue that keeps old ones is named and the outcome is `partial`; one without new values is named and the verification
+is `unavailable`. Phaser recipe lines are not looked at; cues that hold some are named. Values that hold the old preset outside a
 recipe line are not changed and are named. Presets of two pools are refused without `other_pool: true`.
