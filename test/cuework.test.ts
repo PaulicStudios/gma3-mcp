@@ -33,7 +33,7 @@ async function setup() {
   h.fake.on("ping", () => ({ bridgeVersion: "0.62.0", showfile: "demo" }));
   h.fake.on("children", (a) => {
     const ref = String(a.ref);
-    if (ref === "Sequence 5") { const items = [...cues].map(([no, c], i) => ({ name: c.name, class: "Cue", index: i + 3, fields: { No: Math.round(Number(no) * 1000) } })); return { total: items.length, offset: 0, count: items.length, items }; }
+    if (ref === "Sequence 5") { const items = [...cues].map(([no, c], i) => ({ name: c.name, class: "Cue", index: i + 3, fields: a.asText === false ? { No: Math.round(Number(no) * 1000) } : { No: no, TrigType: "Go" } })); return { total: items.length, offset: 0, count: items.length, items }; }
     const c = cues.get(cueOf(ref)?.[1] ?? "");
     if (!c) throw new Error(`no object found for '${ref}'`);
     const items = c.lines.map((l, i) => ({ class: "StandardRecipe", index: i + 1, name: "Recipe", fields: a.asText === false

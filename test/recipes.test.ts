@@ -189,7 +189,7 @@ class Console {
       let m: RegExpMatchArray | null;
       if ((m = ref.match(/^Sequence (\d+)$/))) {
         const cues = [...new Set([...this.targets.keys()].map((k) => k.match(/^Sequence (\d+) Cue (\d+)/)).filter((x) => x && x[1] === m![1]).map((x) => x![2]))];
-        return { items: [{ fields: { No: "" } }, { fields: { No: "0" } }, ...cues.map((c) => ({ fields: { No: args.asText === false ? Number(c) * 1000 : c } }))] };
+        return { items: [{ fields: { No: "" } }, { fields: { No: "0" } }, ...cues.map((c) => ({ fields: args.asText === false ? { No: Number(c) * 1000 } : { No: c, TrigType: "Go" } }))] };
       }
       if ((m = ref.match(/^Sequence (\d+) Cue (\d+)$/))) {
         const parts = [...this.targets.entries()].filter(([k]) => k.startsWith(`${ref} Part `)).map(([k, v]) => ({ childCount: v.lines.length, fields: { Part: k.split(" Part ")[1] } }));

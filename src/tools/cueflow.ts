@@ -104,12 +104,11 @@ async function cuesOf(bridge: Gma3Bridge, sequence: number, address: string | un
   if (!list.answered || !list.complete) return { why: `the cues of Sequence ${sequence} could not be listed completely (${list.reason ?? "no answer"})` };
   const trig = await readAllChildren(bridge, `Sequence ${sequence}`, { fields: ["No", "TrigType"] }, t);
   if (!trig.complete) return { why: `the triggers of the cues of Sequence ${sequence} could not be read (${trig.reason ?? "no answer"})` };
-  const self = new Set(trig.items.flatMap((x) => {
-    const how = String(x?.fields?.TrigType ?? "").trim();
-    return how && !/^go$/i.test(how) ? [Number(x?.fields?.No)] : [];
-  }));
-  // A number that is not in the list was read in another form: then it is not known which cue starts by itself.
-  if ([...self].some((x) => !list.cues.some((c) => c.no === x))) return { why: `a cue of Sequence ${sequence} that starts by itself could not be told by its number` };
+  // Per numbered cue; OffCue and CueZero may have a trigger of their own, which does not matter here.
+  const how = new Map(trig.items.map((x) => [Number(x?.fields?.No), x?.fieldErrors?.TrigType === undefined ? String(x?.fields?.TrigType ?? "").trim() : ""]));
+  const dark = list.cues.filter((c) => !how.get(c.no));
+  if (dark.length) return { why: `the trigger of cue ${some(dark.map((c) => c.no))} of Sequence ${sequence} could not be read` };
+  const self = new Set(list.cues.filter((c) => !/^go$/i.test(how.get(c.no)!)).map((c) => c.no));
   return { cues: list.cues.map((c) => ({ no: c.no, ...(self.has(c.no) ? { self: true } : {}) })) };
 }
 

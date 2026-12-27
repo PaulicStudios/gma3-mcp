@@ -78,6 +78,7 @@ class Console {
   addressOff = 0;
   seqAddr?: string;
   triggers: Record<number, string> = {};
+  offCueTrigger = "";
   ignoreToken = false;
   failCueList = false;
   /** Fields the read leaves out. */
@@ -219,7 +220,7 @@ class Console {
     h.fake.on("children", (args) => {
       const m = String(args.ref).match(/^Sequence (\d+)$/);
       if (m && this.failCueList) throw new Error("busy");
-      if (m) return { items: [{ fields: {} }, { fields: { No: 0 } }, ...this.seqs.get(Number(m[1]))!.cues.map((c) => ({ addr: `cue.${m[1]}.${c}`, fields: args.asText === false ? { No: c * 1000 } : { No: String(c), TrigType: this.triggers[c] ?? "Go" } }))] };
+      if (m) return { items: [{ name: "OffCue", fields: { TrigType: this.offCueTrigger } }, { name: "CueZero", fields: { No: 0 } }, ...this.seqs.get(Number(m[1]))!.cues.map((c) => ({ addr: `cue.${m[1]}.${c}`, fields: args.asText === false ? { No: c * 1000 } : { No: String(c), TrigType: this.triggers[c] ?? "Go" } }))] };
       if (args.ref === "DataPool.Timecodes") return { items: [...this.shows].map(([n, s]) => ({ index: n, name: s.name, childCount: s.groups.length, fields: { Name: s.name } })) };
       return { items: [] };
     });
@@ -821,7 +822,10 @@ test("go or goto is not guessed: shifted time ranges, another data pool; a Follo
   con.seqAddr = undefined;
   con.triggers = { 2: "Follow" };
   assert.equal((await auto()).result.edits[0].newAction, "goto");
+  con.triggers = { 3: "" };
+  assert.match((await auto({ new_action: "auto" })).text, /the trigger of cue 3 of Sequence 908 could not be read/);
   con.triggers = {};
+  con.offCueTrigger = "Time";
   assert.equal((await auto()).result.edits[0].newAction, "go");
   // A goto without a cue: no action makes sense for it.
   con.shows.get(901)!.groups[0][0].events[1].cue = undefined;
