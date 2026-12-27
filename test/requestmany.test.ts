@@ -66,12 +66,12 @@ test("a bridge without batch gets the steps one by one and is asked only once", 
   }
 });
 
-test("a batch without a reply: the first step is unknown, the others may have run, nothing is sent again", async () => {
+test("a batch without a reply: no step is called skipped, nothing is sent again", async () => {
   const h = await start();
   try {
     h.fake.withBatch().on("cmd", (a) => (a.command === "Two" ? SILENT : { command: a.command, feedback: "OK" }));
     const r = await runPlanned(h.bridge, planOf("One", "Two", "Three"), 150);
-    assert.deepEqual(statuses(r), ["unknown", "skipped", "skipped"]);
+    assert.deepEqual(statuses(r), ["unknown", "unknown", "unknown"]);
     assert.match(String(r.steps[1].error), /whether it ran is not known/);
     assert.equal(r.outcome, "unknown");
     assert.equal(h.fake.requests.filter((x) => x.op === "batch").length, 1);
@@ -103,10 +103,27 @@ test("one property on many objects: few requests; a lost one says which writes a
     assert.equal(values.size, 30);
     assert.equal(h.fake.requests.filter((r) => r.op === "batch").length, 2);
     silentAt = "Fixture 3";
+    const long = await setPropertyMany(h.bridge, { refs: ["Fixture 1 Thru 60"], property: "Pan", value: "Off" });
+    assert.match(String(long.result.stopped), /to Fixture 33 Pan, sent together/, "the 100th request is only the read before write 34");
+    assert.match(String(long.result.summary), /27 not sent/);
     const lost = await setPropertyMany(h.bridge, { refs: ["Fixture 1 Thru 4"], property: "Pan", value: "Off" });
     assert.equal(lost.failed, true);
     assert.equal(lost.result.verification, "failed");
     assert.match(String(lost.result.stopped), /from Fixture 1 Pan to Fixture 4 Pan, sent together, were applied is unknown/);
+  } finally {
+    await h.close();
+  }
+});
+
+test("clearing a text: nothing is written after a write that could not be read back", async () => {
+  const h = await start();
+  try {
+    const sets: string[] = [];
+    h.fake.withBatch().on("objects", (a) => ({ items: [{ name: String(a.ref), fields: Object.fromEntries((a.fields as string[]).map((f) => [f, f === "Note" ? "old" : f === "SystemLocked" ? "No" : ""])) }] }));
+    h.fake.on("set", (a) => { sets.push(String(a.ref)); return { readOk: false, readError: "busy" }; });
+    const r = await setPropertyMany(h.bridge, { refs: ["Fixture 1 Thru 3"], property: "Note", value: "" });
+    assert.deepEqual(sets, ["Fixture 1"]);
+    assert.match(String(r.result.stopped), /could not be read back/);
   } finally {
     await h.close();
   }

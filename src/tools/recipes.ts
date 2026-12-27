@@ -718,24 +718,28 @@ async function affectedTargets(bridge: Gma3Bridge, scope: Scope, t: number): Pro
  * Cook cue parts whose lines were just written and read back: all commands together, then one small read per part. The
  * console says itself what became of a cook: per line FailedCookedPart and EmptyLastCooking, per part whether it holds
  * data, and data that no recipe made. The full comparison with the predicted values (cookRecipes) reads every preset,
- * and every value twice.
+ * and every value twice; `inFull` runs it for a part that holds other values too, where "holds data" proves nothing.
  */
-async function cookTogether(bridge: Gma3Bridge, targets: Target[], mode: CookMode, verify: boolean, t: number, onDone: (ref: string, status: StepStatus) => void) {
+async function cookTogether(bridge: Gma3Bridge, targets: Target[], mode: Exclude<CookMode, "remove">, verify: boolean, t: number, onDone: (ref: string, status: StepStatus) => void, inFull: (target: Target) => Promise<OperationResult>) {
   const steps: StepResult[] = [];
   const cooked: Array<Record<string, unknown>> = [];
   const verifications: Verification[] = [];
   const warnings: string[] = [];
   const commands = targets.map((x) => `Cook ${targetRef(x)} ${COOK_OPTION[mode]}`);
-  await sendMany(bridge, commands.map((command) => ({ op: "cmd" as const, args: { command } })), async (i, reply) => {
+  const sent = await sendMany(bridge, commands.map((command) => ({ op: "cmd" as const, args: { command } })), async (i, reply) => {
     const s = { ...(await commandStep(answeredBy(bridge, reply), `cook ${label(targets[i])}`, commands[i], t)), op: "gma3_cook_recipes" };
     steps.push(s);
     onDone(label(targets[i]), s.status);
     // One refused cook says nothing about the next part; without a reply the console's state is not known.
     return s.status !== "unknown";
-  }, { timeoutMs: t + COOK_MS_PER_TARGET, stopOnError: false });
+  }, { timeoutMs: t + COOK_MS_PER_TARGET });
   const unknown = steps.find((s) => s.status === "unknown");
-  for (const x of targets.slice(steps.length)) steps.push({ name: `cook ${label(x)}`, status: "skipped", error: `not attempted, or sent together with it: the ${unknown?.name} got no reply, so the console's state is not known` });
-  const checked = "the console's own cook state of every line, and whether each part holds data";
+  for (const [i, x] of targets.entries()) {
+    if (i < steps.length) continue;
+    if (sent.lost && i < sent.lost.to) steps.push({ name: `cook ${label(x)}`, status: "unknown", op: "gma3_cook_recipes", command: commands[i], error: `sent together with '${unknown?.name}', which got no reply: whether it ran is not known` });
+    else steps.push({ name: `cook ${label(x)}`, status: "skipped", error: `not attempted: '${unknown?.name}' got no reply, so the console's state is not known` });
+  }
+  const checked = "after the cook only the console's own cook state of every line and whether each part holds data (verify_cook: true compares every value)";
   const read = await mapAhead(targets.map((x, i) => ({ x, ok: verify && steps[i].status === "succeeded" })), async ({ x, ok }) => {
     if (!ok) return null;
     try {
@@ -745,6 +749,8 @@ async function cookTogether(bridge: Gma3Bridge, targets: Target[], mode: CookMod
       return { error: err instanceof Error ? err.message : String(err) };
     }
   });
+  const partly: string[] = [];
+  const empties: string[] = [];
   for (const [i, x] of targets.entries()) {
     const ref = label(x);
     const r = read[i];
@@ -753,21 +759,45 @@ async function cookTogether(bridge: Gma3Bridge, targets: Target[], mode: CookMod
     else if (r) {
       const bad: string[] = [];
       const on = (r.lines ?? []).filter((l) => l.enabled !== false);
+      const own = bool(r.data.OwnDataPresent);
+      const other = bool(r.data.OwnNonCookedDataPresent);
+      const unread = [
+        ...on.filter((l) => !l.status.failedCookedPart || typeof l.status.emptyLastCooking !== "boolean").map((l) => `the cook state of line ${l.line}`),
+        ...(typeof own === "boolean" ? [] : ["OwnDataPresent"]),
+        ...(typeof other === "boolean" ? [] : ["OwnNonCookedDataPresent"]),
+      ];
       if (!r.lines) bad.push("could not be read after the cook");
-      if (mode !== "remove") {
-        for (const l of on) if (l.status.failedCookedPart && !/^none$/i.test(l.status.failedCookedPart)) bad.push(`line ${l.line} failed to cook (${l.status.failedCookedPart})`);
+      {
+        for (const l of on) {
+          const state = l.status.failedCookedPart;
+          if (!state || /^none$/i.test(state)) continue;
+          // "GroupPartlyCooked": the preset holds nothing for some of the group's fixtures, usual with mixed types.
+          if (/partly/i.test(state)) partly.push(`${ref} line ${l.line}`);
+          else bad.push(`line ${l.line} failed to cook (${state})`);
+        }
         const empty = on.filter((l) => l.status.emptyLastCooking === true).map((l) => l.line);
-        if (empty.length) warnings.push(`cook: ${ref} line ${empty.join(", ")} gave no values`);
-        if (on.length > empty.length && bool(r.data.OwnDataPresent) === false) bad.push("holds no values after the cook");
-        if (mode === "overwrite" && bool(r.data.OwnNonCookedDataPresent) === true) bad.push("still holds values that no recipe made");
+        empties.push(...empty.map((l) => `${ref} line ${l}`));
+        if (on.length && on.length === empty.length) bad.push("no line gave values");
+        else if (on.length && own === false) bad.push("holds no values after the cook");
+        if (mode === "overwrite" && other === true) bad.push("still holds values that no recipe made");
       }
-      v = bad.length ? { status: "mismatched", checked, detail: `${ref}: ${bad.join("; ")}` } : { status: "matched", checked };
+      if (bad.length) v = { status: "mismatched", checked, detail: `${ref}: ${bad.join("; ")}` };
+      else if (unread.length) v = unavailable(`${ref}: ${unread.join(", ")} could not be read`, checked);
+      else if (other === true) {
+        const f = await inFull(x);
+        if (hasUncertainStep(f) || f.outcome !== "succeeded") steps[i] = { ...steps[i], status: hasUncertainStep(f) ? "unknown" : "failed", error: f.summary };
+        v = f.verification;
+        warnings.push(...(f.warnings ?? []).map((w) => `cook: ${w}`));
+      } else v = { status: "matched", checked };
     }
     verifications.push(v);
     const s = steps[i];
     const outcome = s.status === "succeeded" ? "succeeded" : s.status === "unknown" ? "unknown" : "failed";
     if (s.status !== "skipped") cooked.push({ target: ref, outcome, verification: v.status, ...(outcome === "succeeded" && v.status === "matched" ? {} : { summary: s.error ?? v.detail ?? v.status }) });
   }
+  const some = (xs: string[]) => `${xs.slice(0, 15).join(", ")}${xs.length > 15 ? ` and ${xs.length - 15} more` : ""}`;
+  if (empties.length) warnings.push(`cook: no values from ${some(empties)}`);
+  if (partly.length) warnings.push(`cook: values for only some fixtures of the group (the preset may hold none for the others): ${some(partly)}`);
   return { steps, cooked, verifications, warnings };
 }
 
@@ -1548,7 +1578,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
           if (noteSent && String(f.Note ?? "").trim() !== spec.note) mismatches.push(`the cue's note reads ${JSON.stringify(f.Note ?? null)}`);
         }
         steps.push(asRead({ name: "read_back", status: "succeeded", op: "children", detail: { lines: count } }));
-        verification = mismatches.length ? { status: "mismatched", checked, detail: `${mismatches.slice(0, 10).join("; ")}${mismatches.length > 10 ? `; and ${mismatches.length - 10} more` : ""}` } : { status: "matched", checked };
+        verification = !complete && !mismatches.length && !nameSent && !noteSent && !p.lineEnd.some(written) ? unavailable("no line was written completely, so none was compared", checked) : mismatches.length ? { status: "mismatched", checked, detail: `${mismatches.slice(0, 10).join("; ")}${mismatches.length > 10 ? `; and ${mismatches.length - 10} more` : ""}` } : { status: "matched", checked };
       } catch (err) {
         const s = asRead(stepFromError("read_back", err, { op: "children" }));
         steps.push(s);
@@ -1557,7 +1587,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
       const bad = main.steps.find((s) => s.status === "failed" || s.status === "unknown");
       const done = complete
         ? `${spec.lines.length} line(s) ${mode === "replace" ? `written in place of ${p.before.length}` : `appended after ${p.base}`}`
-        : `stopped at step '${bad?.name}' (${bad?.status}: ${bad?.error ?? ""}); ${main.steps.filter((s) => s.status === "succeeded").length} step(s) before it were sent and stay (nothing is undone or retried)`;
+        : `stopped at step '${bad?.name}' (${bad?.status}: ${bad?.error ?? ""}); ${main.steps.filter((s) => s.status === "succeeded").length} step(s) before it were sent and stay (nothing is undone or retried)${main.steps.filter((s) => s.status === "unknown").length > 1 ? `; the ${main.steps.filter((s) => s.status === "unknown").length - 1} step(s) sent together with it may have run too` : ""}`;
       const back = count === null ? "not read back" : `${count} line(s) read back${mismatches.length ? `, mismatched: ${mismatches.slice(0, 3).join("; ")}${mismatches.length > 3 ? `; and ${mismatches.length - 3} more` : ""}` : verification.status === "matched" ? ", matched" : ""}`;
       return buildResult({ operation: op, target: { ref }, steps, verification, summary: `${ref}: ${done}; ${back}.`, extra: { lines: count, ...(mismatches.length ? { mismatches } : {}) } });
     };
@@ -1567,8 +1597,8 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
       { stopOnFailure: raw.stop_on_failure === true, detail },
     );
 
-    // 4. The cook, only when every cue part was written and read back as asked: each cue part with gma3_cook_recipes
-    // (its own inspection, the replace_uncooked check, and its read-back), one after the other.
+    // 4. The cook, only when every cue part was written and read back as asked: all together with the light check
+    // (cookTogether), or each cue part with gma3_cook_recipes (inspection, replace_uncooked check, full read-back).
     const cookSteps: StepResult[] = [];
     const cooked: Array<Record<string, unknown>> = [];
     const cookVerifications: Verification[] = [];
@@ -1583,12 +1613,13 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
         let halted: string | null = null;
         // Without the full comparison nothing is predicted: the cooks go out together and the console's own cook state of
         // every line is read once. A cook that may delete stored values unasked needs the look at them first.
-        const ownState = raw.verify_cook !== true && (cook === "merge_low_priority" || cook === "remove" || raw.replace_uncooked === true || plans.every((p) => toCreate.includes(p.spec.target.cue)));
+        const ownState = raw.verify_cook !== true && (cook === "merge_low_priority" || raw.replace_uncooked === true || plans.every((p) => toCreate.includes(p.spec.target.cue)));
         const caches = { groups: new Map<number, GroupInfo>(), presets: new Map<string, PresetRead | null>() };
         const progress = progressSteps(plans.length);
-        if (ownState) {
+        const cookOne = (x: Target & { cue?: string; part?: number }) => cookRecipes(held, { target: { sequence, cue: x.cue, part: x.part }, mode: cook, replace_uncooked: raw.replace_uncooked === true, verify: raw.verify_cook !== false } as CookArgs, caches);
+        if (ownState && cook !== "remove") {
           try {
-            const c = await cookTogether(bridge, plans.map((p) => p.spec.target), cook, raw.verify_cook !== false, t, (ref, status) => progress.step(`${op}: cooked ${ref} (${status})`));
+            const c = await cookTogether(bridge, plans.map((p) => p.spec.target), cook, raw.verify_cook !== false, t, (ref, status) => progress.step(`${op}: cooked ${ref} (${status})`), cookOne);
             cookSteps.push(...c.steps);
             cooked.push(...c.cooked);
             cookVerifications.push(...c.verifications);
@@ -1603,7 +1634,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
               cookSteps.push({ name: `cook ${ref}`, status: "skipped", error: halted });
               continue;
             }
-            const r = await cookRecipes(held, { target: { sequence, cue: p.spec.target.cue, part: p.spec.target.part }, mode: cook, replace_uncooked: raw.replace_uncooked === true, verify: raw.verify_cook !== false }, caches);
+            const r = await cookOne(p.spec.target);
             const status: StepStatus = hasUncertainStep(r) ? "unknown" : r.outcome === "succeeded" ? "succeeded" : "failed";
             cookSteps.push({ name: `cook ${ref}`, status, op: "gma3_cook_recipes", ...(typeof r.command === "string" ? { command: r.command } : {}), ...(status === "succeeded" ? {} : { error: r.summary }) });
             cooked.push({ target: ref, outcome: r.outcome, verification: r.verification.status, ...(detail ? { result: r } : itemOk(r) ? {} : { summary: r.summary }) });
@@ -1643,6 +1674,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
     const unverifiedCooks = cooked.filter((c) => c.verification !== "matched" && c.verification !== "mismatched" && c.verification !== "not_requested").map((c) => c.target);
     if (mismatchedCooks.length) result.verification = { status: "mismatched", checked: `${batch.verification.checked ?? "each cue part's read-back"}; each cook's read-back`, detail: [batch.verification.status === "mismatched" ? batch.verification.detail : undefined, `the cook of ${mismatchedCooks.join(", ")} did not read back as predicted`].filter(Boolean).join("; ") };
     else if (unverifiedCooks.length && batch.verification.status === "matched") result.verification = { status: "unavailable", checked: `${batch.verification.checked}; each cook's read-back`, detail: `the cook of ${unverifiedCooks.join(", ")} was not verified` };
+    else if (cooked.length && result.verification.status === "matched" && cookVerifications.every((x) => x.status === "matched")) result.verification = { ...result.verification, checked: `${result.verification.checked}; ${[...new Set(cookVerifications.map((x) => (x.checked?.startsWith("after the cook") ? x.checked : "each cook's read-back")))].join("; ")}` };
     if (followSteps.some((s) => s.status !== "succeeded") && result.outcome === "succeeded") result.outcome = "partial";
     for (const a of after) {
       const o = a.result.verification;
@@ -1777,7 +1809,7 @@ export const registerRecipeTools: RegisterTools = (server, ctx) => {
         "Once for the whole call, before anything is sent: every cue part is read and every group, preset and MAtricks a line names must be in the show. Each line is written as gma3_edit_recipe adds one (Assign Group, Preset and MAtricks At the line, set for the other fields and the per-line MAtricks columns), and every reply is checked. " +
         "Batch form: each cue part is an item: its steps stop at its first failure, the parts already written stay (nothing is undone or retried), an unknown outcome stops the rest, and its read-back is compact: the line count, then only mismatches (every field written, earlier lines unchanged on append, name, note). " +
         "Once every part is written, a cue's fade, delay, ... and transition are set (as gma3_edit_cues does) and, with timecode, its event is put at `at` in that timecode show (moved, with its action, when the track of this sequence has one for the cue; added when not, as go when the cue directly before was called last, so that running effects run on, otherwise as goto; as gma3_edit_timecode does, checked before anything is sent): no further call is needed for a new cue. " +
-        "The console cooks each written line by itself (merge low priority). cook: a gma3_cook_recipes mode cooks every part afterwards, only when every part was written and matched (replace_uncooked and verify_cook as in gma3_cook_recipes). preview: true checks and returns the plan (detail: true every request). Phaser recipe lines are not written. Needs bridge 0.24.0.",
+        "The console cooks each written line by itself (merge low priority). cook: a gma3_cook_recipes mode cooks every part afterwards, only when every part was written and matched (replace_uncooked as in gma3_cook_recipes; without it a merge or overwrite of an existing cue inspects each part first, which is slow). After the cook only the console's own cook state of every line is read; verify_cook: true compares every value. preview: true checks and returns the plan (detail: true every request). Phaser recipe lines are not written. Needs bridge 0.24.0.",
       inputSchema: {
         sequence: z.number(),
         mode: z.enum(["replace", "append"]),

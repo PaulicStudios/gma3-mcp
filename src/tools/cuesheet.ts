@@ -195,7 +195,7 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
       if (lost.length) throw new Error(`the values of cue ${lost.slice(0, 10).join(", ")} were not answered`);
     }
     const wide = slim ? slim.wide : read.filter((c) => c.parts.some((p) => p.rows.some((r) => r.mode === "global" || r.mode === "universal"))).map((c) => c.cue);
-    for (const c of slim ? read : []) if (cueUnread(c) && !pick.some((p) => p.cue === c.cue)) problems.push(`cue ${c.cue}: ${cueUnread(c)}`);
+    for (const c of slim ? read : []) if (cueUnread(c)) problems.push(`cue ${c.cue}: ${cueUnread(c)}`);
     if (wide.length) problems.push(`state: global or universal values in cue ${wide.slice(0, 10).join(", ")}${wide.length > 10 ? ", ..." : ""} apply to more fixtures than the one they are stored on; they are shown on that one only`);
     tracking = read.every((c) => c.tracking !== false);
     if (read.length && read.every((c) => c.tracking === null)) problems.push("whether the sequence tracks could not be read; tracking was assumed on");

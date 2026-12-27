@@ -168,9 +168,10 @@ and a cook at the end. This tool checks the references once, writes per cue part
    which step stopped it. Other parts go on unless `stop_on_failure: true`; a request without a reply stops the rest
    of the call.
 5. `cook` (a `gma3_cook_recipes` mode), only when every part was written and matched: the `Cook` commands go out together,
-   then one small read per part takes the console's own word for it: each line's FailedCookedPart (a mismatch) and
-   EmptyLastCooking (a warning), whether the part holds data and, after overwrite, no data that no recipe made. No preset
-   and no value is read. `verify_cook: true` cooks part by part with `gma3_cook_recipes` instead and compares every value
+   then one small read per part takes the console's own word for it: each line's FailedCookedPart (a mismatch, but GroupPartlyCooked, usual with mixed fixture types, is a warning) and
+   EmptyLastCooking (a warning; a mismatch when no line gave values), whether the part holds data and, after overwrite, no data that no recipe made. No preset
+   and no value is read; `remove`, and a part that holds other values besides, get the full check. With `replace_uncooked: true` the values that are
+   replaced or deleted are not listed. What could not be read makes the cook `unavailable`, never matched. `verify_cook: true` cooks part by part with `gma3_cook_recipes` instead and compares every value
    with the prediction (slow). So does a merge or overwrite of an existing cue without `replace_uncooked: true`, which is
    refused while the part holds uncooked values. `verify_cook: false` reads nothing. A cook that does not succeed leaves the call `partial`; the parts stay written.
 

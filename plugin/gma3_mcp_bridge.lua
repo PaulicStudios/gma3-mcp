@@ -8660,7 +8660,7 @@ ops.batch = function(args, ctx)
       if okR then
         reply = { ok = true, result = result }
         if s.op == "cmd" then clean = tostring(result.feedback):upper() == "OK"
-        elseif s.op == "set" and s.expect ~= nil then clean = readsAs(s.expect, result.value)
+        elseif s.op == "set" and s.expect ~= nil then clean = result.readOk ~= false and readsAs(s.expect, result.value)
         else clean = true end
       else
         -- As errorReply: one line, its [code], and the module's table when the op raised one.

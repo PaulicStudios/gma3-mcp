@@ -556,14 +556,17 @@ render as `""`. Two read-only ops (not guarded, usable with Lua disabled) expose
 
 Both stop at 10000 items (`truncated: true`). Tools: [tools/groups.md](tools/groups.md).
 
-### Preset reads (plugin v0.22.0, SB-03)
-
-Two read-only ops (not guarded, usable with Lua disabled):
+### Several requests in one frame (plugin v0.63.0)
 
 * `batch {steps: [{op, args, expect?}], stopOnError?, budgetMs?}` (0.63.0): up to 200 `cmd`, `set`, `objects` and `children` requests in order
   within one console frame, each admitted (`[busy]`) and answered as if sent alone: `{replies: [{ok, result | error, code, detail}]}`. It ends early when
   `budgetMs` (default 100) is used up and, unless `stopOnError: false`, after the first step that did not go through: an error, a command not
   answered with OK, a `set` that does not read back as `expect`. Steps without a reply in the list were not run.
+
+### Preset reads (plugin v0.22.0, SB-03)
+
+Three read-only ops (not guarded, usable with Lua disabled):
+
 * `cue.values {ref: "Sequence N", sequence: N, to?, fixtures?, listed?, resume?, budgetMs?}` (0.63.0, read-only): what cues store, for a state with
   tracking counted in: `{tracking, total, cues: [{no, name, release, break, parts: [{part, ownData, trackingDistance, wide, rows, unread}]}], next?}`.
   Cue numbers are times 1000. With `listed` a value that a later cue of the same answer stores again before the next listed cue is left out.

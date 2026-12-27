@@ -53,7 +53,7 @@ export async function sendMany(bridge: Gma3Bridge, requests: SmallRequest[], onR
     if (some.length > 1 && !/^(0|off|no|false)$/i.test(process.env.GMA3_BATCH ?? "") && without.get(key) !== bridge.connectionCount) {
       let res: { replies?: RawReply[] } | null;
       try {
-        res = (await bridge.request("batch", { steps: some.map(({ endsFrame: _, ...r }) => r), budgetMs: BUDGET_MS, ...(opts.stopOnError === false ? { stopOnError: false } : {}) }, (opts.timeoutMs ?? 15000) + MS_PER_STEP * some.length)) as typeof res;
+        res = (await bridge.request("batch", { steps: some.map(({ endsFrame: _, ...r }) => r), budgetMs: BUDGET_MS, ...(opts.stopOnError === false ? { stopOnError: false } : {}) }, (opts.timeoutMs ?? bridge.requestTimeoutMs) + MS_PER_STEP * some.length)) as typeof res;
       } catch (err) {
         if (err instanceof BridgeError && !err.dispatched && /unknown op 'batch'/.test(err.message)) {
           without.set(key, bridge.connectionCount);
@@ -122,7 +122,7 @@ export async function runPlanned(bridge: Gma3Bridge, plan: PlannedStep[], timeou
     steps.push({ ...s, name: plan[i].name });
     return s.status === "succeeded";
   }, { timeoutMs });
-  if (sent.lost) for (let k = sent.lost.from; k < sent.lost.to; k++) steps.push({ name: plan[k].name, status: "skipped", error: "sent together with the step before it, which got no reply: whether it ran is not known" });
+  if (sent.lost) for (let k = sent.lost.from; k < sent.lost.to; k++) steps.push({ name: plan[k].name, status: "unknown", op: plan[k].request.op, error: `sent together with '${plan[sent.lost.from - 1].name}', which got no reply: whether it ran is not known` });
   const bad = steps.find((s) => s.status !== "succeeded");
   for (const p of plan.slice(steps.length)) steps.push({ name: p.name, status: "skipped", error: `not attempted: an earlier step was ${bad?.status}` });
   return { steps, outcome: outcomeOf(steps) };

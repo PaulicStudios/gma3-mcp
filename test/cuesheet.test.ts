@@ -136,6 +136,9 @@ test("state from cue.values: many cues per request, the same answer as from the 
     s.h.fake.requests.length = 0;
     assert.equal((await s.sheet({ ...args, cues: [2] })).result.cues[0].state[201], "Dimmer ~Preset 1.1");
     assert.equal(s.h.fake.requests.filter((r) => r.op === "cueContents").length, 1);
+    s.h.fake.on("cue.values", () => ({ tracking: "Yes", cues: [1, 2].map((no) => ({ no: no * 1000, name: "x", release: "No", break: "", parts: [{ part: 0, ownData: true, trackingDistance: "", rows: [], ...(no === 2 ? { unread: "no table" } : {}) }] })) }));
+    const blind = (await s.sheet({ ...args, cues: [2] })).result;
+    assert.equal(blind.complete, false, "a listed cue that was not read, too");
     s.h.fake.on("cue.values", () => ({ tracking: "Yes", cues: [] }));
     const lost = await s.sheet(args);
     assert.equal(lost.isError, true);

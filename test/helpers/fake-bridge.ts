@@ -94,7 +94,7 @@ export class FakeBridge {
           if (result === SILENT) return SILENT;
           replies.push({ ok: true, result });
           const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase() || Math.abs(Number(a) - Number(b)) < 1e-3;
-          clean = s.op === "cmd" ? result.feedback === "OK" : s.op !== "set" || s.expect === undefined || same(s.expect, String(result.value ?? ""));
+          clean = s.op === "cmd" ? result.feedback === "OK" : s.op !== "set" || s.expect === undefined || ((result as { readOk?: boolean }).readOk !== false && same(s.expect, String(result.value ?? "")));
         } catch (err) {
           replies.push({ ok: false, error: err instanceof Error ? err.message : String(err) });
         }

@@ -89,6 +89,11 @@ export class Gma3Bridge {
     return this.connections;
   }
 
+  /** How long a request waits for its reply when the caller gives no time (GMA3_BRIDGE_TIMEOUT_MS). */
+  get requestTimeoutMs(): number {
+    return this.opts.requestTimeoutMs ?? 15000;
+  }
+
   /** The bridge port this client connects to (GMA3_BRIDGE_PORT). */
   get port(): number {
     return this.opts.port;

@@ -273,11 +273,16 @@ export async function setPropertyMany(bridge: Gma3Bridge, raw: { refs?: unknown;
     return go;
   });
   if (done.lost) {
-    const first = writes[Math.floor((done.lost.from - 1) / 3)];
-    const end = Math.floor((done.lost.to - 1) / 3);
-    sent = end + 1;
-    stopped = `no answer (${lastError}): whether the writes from ${first.ref} ${first.property} to ${writes[end].ref} ${writes[end].property}, sent together, were applied is unknown; nothing was sent after them`;
-  } else if (sent < writes.length && !stopped) stopped = `${lastError ?? "the bridge stopped answering"}; the writes after it were not sent`;
+    // The writes among the lost requests: each is the second of its three.
+    const from = Math.ceil((done.lost.from - 2) / 3);
+    const end = Math.floor((done.lost.to - 2) / 3);
+    if (end >= from) {
+      const first = writes[from];
+      sent = end + 1;
+      stopped = `no answer (${lastError}): whether the writes from ${first.ref} ${first.property} to ${writes[end].ref} ${writes[end].property}, sent together, were applied is unknown; nothing was sent after them`;
+    }
+  }
+  if (sent < writes.length && !stopped) stopped = `${lastError ?? "the bridge stopped answering"}; the writes after it were not sent`;
   const total = refs.length * props.length;
   const bad = problems.length - unverified;
   return {
