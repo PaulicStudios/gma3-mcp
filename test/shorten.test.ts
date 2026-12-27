@@ -298,6 +298,23 @@ test("cues from looks say once what was checked per cue; cooked cues with the sa
   assert.deepEqual((shortForm("gma3_cook_recipes", wrote({ affected: [at(1, 2), at(2, 2), at(3, 5), at(4, 2)] })) as any).affected, [{ target: "Sequence 9 Cue 1-2, 4", lines: 1, expectedCooked: 2 }, { target: "Sequence 9 Cue 3", lines: 1, expectedCooked: 5 }]);
 });
 
+test("a confirmed cook is counts per cue; a problem or a value stored by hand keeps the full lists", () => {
+  const line = { line: 1, class: "StandardRecipe", enabled: true, selection: "Group 3", members: "1-4", values: "Preset 4.1", matricks: null, problems: [] as string[] };
+  const cov = (cookedCount: number, uncookedCount = 0) => ({ cooked: [{ fixtures: "1-4", attributes: ["Dimmer"] }], uncooked: [], cookedCount, uncookedCount });
+  const answer = (over: any = {}, after: any = cov(4)) => wrote({
+    affected: ["1", "2"].map((c) => ({ target: `Sequence 9 Cue ${c} Part 0`, lines: [line], coverageBefore: cov(3), expectedCooked: 4, ...over })),
+    results: ["1", "2"].map((c) => ({ target: `Sequence 9 Cue ${c} Part 0`, coverage: after })),
+  });
+  const short = (r: any): any => shortForm("gma3_cook_recipes", r);
+  const s = short(answer());
+  assert.deepEqual(s.affected, [{ target: "Sequence 9 Cue 1-2", lines: 1, cooked: 4 }]);
+  assert.equal(s.results, undefined);
+  for (const r of [answer({ coverageBefore: cov(3, 1) }), answer({}, cov(4, 2)), answer({ deletedUncooked: ["1 Pan"] }), answer({ lines: [{ ...line, problems: ["Group 3 is empty"] }] }), answer({ lines: [{ ...line, notPredicted: "why" }] }), { ...answer(), verification: { status: "mismatched" } }]) {
+    assert.ok(short(r).results, "the read-back stays");
+    assert.ok(JSON.stringify(short(r)).includes("coverageBefore"));
+  }
+});
+
 test("reads: choice lists that are in a schema go, fixed notes go, a scan's own limits stay, a variable is not rounded", () => {
   const e: any = shortForm("gma3_executor_settings", { allowedFunctions: { a: ["Go+", "Off"], b: ["Go+", "Off"], c: ["X"] }, protection: { page: { property: "Lock", locked: true, protects: "..." } } });
   assert.deepEqual(e, { protection: { page: { locked: true } } });

@@ -472,11 +472,34 @@ function patchAdd(r: Json): Json {
   return cleanWrite(r) && Array.isArray(r.fixtures) ? noActual(operation("check")(r)) : operation()(r);
 }
 
+/**
+ * A confirmed cook of recipe lines without problems, with no values stored by hand before or after: the counts say it
+ * all. Anything else (a problem, a value that stays or was deleted, a field not known here) keeps the full lists.
+ */
+function plainCook(r: Json): Json[] | null {
+  if (!cleanWrite(r) || !Array.isArray(r.affected) || !r.affected.length || !Array.isArray(r.results) || r.results.length !== r.affected.length) return null;
+  const only = (o: Json, ...keys: string[]) => Object.keys(o).every((k) => o[k] === undefined || keys.includes(k));
+  const rows: Json[] = [];
+  for (const [i, a] of (r.affected as unknown[]).entries()) {
+    const after = r.results[i];
+    if (!isObject(a) || !isObject(after) || a.target !== after.target || !only(a, "target", "lines", "coverageBefore", "expectedCooked") || !only(after, "target", "coverage")) return null;
+    const { coverageBefore: b } = a;
+    const c = after.coverage;
+    if (b !== null && !(isObject(b) && b.uncookedCount === 0)) return null;
+    if (!isObject(c) || c.uncookedCount !== 0 || typeof c.cookedCount !== "number") return null;
+    if (!Array.isArray(a.lines) || !a.lines.every((l) => isObject(l) && l.enabled === true && Array.isArray(l.problems) && !l.problems.length && l.notPredicted === undefined)) return null;
+    rows.push({ target: a.target, lines: a.lines.length, cooked: c.cookedCount });
+  }
+  return rows;
+}
+
 /** Cooked targets with the same counts share a row: "Sequence 9 Cue 1-6, 8". */
 function cookRecipes(r: Json): Json {
   const out = operation()(r);
   if (!Array.isArray(r.affected)) return out;
-  const rows = r.affected.map((a) => (isObject(a) && Array.isArray(a.lines) ? { ...a, lines: a.lines.map(recipeLine) } : a));
+  const plain = plainCook(r);
+  if (plain) Object.assign(out, { results: undefined });
+  const rows = plain ?? r.affected.map((a) => (isObject(a) && Array.isArray(a.lines) ? { ...a, lines: a.lines.map(recipeLine) } : a));
   out.affected = rows;
   const groups = new Map<string, { head: string; ids: string[]; rest: Json }>();
   for (const a of rows) {
