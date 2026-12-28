@@ -286,9 +286,13 @@ test("content analysis refuses everything that was not requested", () => {
   assert.deepEqual(analyzeContent({ ...base, rows: [row(63, "Dimmer", 1), row(64, "Dimmer", 1)], mode: "universal" }).problems, []);
   // One fixture holds universal data: what it does not have is lost, so one of them must have everything.
   const mixed = [row(63, "ColorRGB_R", 1), row(63, "Color1", 0), row(64, "ColorRGB_R", 1), row(64, "ColorRGB_W", 0)];
-  for (const how of [{ mode: "universal" as const }, { force: "universal" as const }]) assert.match(analyzeContent({ ...base, rows: mixed, ...how }).problems.join(), /drop some of Color1, ColorRGB_W; use mode "global"/);
+  for (const how of ["mode", "force"] as const) assert.match(analyzeContent({ ...base, rows: mixed, [how]: "universal" }).problems.join(), new RegExp(`drop some of Color1, ColorRGB_W; use ${how} "global"`));
   assert.deepEqual(analyzeContent({ ...base, rows: mixed, mode: "global" }).problems, []);
-  assert.deepEqual(analyzeContent({ ...base, rows: [...mixed, row(64, "Color1", 0)], mode: "universal" }).problems, []);
+  for (const rows of [[...mixed, row(64, "Color1", 0)], [...mixed, row(63, "ColorRGB_W", 0)]]) {
+    const one = analyzeContent({ ...base, rows, mode: "universal" });
+    assert.deepEqual(one.problems, []);
+    assert.match(one.warnings.join(), /only some of the fixtures have Color/);
+  }
   assert.match(analyzeContent({ ...base, rows: [row(63, "Dimmer", 1), row(64, "Dimmer", 1)], mode: "selective", embed: true }).problems.join(), /no programmer value references a preset/);
   const refRows = [row(63, "Dimmer", 1, { absPreset: { addrNative: "P.4.1" } }), row(64, "Dimmer", 1)];
   assert.match(analyzeContent({ ...base, rows: refRows, mode: "selective" }).warnings.join(), /reference P\.4\.1.*plain values/);
@@ -300,6 +304,10 @@ test("content analysis refuses everything that was not requested", () => {
 test("verification checks the stored rows by mode, value, layers, references and unexpected content", () => {
   const prow = (sf: number, attribute: string, value: number, extra: Partial<ProgrammerRow> = {}): ProgrammerRow => ({ subfixtureIndex: sf, fid: String(sf), attribute, value, stepCount: 1, ...extra });
   const srow = (sf: number, attribute: string, value: number, mode: string, extra: Partial<PresetRow> = {}): PresetRow => ({ fixture: String(sf), sfIndex: sf, attribute, value, mode, fixtureType: sf > 60 ? "Par" : "Wash", ...extra });
+  const before = [srow(63, "Color1", 0, "universal"), srow(63, "ColorRGB_R", 1, "universal")];
+  const merged = (stored: PresetRow[]) => verifyStored({ rows: [prow(64, "ColorRGB_R", 1)], stored, before, mode: "universal", forced: false, merge: true, embed: false, types: {} });
+  assert.match(merged([srow(64, "ColorRGB_R", 1, "universal")]).join(), /held universal Color1 before the merge and does not any more/);
+  assert.deepEqual(merged([before[0], srow(64, "ColorRGB_R", 1, "universal")]), []);
   const types = { "63": "Par", "64": "Par", "11": "Wash" };
   const rows = [prow(63, "R", 100), prow(64, "R", 100), prow(11, "R", 100)];
   const v = (stored: PresetRow[], extra: Record<string, unknown> = {}) => verifyStored({ rows, stored, mode: "global", forced: false, merge: false, embed: false, types, ...extra });

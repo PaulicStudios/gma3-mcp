@@ -292,9 +292,13 @@ export function analyzeContent(input: {
     // A fixture that has every attribute can hold them all, such as the Universal fixture of a show that has one.
     const held = new Map<number, Set<string>>();
     for (const r of inScope) held.set(r.subfixtureIndex, (held.get(r.subfixtureIndex) ?? new Set()).add(String(r.attribute)));
+    const partial = [...byAttr].filter(([, rs]) => new Set(rs.map((r) => r.subfixtureIndex)).size < held.size).map(([a]) => a);
+    const how = input.force ? 'force "global"' : 'mode "global"';
     if (byAttr.size && ![...held.values()].some((h) => h.size === byAttr.size)) {
-      const partial = [...byAttr].filter(([, rs]) => new Set(rs.map((r) => r.subfixtureIndex)).size < held.size).map(([a]) => a);
-      problems.push(`universal data is held by one fixture, and none of these has all the attributes: the console would drop some of ${partial.join(", ")}; use mode "global" (one value per fixture type), or add a fixture that has them all`);
+      problems.push(`universal data is held by one fixture (a cell counts as one), and none of these has all the attributes: the console would drop some of ${partial.join(", ")}; use ${how} (one value per fixture type), or add a fixture that has them all`);
+    } else if (partial.length) {
+      // Which one the console picks is not known.
+      warnings.push(`only some of the fixtures have ${partial.join(", ")}: if the console keeps the universal data on another one, those values are lost (the read-back shows it); ${how} keeps them`);
     }
   }
   const stepRefs = (r: ProgrammerRow) => (r.stepCount ?? 1) > 1 ? (r.steps ?? []).map((st) => st.integratedPreset).filter((x): x is { name?: string; addrNative?: string } => !!x) : [];
@@ -341,6 +345,8 @@ export function verifyStored(input: {
   /** Fixture type per subfixture index, as preset.read computes it. */
   types: Record<string, string>;
   storedData?: string;
+  /** What the preset held before a merge. */
+  before?: PresetRow[];
 }): string[] {
   const out: string[] = [];
   const bySf = new Map<string, PresetRow>();
@@ -383,6 +389,10 @@ export function verifyStored(input: {
     };
     const extra = input.stored.filter((s) => !used.has(s) && !allowed(s));
     if (extra.length) out.push(`unexpected stored content: ${extra.slice(0, 6).map((s) => `${s.fixture} ${s.attribute}`).join(", ")}${extra.length > 6 ? ` and ${extra.length - 6} more` : ""}`);
+  }
+  if (input.merge && !input.forced && input.mode === "universal") {
+    const lost = new Set((input.before ?? []).filter((b) => b.mode === "universal" && !input.stored.some((s) => s.attribute === b.attribute && s.mode === "universal")).map((b) => b.attribute));
+    if (lost.size) out.push(`the preset held universal ${[...lost].join(", ")} before the merge and does not any more`);
   }
   if (input.forced) {
     const want = input.mode === "universal" ? "Universal" : "Global";
@@ -985,7 +995,7 @@ export function prepareStorePreset(ctx: ToolContext, raw: StorePresetArgs, share
         const deps = await inspectDependencies(bridge, after, t);
         resulting = { name: after.name, presetMode: after.presetMode, storedData: after.storedData, count: after.count, rows: presentRows(after.rows), dependencies: after.dependencies.map((d) => ({ preset: d.valid ? depLabel(d) : null, valid: d.valid })), dependencyInspection: deps };
         steps.push(asRead({ name: "read_back", status: "succeeded", op: "preset.read", detail: { rows: after.rows.length, storedData: after.storedData } }));
-        checks.push(...verifyStored({ rows: plan.rows, stored: after.rows, mode: targetMode, forced: !!force, merge: !!cur && (existing === "merge" || !!force), embed, types: after.types ?? {}, storedData: after.storedData }));
+        checks.push(...verifyStored({ rows: plan.rows, stored: after.rows, mode: targetMode, forced: !!force, merge: !!cur && (existing === "merge" || !!force), embed, types: after.types ?? {}, storedData: after.storedData, before: cur?.rows }));
         if (!force && !cur && String(after.presetMode ?? "").toLowerCase() !== targetMode) checks.push(`the preset's mode reads ${JSON.stringify(after.presetMode)}, not ${targetMode}`);
         if (after.truncated) checks.push("the read-back was truncated");
         readName = after.name;

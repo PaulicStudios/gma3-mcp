@@ -34,8 +34,9 @@ The tool only stores. Prepare the programmer first with the fixture tools (`gma3
     are refused in universal mode too, also for a forced conversion: their equivalence (every step and step parameter)
     cannot be compared yet, and a wrong guess would discard a fixture's phaser. Attributes the holder does not have
     are lost as well: four lamp types stored together kept only what the holder had, without the `Color1` of the others
-    (onPC 2.5.1, feedback "OK"). So one of the fixtures must have every attribute, or the tool refuses; `global`
-    keeps them all. New shows have had no Universal fixture since grandMA3 2.4.
+    (onPC 2.5.1, feedback "OK"). So one of the fixtures must have every attribute, or the tool refuses, and it
+    warns when only some have them; `global` keeps them all. A cell counts as a fixture of its own (universal data with
+    cells was not tried on a console). New shows have had no Universal fixture since grandMA3 2.4.
 - **Feature-group pools filter silently.** With the input filter on (store preference `PresetInputFilter`, or
   `/InputFilter`), pools 1–20 keep only their feature group: Dimmer stored into the Color pool is dropped, the value
   stays active in the programmer, the feedback is "OK". The All pools 21–25 have no filter. The tool predicts the drop
