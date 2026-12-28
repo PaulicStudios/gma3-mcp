@@ -23,6 +23,7 @@ import { json, operation, type RegisterTools, type ToolContext } from "./context
 import { runAfterSaveHook } from "../afterSave.js";
 import { backupLabel, backupShow } from "../showBackup.js";
 import { BUSY_RETRY, isBusyRefusal } from "../busy.js";
+import { errText, sleep } from "../util.js";
 
 export interface ShowFile {
   name: string;
@@ -75,7 +76,6 @@ export function dialogTarget(title: string, text: unknown): string | null {
   return text.slice(first + 1, last);
 }
 const NEEDS_BRIDGE = "the console runs an older bridge plugin without the show ops (bridge 0.35.0); update the plugin";
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const POLL_MS = 60;
 
 export async function readShowFiles(bridge: Gma3Bridge, t: number): Promise<ShowFiles> {
@@ -318,7 +318,7 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>, q
           backup = await backupShow({ folder: before.path, file: written?.file ?? `${written?.name ?? to}.show`, size: written?.size, time: written?.time }, written?.name ?? to, label);
           steps.push({ name: "backup", status: "succeeded", detail: backup });
         } catch (err) {
-          backupError = err instanceof Error ? err.message : String(err);
+          backupError = errText(err);
           steps.push({ name: "backup", status: "failed", error: backupError });
         }
       }
@@ -583,7 +583,7 @@ export async function loadShow(ctx: ToolContext, raw: Record<string, unknown>): 
           sends++;
         } catch (err) {
           sendErrors++;
-          sendError = err instanceof Error ? err.message : String(err);
+          sendError = errText(err);
         }
       }
       await sleep(LOAD_TIMING.retryMs);
@@ -662,7 +662,7 @@ export const registerShowTools: RegisterTools = (server, ctx) => {
         const files = [...s.files].sort((a, b) => (b.time ?? 0) - (a.time ?? 0)).map(fileView);
         return json({ tool: "gma3_show_files", current: s.current ?? null, currentFile: fileView(s.files.find((f) => same(f.name, s.current))), path: s.path, listed: s.listed ?? null, count: files.length, files, consoleTime: s.localNow ?? null, ...(s.modal ? { modal: s.modal } : {}) });
       } catch (err) {
-        return { content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text" as const, text: errText(err) }], isError: true };
       }
     },
   );

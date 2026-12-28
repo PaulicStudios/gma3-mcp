@@ -20,11 +20,11 @@ import { presetId, readPreset, type ObjectRefInfo, type PresetRow } from "./pres
 import { readLineDetails } from "./phaserrecipes.js";
 import { LINE_COLUMN_PROPS, columnUnset, readColumns, readLines, targetRef, type Line, type Target } from "./recipes.js";
 import { valueOf } from "./storedvalues.js";
+import { errText } from "../util.js";
 
 type Row = Record<string, unknown>;
 const MAX_SHEET_CUES = 200;
 const text = (v: unknown) => String(v ?? "").trim();
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** How an out time reads that has no value of its own (onPC 2.5.1 writes "CueTiming"): it follows the in time. */
 const INHERITED = /^(cuetiming|infade|indelay|<.*>)$/i;

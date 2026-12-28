@@ -20,6 +20,7 @@ import { dataPoolShape, scopedBridge } from "./datapool.js";
 import { fixtureRange } from "./inspection.js";
 import { presetId, readPreset, type PresetRow } from "./presets.js";
 import { fixtureMatcher, valueOf } from "./storedvalues.js";
+import { errText } from "../util.js";
 
 type Row = Record<string, unknown>;
 
@@ -106,7 +107,7 @@ async function presetSource(bridge: Gma3Bridge, ref: string, t: number): Promise
     if ((p as { byFixtures?: boolean }).byFixtures === false) return [{ ref, name: p.name ?? null, rows: [], problem: "the console returned no values per fixture for it" }];
     return [{ ref, name: p.name ?? null, rows: p.rows ?? [], ...(p.truncated ? { problem: `more than ${p.rows.length} values; only the first ${p.rows.length} were read` } : {}) }];
   } catch (err) {
-    return [{ ref, name: null, rows: [], problem: err instanceof Error ? err.message : String(err) }];
+    return [{ ref, name: null, rows: [], problem: errText(err) }];
   }
 }
 
@@ -228,7 +229,7 @@ export const registerStoredValueTools: RegisterTools = (server, ctx) => {
       try {
         return json(await storedValues(ctx, args));
       } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text", text: errText(err) }], isError: true };
       }
     },
   );

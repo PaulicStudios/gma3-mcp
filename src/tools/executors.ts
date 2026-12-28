@@ -29,7 +29,7 @@ import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { readObjects, type ObjectSummary } from "./common.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
-import { EXECUTOR_FUNCTIONS, FUNCTION_KEYS, configureExecutor, functionName, type FunctionKey } from "./playback.js";
+import { EXECUTOR_FUNCTIONS, FUNCTION_KEYS, configureExecutor, functionName, type FunctionKey, EXECUTOR_DESC } from "./playback.js";
 import { HeldLock } from "../mutations.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, hasUncertainStep, runBatchCall } from "../batch.js";
 import {
@@ -560,7 +560,6 @@ export async function labelExecutor(ctx: ToolContext, raw: LabelArgs): Promise<O
 // Registration
 // ---------------------------------------------------------------------------
 
-const EXECUTOR_DESC = "Executor number on that page: 101-190 (keys), 201-290 (faders), 301-390 and 401-490 (knobs), plus the Xkeys 191-198 and 291-298.";
 const NAME_DESC = "Names must not contain \\ \" $ & * ? , . ; ^ { } | ~ (the console strips them); leading/trailing spaces are trimmed.";
 
 export const registerExecutorTools: RegisterTools = (server, ctx) => {

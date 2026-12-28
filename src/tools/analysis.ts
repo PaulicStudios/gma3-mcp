@@ -48,7 +48,7 @@ import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { aheadTimeout, mapAhead, readAhead } from "../ahead.js";
 import type { ToolResult } from "../results.js";
-import { parseConsoleBoolean } from "../results.js";
+import { parseConsoleBoolean, validationError } from "../results.js";
 import { Validator, ValidationError, cueNumber, describe, finiteNumber, objectNumber } from "../validate.js";
 import type { RegisterTools, ToolContext } from "./context.js";
 import { dataPoolShape, scopedBridge } from "./datapool.js";
@@ -58,6 +58,7 @@ import { FIELD_ERRORS_BRIDGE, readAllChildren, versionAtLeast, type ReadAll } fr
 import type { ObjectRefInfo, PresetRead, PresetRow } from "./presets.js";
 import { cueNo } from "./speed.js";
 import { PART_DATA_BRIDGE, readPartRows, refAddress, refLabel, valueOf } from "./storedvalues.js";
+import { errText } from "../util.js";
 
 export { refLabel, valueOf };
 
@@ -98,7 +99,6 @@ export interface CueRead {
   error?: string;
 }
 
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 
 const asRow = (v: unknown): Row => (v && typeof v === "object" && !Array.isArray(v) ? (v as Row) : {});
@@ -369,10 +369,6 @@ export function renderLines(result: Row, listKeys: string[]): string {
   const headText = JSON.stringify(head);
   const body = lists.map(([k, v]) => `${JSON.stringify(k)}:[\n${v.map((x) => JSON.stringify(x)).join(",\n")}\n]`).join(",\n");
   return `${headText.slice(0, -1)}${headText.length > 2 ? "," : ""}\n${body}}`;
-}
-
-function validationError(tool: string, errors: string[]): ToolResult {
-  return { content: [{ type: "text", text: JSON.stringify({ tool, error: "validation failed", validationErrors: errors }) }], isError: true };
 }
 
 const toolError = (tool: string, error: string): ToolResult => ({ content: [{ type: "text", text: JSON.stringify({ tool, error }) }], isError: true });

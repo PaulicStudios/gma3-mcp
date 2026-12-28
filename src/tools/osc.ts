@@ -28,6 +28,7 @@ import { OscSender } from "../osc.js";
 import { asRead, buildResult, notRequested, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, finiteNumber } from "../validate.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { errText, sleep } from "../util.js";
 
 export interface OscLine {
   index: number;
@@ -58,7 +59,6 @@ export interface OscState {
 }
 
 const NEEDS_BRIDGE = "the console runs an older bridge plugin without the OSC ops (bridge 0.33.0); update the plugin";
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Time between input off and on so the console closes and re-opens its socket (live: 400 ms is enough). */
 const REBIND_MS = 400;
 const MARKER = "McpOscTest";
@@ -574,7 +574,7 @@ export async function testOscInput(ctx: ToolContext, raw: Record<string, unknown
       await requestWhenFree(ctx.bridge, "vars.delete", { scope: "user", name: MARKER }, t);
     } catch (err) {
       // Judged by the read below; the reason is reported when the marker remains.
-      deleteError = ` (${err instanceof Error ? err.message : String(err)})`;
+      deleteError = ` (${errText(err)})`;
     }
     try {
       const exists = await markerState();
@@ -643,7 +643,7 @@ export const registerOscTools: RegisterTools = (server, ctx) => {
         const s = await readOsc(ctx.bridge, ctx.requestTimeoutMs);
         return json({ tool: "gma3_osc", meaning: explainOsc(s, ctx.osc), ...s, notes: ["a line's port change takes effect only when input goes off and on (gma3_configure_osc does this)", "gma3_test_osc_input proves that input works"] });
       } catch (err) {
-        return { content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text" as const, text: errText(err) }], isError: true };
       }
     },
   );

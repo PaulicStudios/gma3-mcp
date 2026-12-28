@@ -13,6 +13,7 @@
  */
 import type { Gma3Bridge } from "../bridge.js";
 import type { StepStatus } from "../results.js";
+import { errText } from "../util.js";
 
 /** What a store does when another object of the pool already has the requested name. */
 export const ON_NAME_TAKEN = ["refuse", "allow_suffix"] as const;
@@ -153,7 +154,7 @@ export async function checkPoolName(o: {
   try {
     names = await readPoolNames(o.bridge, pool.ref, pool.ref, { one: `a ${pool.noun} of ${pool.ref}`, all: pool.ref, plural: pool.plural }, o.t, o.cache);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = errText(err);
     if (allowSuffix) {
       o.warnings.push(`the names of the ${pool.noun} pool could not be read (${msg}); with on_name_taken "allow_suffix" the store goes ahead`);
       return { status: "succeeded", detail: { namesRead: false } };

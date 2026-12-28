@@ -28,6 +28,7 @@ import type { Verification } from "../results.js";
 import { unavailable } from "../results.js";
 import { readPartRows } from "./storedvalues.js";
 import type { PresetRow } from "./presets.js";
+import { errText } from "../util.js";
 
 /** Values compare within this many percent of the attribute range (as the programmer read-backs do). */
 export const VALUE_TOLERANCE = 0.5;
@@ -104,7 +105,7 @@ export async function readStorePreferences(bridge: Gma3Bridge, t: number): Promi
     const str = (v: unknown) => (v === undefined || v === null ? null : String(v));
     return { channelFilter: str(c.preferences?.ChannelFilter), storeSource: str(c.preferences?.StoreSource) };
   } catch (err) {
-    return { channelFilter: null, storeSource: null, reason: `the store preferences could not be read (${err instanceof Error ? err.message : String(err)})` };
+    return { channelFilter: null, storeSource: null, reason: `the store preferences could not be read (${errText(err)})` };
   }
 }
 
@@ -177,7 +178,7 @@ export async function captureStoreExpectation(bridge: Gma3Bridge, t: number, opt
       ...(leftOutReason ? { leftOutUnknown: leftOutReason } : {}),
     };
   } catch (err) {
-    const error = `the programmer could not be read before the store (${err instanceof Error ? err.message : String(err)})`;
+    const error = `the programmer could not be read before the store (${errText(err)})`;
     return { channelFilter, storeSource, model, rows: [], complete: false, error, reason: error };
   }
 }

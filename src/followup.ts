@@ -16,10 +16,10 @@ import { inToolScope } from "./undo.js";
 import { saveShow } from "./tools/show.js";
 import { withProgress } from "./progress.js";
 import { savesDone, savesInBackground, startSave } from "./bgsave.js";
+import { errText } from "./util.js";
 
 type Row = Record<string, unknown>;
 const isRow = (v: unknown): v is Row => v !== null && typeof v === "object" && !Array.isArray(v);
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** Writes that are usually followed by a save. */
 export const SAVING_TOOLS: ReadonlySet<string> = new Set([

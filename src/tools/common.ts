@@ -4,6 +4,7 @@
  */
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { answeredBy, sendMany } from "../requestmany.js";
+import { errText } from "../util.js";
 
 export interface ObjectSummary {
   name?: string;
@@ -69,7 +70,7 @@ export async function exists(bridge: Gma3Bridge, ref: string): Promise<Existence
     if (!item || item.invalid) return { exists: false };
     return { exists: true, object: item };
   } catch (err) {
-    return { exists: "unknown", error: err instanceof Error ? err.message : String(err) };
+    return { exists: "unknown", error: errText(err) };
   }
 }
 

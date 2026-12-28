@@ -26,6 +26,7 @@ import { z } from "zod";
 import { BridgeError } from "../bridge.js";
 import { json, type RegisterTools, type ToolContext } from "./context.js";
 import type { ToolResult } from "../results.js";
+import { errText } from "../util.js";
 
 /** Reader names the module offers (documented; the bridge's `feedback.describe` is authoritative). */
 export const FEEDBACK_READERS = [
@@ -135,7 +136,7 @@ function validationError(errors: string[]): ToolResult {
 }
 
 function bridgeFailure(err: unknown): ToolResult {
-  const message = err instanceof Error ? err.message : String(err);
+  const message = errText(err);
   let text = message;
   if (err instanceof BridgeError && /unknown op 'feedback\./.test(message)) {
     text = `${message}. The feedback ops need bridge plugin 0.8.0 or newer (KB-06); update the plugin (docs/setup/bridge.md). Nothing was read.`;

@@ -41,6 +41,7 @@ import { asRead, buildResult, commandStep, requestStep, stepFromError, timeToSec
 import { ValidationError, describe, objectName, quoteName } from "../validate.js";
 import { isNotFoundError, readObjects } from "./common.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { errText } from "../util.js";
 
 export const AGENDA_MODES = ["absolute", "dawn", "sunrise", "sunset", "dusk"] as const;
 export type AgendaMode = (typeof AGENDA_MODES)[number];
@@ -293,7 +294,7 @@ export async function readAgendaTool(ctx: ToolContext, args: ReadAgendaArgs): Pr
     location = await readLocation(bridge);
     if (location.factory) notes.push(FACTORY_WARNING(location));
   } catch (err) {
-    location = { error: err instanceof Error ? err.message : String(err) };
+    location = { error: errText(err) };
   }
   if (col.running === false) notes.push("the agenda is not running (Agendas Running = No): no entry fires until it is switched on");
   if (!col.complete) notes.push(`the entry list could not be read completely${col.error ? ` (${col.error})` : ""}`);
@@ -310,7 +311,7 @@ export async function readAgendaTool(ctx: ToolContext, args: ReadAgendaArgs): Pr
       }
       entries.push(e);
     } catch (err) {
-      entries.push({ no: s.no, name: s.name, error: err instanceof Error ? err.message : String(err) });
+      entries.push({ no: s.no, name: s.name, error: errText(err) });
     }
   }
   return {
@@ -620,7 +621,7 @@ export async function storeAgenda(ctx: ToolContext, raw: StoreAgendaArgs): Promi
         steps.push({ name: "read_location", kind: "read", status: "succeeded", op: "object", detail: loc });
         if (loc.factory) warnings.push(FACTORY_WARNING(loc));
       } catch (err) {
-        warnings.push(`the console's location could not be read (${err instanceof Error ? err.message : String(err)}), so whether ${spec.mode} is calculated for the show's place is unknown`);
+        warnings.push(`the console's location could not be read (${errText(err)}), so whether ${spec.mode} is calculated for the show's place is unknown`);
       }
     }
 
@@ -835,7 +836,7 @@ export async function storeAgenda(ctx: ToolContext, raw: StoreAgendaArgs): Promi
       else if (unknown.length) verification = { status: "unavailable", checked, actual, detail: unknown.join("; ") };
       else verification = { status: "matched", checked, actual };
     } catch (err) {
-      verification = { status: "unavailable", checked, detail: `the entry could not be read back: ${err instanceof Error ? err.message : String(err)}` };
+      verification = { status: "unavailable", checked, detail: `the entry could not be read back: ${errText(err)}` };
     }
     if (verification.status !== "matched") {
       steps.push({ name: "check_before_enable", kind: "read", status: "failed", op: "object", error: `${verification.detail ?? verification.status}; ${spec.ref} stays disabled` });
@@ -934,7 +935,7 @@ export const registerAgendaTools: RegisterTools = (server, ctx) => {
       try {
         return json(await readAgendaTool(ctx, args as ReadAgendaArgs));
       } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text", text: errText(err) }], isError: true };
       }
     },
   );

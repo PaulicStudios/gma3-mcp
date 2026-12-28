@@ -9,6 +9,7 @@
  *   GMA3_SAVE_BACKGROUND=off   every answer waits for its save.
  */
 import type { OperationResult } from "./results.js";
+import { errText } from "./util.js";
 
 const problems: string[] = [];
 let running: Promise<void> | undefined;
@@ -29,7 +30,7 @@ export async function startSave(what: string, save: (queued: () => void) => Prom
   if (first) return first;
   const mine: Promise<void> = work.then(
     (r) => { if (!verified(r)) problems.push(`the save after ${what} is NOT confirmed: ${r.summary}`); },
-    (err: unknown) => { problems.push(`the save after ${what} failed: ${err instanceof Error ? err.message : String(err)}`); },
+    (err: unknown) => { problems.push(`the save after ${what} failed: ${errText(err)}`); },
   ).finally(() => { if (running === mine) running = undefined; });
   running = mine;
   return undefined;

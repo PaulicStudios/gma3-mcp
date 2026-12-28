@@ -16,7 +16,7 @@
  */
 import { z } from "zod";
 import { BridgeError } from "../bridge.js";
-import { asRead, compactItems, isNoReply, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult } from "../results.js";
+import { asRead, compactItems, isNoReply, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, skippedSteps } from "../results.js";
 import { Validator, finiteNumber, objectName } from "../validate.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import {
@@ -36,7 +36,6 @@ import {
   patchText,
   requireExclusive,
   runSession,
-  skippedSteps,
   waitForBridge,
   type FixtureRow,
 } from "./patch.js";

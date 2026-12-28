@@ -46,10 +46,12 @@ import {
   type OperationResult,
   type StepResult,
   type Verification,
+  skippedSteps,
 } from "../results.js";
 import { Validator, ValidationError, describe, finiteNumber, objectName } from "../validate.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { registerPatchLibraryAddTool } from "./patchlibrary.js";
+import { errText, sleep } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Shapes the bridge returns
@@ -166,7 +168,6 @@ export const COPY_OPEN_HELP =
 
 const POLL_TRIES = 30;
 const POLL_MS = 100;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Reply budget of an edit per console call it may make (a Set, an AddFixtures, a Delete), on top of the request
@@ -202,7 +203,7 @@ export async function waitForBridge(bridge: Gma3Bridge, budgetMs: number): Promi
       await bridge.request("ping", {}, wait);
       return asRead({ name: "wait_bridge", status: "succeeded", op: "ping", detail: { answeredAfterMs: Date.now() - started, pings } });
     } catch (err) {
-      last = err instanceof Error ? err.message : String(err);
+      last = errText(err);
       // Refused or dropped at once (no ping is waiting in the bridge): pause before the next one.
       const spent = Date.now() - sent;
       if (spent < wait) await sleep(Math.min(wait - spent, Math.max(0, budgetMs - (Date.now() - started))));
@@ -469,10 +470,6 @@ const sessionSteps = (editName: string, settleName: string | undefined, from: nu
   SESSION_STEPS.slice(from)
     .filter((n) => n !== "<settle>" || settleName !== undefined)
     .map((n) => (n === "<edit>" ? editName : n === "<settle>" ? (settleName as string) : n));
-
-export function skippedSteps(names: string[], because: string): StepResult[] {
-  return names.map((name) => ({ name, status: "skipped" as const, error: `not attempted: ${because}` }));
-}
 
 export async function runSession(ctx: ToolContext, spec: SessionSpec): Promise<OperationResult> {
   return ctx.mutations.run(() => runSessionLocked(ctx, spec));

@@ -25,7 +25,7 @@ import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { exists } from "./common.js";
 import { VarTracker, variablePresence, variableRefs } from "./variables.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { describeDialog, readDialog, type DialogRow } from "./dialog.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
 import {
@@ -45,6 +45,7 @@ import {
 import { ValidationError, Validator, finiteNumber } from "../validate.js";
 import { currentPoolBridge, dataPoolOf, dataPoolShape, inDataPool } from "./datapool.js";
 import { ON_NAME_TAKEN, checkPoolName, nameOrSuffixed, recordLeftName, type NamePool, type PoolNameCache } from "./poolnames.js";
+import { errText, sleep } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Model
@@ -504,7 +505,7 @@ async function setWait(ctx: ToolContext, name: string, ref: string, value: strin
     const r = (await ctx.bridge.request("objects", { ref, fields: ["Wait"], asText: false, limit: 1 }, ctx.requestTimeoutMs)) as Listing;
     got = r.items?.[0]?.fields?.Wait;
   } catch (err) {
-    return { name, status: "unknown", op: "set", detail: { ref, property: "Wait", sent: value }, error: `the wait was written but could not be read back: ${err instanceof Error ? err.message : String(err)}` };
+    return { name, status: "unknown", op: "set", detail: { ref, property: "Wait", sent: value }, error: `the wait was written but could not be read back: ${errText(err)}` };
   }
   if (got === undefined) return { name, status: "unknown", op: "set", detail: { ref, property: "Wait", sent: value }, error: "the wait was written but could not be read back" };
   return sameWait(readWait(got), readWait(value))
@@ -595,7 +596,6 @@ export async function readMacros(ctx: ToolContext, raw: { macro?: unknown; offse
 // gma3_store_macro
 // ---------------------------------------------------------------------------
 
-type StoreMode = "create" | "replace" | "append";
 
 interface StoreArgs {
   macro: unknown;
@@ -929,7 +929,6 @@ export async function editMacroLine(ctx: ToolContext, raw: EditArgs): Promise<Op
 // gma3_run_macro
 // ---------------------------------------------------------------------------
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export interface Observation {
   /**
@@ -1089,14 +1088,6 @@ export async function runMacro(ctx: ToolContext, raw: RunArgs): Promise<Operatio
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
-
-async function readOnly(fn: () => Promise<unknown>) {
-  try {
-    return json(await fn());
-  } catch (err) {
-    return { content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }], isError: true };
-  }
-}
 
 const waitSchema = z.union([z.number(), z.enum(["follow", "go"])]).optional();
 const lineSchema = z.object({

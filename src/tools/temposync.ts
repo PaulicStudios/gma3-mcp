@@ -19,8 +19,8 @@ import { requestWhenFree } from "../busy.js";
 import { asRead, buildResult, commandStep, notRequested, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { readTargetState, FRAME_DELAY_MS } from "./livestate.js";
+import { errText, sleep } from "../util.js";
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const PLUGIN = "gma3_beat_sync";
 export const PLUGIN_NAME = "the tempo-sync plugin (bdstark/gma3-beat-sync)";
 export const START_HINT = `start it at the console with Plugin "${PLUGIN}" (from the command line or a macro; the bridge cannot start it: its command would block in the plugin's loop)`;
@@ -168,7 +168,7 @@ async function pluginInstalled(bridge: Gma3Bridge, t: number): Promise<{ install
     }
     return { installed: null, error: "the plugin pool could not be read to its end" };
   } catch (err) {
-    return { installed: null, error: err instanceof Error ? err.message : String(err) };
+    return { installed: null, error: errText(err) };
   }
 }
 
@@ -468,7 +468,7 @@ export const registerTempoSyncTools: RegisterTools = (server, ctx) => {
       try {
         vars = await readVars(ctx.bridge, [...STATUS_KEYS, ...CONFIG_KEYS], t);
       } catch (err) {
-        readError = err instanceof Error ? err.message : String(err);
+        readError = errText(err);
       }
       const status = statusView(installed, vars, await consoleNow(ctx.bridge, t), readError);
       return json({ tool: "gma3_tempo_sync_status", ...status, ...(vars ? { configuration: configView(vars) } : {}), notes: ["the tools reach the plugin only through the console's BeatSync.* variables; no OSC or network setting is involved", "BeatSync.Interfaces (multicast memberships) is a network setting: shown, never written by these tools"] });

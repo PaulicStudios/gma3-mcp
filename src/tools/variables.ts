@@ -13,12 +13,13 @@
  *     profile, "Admin" on the dev console), not necessarily the operator's.
  */
 import { z } from "zod";
-import { BridgeError, type Gma3Bridge } from "../bridge.js";
+import { type Gma3Bridge, isUnknownOp } from "../bridge.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
 import { asRead, buildResult, requestStep, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, ValidationError, describe } from "../validate.js";
 import { readMacro } from "./macros.js";
+import { errText } from "../util.js";
 
 export type VarScope = "global" | "user";
 export type VarType = "integer" | "double" | "text";
@@ -31,7 +32,6 @@ export interface VarItem {
 }
 
 export const NEEDS_BRIDGE = "the console runs an older bridge plugin without the variable ops (bridge 0.31.0); update the plugin";
-const unknownOp = (err: unknown) => err instanceof BridgeError && /unknown op/.test(err.message);
 const MAX_NAMES = 500;
 const MAX_MACROS = 300;
 
@@ -105,11 +105,6 @@ export function variableEffects(command: string): VarEffect[] {
   return out;
 }
 
-/** The variables a command line sets (not the ones it deletes), with their statement. */
-export function variablesSet(command: string): Array<{ name: string; statement: number; scope: VarScope }> {
-  return variableEffects(command).filter((e) => e.action === "set").map(({ name, statement, scope }) => ({ name, statement, scope }));
-}
-
 /** A variable's existence per scope on the console: true, false, or null when it could not be read. */
 export type VarPresence = { user: boolean | null; global: boolean | null; error?: string };
 
@@ -165,7 +160,7 @@ export async function variablePresence(bridge: Gma3Bridge, names: string[], t?: 
     const [u, g] = [await readVariables(bridge, "user", uniq, t), await readVariables(bridge, "global", uniq, t)];
     uniq.forEach((n, i) => out.set(n, { user: u.items[i]?.exists === true, global: g.items[i]?.exists === true }));
   } catch (err) {
-    const error = unknownOp(err) ? NEEDS_BRIDGE : err instanceof Error ? err.message : String(err);
+    const error = isUnknownOp(err) ? NEEDS_BRIDGE : errText(err);
     for (const n of uniq) out.set(n, { user: null, global: null, error });
   }
   return out;
@@ -226,7 +221,7 @@ export async function readVariablesTool(ctx: ToolContext, raw: { names?: unknown
   try {
     for (const s of scopes) reads.set(s, names.length ? await readVariables(bridge, s, names, t) : { items: [] });
   } catch (err) {
-    if (unknownOp(err)) throw new Error(NEEDS_BRIDGE);
+    if (isUnknownOp(err)) throw new Error(NEEDS_BRIDGE);
     throw err;
   }
   const variables = names.map((name, i) => {
@@ -320,7 +315,7 @@ export async function setVariable(ctx: ToolContext, raw: SetArgs): Promise<Opera
         verification = ok ? { status: "matched", checked } : { status: "mismatched", checked, actual: after, detail: del ? `${name} still exists (${JSON.stringify(after?.value)})` : `${name} reads ${after?.exists ? `${JSON.stringify(after.value)} (${after.type})` : "missing"}` };
       } catch (err) {
         steps.push(asRead(stepFromError("read_back", err, { op: "vars.get" })));
-        verification = { status: "unavailable", checked, detail: err instanceof Error ? err.message : String(err) };
+        verification = { status: "unavailable", checked, detail: errText(err) };
       }
     }
     const warnings = scope === "user" ? [`user variables are the bridge's user's (${user ?? "the plugin's user profile"}); another user on the console has its own`] : [];
@@ -359,7 +354,7 @@ export const registerVariableTools: RegisterTools = (server, ctx) => {
       try {
         return json(await readVariablesTool(ctx, args as { names?: unknown; scope?: unknown; referenced?: unknown }));
       } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text", text: errText(err) }], isError: true };
       }
     },
   );

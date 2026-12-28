@@ -68,6 +68,7 @@ import { takeSaveProblems } from "./bgsave.js";
 import { registerCueWorkTools } from "./tools/cuework.js";
 import { DETAIL_ARG, SHORT_FORMS, fullAnswers, shortenResult } from "./shorten.js";
 import { clientDescription, clientSchema, fullToolText } from "./descriptions.js";
+import { errText } from "./util.js";
 
 const env = process.env;
 const bridge = new Gma3Bridge({
@@ -195,7 +196,7 @@ function text(value: unknown): ToolResult {
 }
 
 function errorResult(err: unknown): ToolResult {
-  let msg = err instanceof Error ? err.message : String(err);
+  let msg = errText(err);
   if (err instanceof BridgeError && !bridge.connected) {
     msg +=
       `\n\nThe gma3_mcp_bridge plugin does not seem to be running in grandMA3 onPC (${bridge.description}). ` +
@@ -249,7 +250,7 @@ server.registerTool(
       result.bridge = {
         address: bridge.description,
         connected: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: errText(err),
         hint: 'In grandMA3 onPC run:  Plugin "gma3_mcp_bridge"   (install first with scripts/install-plugin.sh and Import Plugin Library "gma3_mcp_bridge.xml")',
       };
     }
@@ -278,7 +279,7 @@ server.registerTool(
         return {
           started: false,
           sentVia: osc.description,
-          error: err instanceof Error ? err.message : String(err),
+          error: errText(err),
           hint: "If this keeps failing, OSC input is probably not enabled; start the plugin manually in onPC.",
         };
       }
@@ -679,7 +680,7 @@ server.registerTool(
       if (sequence !== undefined) return read(sequence);
       const out = [];
       // One sequence's failure (missing, unreadable) is its own row, not the whole read's.
-      for (const s of sequences!) out.push(await read(s).then((r) => ({ sequence: s, ...r }), (err) => ({ sequence: s, error: err instanceof Error ? err.message : String(err) })));
+      for (const s of sequences!) out.push(await read(s).then((r) => ({ sequence: s, ...r }), (err) => ({ sequence: s, error: errText(err) })));
       return { count: out.length, sequences: out };
     }),
 );

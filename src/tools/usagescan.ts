@@ -19,6 +19,7 @@ import { dataPoolOf } from "./datapool.js";
 import { readAllChildren } from "./poolusage.js";
 import { readLines } from "./recipes.js";
 import { readTimecode } from "./timecode.js";
+import { errText } from "../util.js";
 
 export const NOT_SEARCHED = "remotes (DMX, MIDI, analogue inputs), views, quickeys, plugin code, other data pools and commands sent from outside the console";
 
@@ -176,7 +177,6 @@ export function namesObject(text: string, target: ScanTarget): "yes" | "maybe" |
 // The search
 // ---------------------------------------------------------------------------
 
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 type Row = Record<string, unknown>;
 
 /** Read everything that can name an object, once; usesOf then answers per object. */

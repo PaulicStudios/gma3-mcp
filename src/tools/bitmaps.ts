@@ -25,6 +25,7 @@ import { asRead, buildResult, commandStep, stepFromError, unavailable, validatio
 import { readObjects } from "./common.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { decodeBase64, uploadChunks } from "./patchlibrary.js";
+import { errText } from "../util.js";
 
 /** The Images pool's limit per object (POOLOBJECTCONTENTSIZELIMITATION, 10485760 bytes). */
 export const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
@@ -616,7 +617,7 @@ export const registerBitmapTools: RegisterTools = (server, ctx) => {
         const res = await ctx.bridge.request("bitmap.list", { ...(args.bitmap !== undefined ? { bitmap: args.bitmap } : {}), ...(args.images ? { images: true } : {}) });
         return json(res);
       } catch (err) {
-        const message = unknownOp(err) ? NEEDS_BRIDGE : err instanceof Error ? err.message : String(err);
+        const message = unknownOp(err) ? NEEDS_BRIDGE : errText(err);
         return { content: [{ type: "text", text: message }], isError: true };
       }
     },

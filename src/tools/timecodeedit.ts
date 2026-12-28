@@ -45,6 +45,7 @@ import {
   type RawEvent,
   type TimecodeRead,
 } from "./timecode.js";
+import { errText, sleep } from "../util.js";
 
 const OPS = ["move", "remove", "change", "add"] as const;
 type Op = (typeof OPS)[number];
@@ -292,7 +293,6 @@ export interface EditTimecodeArgs {
   verify?: boolean;
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * `around`: cues ("Sequence S Cue C") the caller creates for this call (a preview does not miss them), and cues it deletes
@@ -333,7 +333,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     try {
       ({ read: before, known, readAt } = await readForEdit(ctx, n, t, fresh || !exact));
     } catch (err) {
-      return refuse("read_timecode", err instanceof Error ? err.message : String(err));
+      return refuse("read_timecode", errText(err));
     }
     if (!before) return refuse("read_timecode", `${ref} does not exist`);
     const b = before;

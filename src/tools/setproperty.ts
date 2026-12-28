@@ -20,6 +20,7 @@ import { stepFromError } from "../results.js";
 import { answeredBy, sendMany, type Reply, type SmallRequest } from "../requestmany.js";
 import { isNotFoundError, readFields } from "./common.js";
 import { fixtureRuns } from "./groups.js";
+import { errText } from "../util.js";
 
 const LOCK_FIELDS = ["Lock", "SystemLocked"];
 
@@ -159,7 +160,6 @@ export async function setPropertyChecked(bridge: Gma3Bridge, args: SetPropertyAr
   return { result: { ...base, verification: "failed", verified: false, error }, failed: true };
 }
 
-const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const MAX_WRITES = 300;
 
 /** "Fixture 101 Thru 104" as its objects; anything else is one object. The range is only read where the last word is a number. */
@@ -264,7 +264,7 @@ export async function setPropertyMany(bridge: Gma3Bridge, raw: { refs?: unknown;
     // A write that raised, or without a value read back, is judged at once.
     const w = writes[Math.floor(i / 3)];
     const blind = i % 3 === 1 && (!r.ok || (r.result as { value?: unknown } | null)?.value === undefined || (r.result as { value?: unknown }).value === null);
-    if (!r.ok) lastError = errorText(r.error);
+    if (!r.ok) lastError = errText(r.error);
     if (i % 3 !== 2 && !blind) return true;
     if (i % 3 === 2 && judgedEarly === w) { replies = []; return true; }
     const go = await judge(w);

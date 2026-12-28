@@ -19,6 +19,7 @@
  *     tool error. The full result stays in the error text.
  */
 import { BridgeError, BridgeUnreachableError, type Gma3Bridge } from "./bridge.js";
+import { errText } from "./util.js";
 
 export type ExecutionOutcome = "succeeded" | "failed" | "partial" | "unknown";
 export type VerificationOutcome = "matched" | "mismatched" | "unavailable" | "not_requested";
@@ -131,7 +132,7 @@ export const NO_REPLY = "The request reached the bridge but no reply came back";
 
 /** Convert a thrown error from a bridge request into a step status. */
 export function stepFromError(name: string, err: unknown, extra: Partial<StepResult> = {}): StepResult {
-  const message = err instanceof Error ? err.message : String(err);
+  const message = errText(err);
   if (err instanceof BridgeUnreachableError) {
     return { name, status: "failed", error: `bridge unreachable, nothing was sent: ${message}`, ...extra };
   }
@@ -515,4 +516,34 @@ export type ToolResult = { content: Array<{ type: "text"; text: string }>; isErr
 export function toToolResult(result: OperationResult): ToolResult {
   const text = JSON.stringify(readingOrder(result));
   return isErrorResult(result) ? { content: [{ type: "text", text }], isError: true } : { content: [{ type: "text", text }] };
+}
+
+/**
+ * One `set` request. The bridge answers with the value read back in the edit role; because the console silently
+ * keeps the old value for anything it does not accept, a reply that differs from `expect` fails the step.
+ */
+export function setStep(ctx: { bridge: Gma3Bridge; requestTimeoutMs?: number }, name: string, ref: string, property: string, value: string, expect: (v: unknown) => boolean): () => Promise<StepResult> {
+  return () =>
+    requestStep(ctx.bridge, name, "set", { ref, property, value }, (res) => {
+      const got = (res as { value?: unknown } | null)?.value;
+      if (got === undefined || got === null) {
+        // Sent, but the reply carries no read-back value: whether the console applied it is unknown.
+        return { name, status: "unknown", op: "set", detail: { ref, property, sent: value }, error: `${property} of ${ref} could not be read back after the write; whether the console applied ${JSON.stringify(value)} is unknown` };
+      }
+      if (!expect(got)) {
+        return { name, status: "failed", op: "set", detail: { ref, property, sent: value, readBack: got }, error: `the console did not apply ${property}=${JSON.stringify(value)} on ${ref}: it reads ${JSON.stringify(got)} (the console silently keeps the previous value when it does not accept one)` };
+      }
+      return { name, status: "succeeded", op: "set", detail: { ref, property, value: got } };
+    }, ctx.requestTimeoutMs);
+}
+
+/** Steps that were not run, because of `why`. */
+export const skippedSteps = (names: string[], why: string): StepResult[] => names.map((name) => ({ name, status: "skipped", error: `not attempted: ${why}` }));
+
+/** The step that says why nothing is sent. */
+export const refuse = (name: string, error: string, detail?: unknown): StepResult => asRead({ name, status: "failed", error, ...(detail !== undefined ? { detail } : {}) });
+
+/** The refusal of a reading tool's arguments. */
+export function validationError(tool: string, errors: string[]) {
+  return { content: [{ type: "text" as const, text: JSON.stringify({ tool, error: "validation failed", validationErrors: errors }) }], isError: true };
 }

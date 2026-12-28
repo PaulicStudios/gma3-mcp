@@ -25,6 +25,8 @@ import { Validator, ValidationError, cueNumber, describe, finiteNumber, objectNu
 import { explainUniverses } from "./dmxoutput.js";
 import { compactSelection } from "../selection-batches.js";
 import { fixtureMatcher, readPartRows, storedRow } from "./storedvalues.js";
+import { errText } from "../util.js";
+import { validationError } from "../results.js";
 
 // ---------------------------------------------------------------------------
 // Local helpers
@@ -122,11 +124,6 @@ function isToolResult(v: unknown): v is ToolResult {
   return !!v && typeof v === "object" && Array.isArray((v as ToolResult).content);
 }
 
-/** Render a validation failure as an MCP tool error with the collected messages. */
-function validationError(tool: string, errors: string[]): ToolResult {
-  return { content: [{ type: "text", text: JSON.stringify({ tool, error: "validation failed", validationErrors: errors }) }], isError: true };
-}
-
 /** Run a read-only inspection: a thrown bridge error (op error, transport, unknown op) is an MCP tool error. */
 async function inspection(tool: string, fn: () => Promise<unknown>): Promise<ToolResult> {
   try {
@@ -134,7 +131,7 @@ async function inspection(tool: string, fn: () => Promise<unknown>): Promise<Too
     if (isToolResult(value)) return value;
     return json(value);
   } catch (err) {
-    let message = err instanceof Error ? err.message : String(err);
+    let message = errText(err);
     if (err instanceof BridgeError && /unknown op/i.test(message)) {
       message += ". The bridge plugin running in onPC predates the inspection ops (needs gma3_mcp_bridge 0.3.0 or later); re-import and restart the plugin (see docs/tools/inspection.md).";
     }

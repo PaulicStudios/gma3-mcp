@@ -50,6 +50,7 @@ import {
 } from "../results.js";
 import { Validator, attributeName, exactlyOne, finiteNumber, fixtureSelection, oneOf, percent } from "../validate.js";
 import { exists, readFields } from "./common.js";
+import { errText } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Constants and local helpers
@@ -81,7 +82,6 @@ export type AttributeUnit = keyof typeof ATTRIBUTE_UNITS;
 export const ATTRIBUTE_UNIT_NAMES = Object.keys(ATTRIBUTE_UNITS) as AttributeUnit[];
 
 const POSITION_UNITS = ["degrees", "percent"] as const;
-type PositionUnit = (typeof POSITION_UNITS)[number];
 
 const CLEAR_MODES = {
   selection: { command: "ClearSelection", effect: "deselects all fixtures; programmer values stay" },
@@ -176,7 +176,7 @@ function checkSelectionStep(bridge: Gma3Bridge, warnings: string[]): StepFn {
       }
       return { name: "check_selection", kind: "read", status: "succeeded", op: "objects", detail: count };
     } catch (err) {
-      return { name: "check_selection", kind: "read", status: "failed", op: "objects", error: `could not read the selection: ${err instanceof Error ? err.message : String(err)}` };
+      return { name: "check_selection", kind: "read", status: "failed", op: "objects", error: `could not read the selection: ${errText(err)}` };
     }
   };
 }
@@ -218,7 +218,7 @@ async function verifySelection(bridge: Gma3Bridge, expectEmpty: boolean, steps: 
       selected,
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errText(err);
     steps.push({ name: "read_selection", kind: "read", status: "failed", op: "objects", error: message });
     return { verification: unavailable(`selection read-back failed: ${message}`, "selection count"), count: null, selected };
   }
@@ -536,6 +536,26 @@ function judgeFixture(label: string, key: string, entries: ScannedFixture[], row
   return verdict;
 }
 
+type ReadBack = { verification: Verification; summary: Record<string, unknown> };
+
+/** The programmer values of the selection as a step, or what to report when they cannot be read. */
+async function readSelection(bridge: Gma3Bridge, checked: string, steps: StepResult[], tooOld?: string): Promise<{ primary: ProgrammerResult } | ReadBack> {
+  try {
+    const read = await readProgrammerPages(bridge, { scope: "selection" });
+    if ("reason" in read) {
+      steps.push({ name: "read_programmer", kind: "read", status: "failed", op: "programmer", error: read.reason });
+      return { verification: unavailable(read.reason, checked), summary: { performed: true, complete: false } };
+    }
+    steps.push({ name: "read_programmer", kind: "read", status: "succeeded", op: "programmer", detail: { rows: read.result.total, coverage: read.result.coverage } });
+    return { primary: read.result };
+  } catch (err) {
+    const message = errText(err);
+    steps.push({ name: "read_programmer", kind: "read", status: "failed", op: "programmer", error: message });
+    if (tooOld && isUnknownOp(err)) return { verification: unavailable(tooOld, checked), summary: { performed: false } };
+    return { verification: unavailable(`programmer read-back failed: ${message}`, checked), summary: { performed: false } };
+  }
+}
+
 /**
  * Read the programmer for the current selection (which, after the target steps, is exactly the
  * target) and compare every selected fixture's values with what was sent, in the unit it was sent
@@ -547,26 +567,12 @@ function judgeFixture(label: string, key: string, entries: ScannedFixture[], row
  * scan was complete and fully paginated; `mismatched` on any wrong or missing value or a fixture
  * without the attribute; `unavailable` when a read could not be completed or interpreted.
  */
-export async function verifyProgrammer(bridge: Gma3Bridge, expectations: Expectation[], steps: StepResult[], warnings: string[]): Promise<{ verification: Verification; summary: Record<string, unknown> }> {
+export async function verifyProgrammer(bridge: Gma3Bridge, expectations: Expectation[], steps: StepResult[], warnings: string[]): Promise<ReadBack> {
   const checked = `programmer values of the selected fixtures (${expectations.map((e) => `${e.attribute} = ${formatValue(e.value)} ${e.unit}`).join(", ")}), tolerance ${VERIFY_TOLERANCE_PERCENT} % of range${expectations.some((e) => isDecimalUnit(e.unit)) ? "; decimal values exactly, as DMX values" : ""}`;
   const unavailableReasons: string[] = [];
-  let primary: ProgrammerResult;
-  try {
-    const read = await readProgrammerPages(bridge, { scope: "selection" });
-    if ("reason" in read) {
-      steps.push({ name: "read_programmer", kind: "read", status: "failed", op: "programmer", error: read.reason });
-      return { verification: unavailable(read.reason, checked), summary: { performed: true, complete: false } };
-    }
-    primary = read.result;
-    steps.push({ name: "read_programmer", kind: "read", status: "succeeded", op: "programmer", detail: { rows: primary.total, coverage: primary.coverage } });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    steps.push({ name: "read_programmer", kind: "read", status: "failed", op: "programmer", error: message });
-    if (isUnknownOp(err)) {
-      return { verification: unavailable("the bridge plugin predates the programmer op (needs plugin 0.3.4 or newer); re-import it to enable value read-back", checked), summary: { performed: false } };
-    }
-    return { verification: unavailable(`programmer read-back failed: ${message}`, checked), summary: { performed: false } };
-  }
+  const read = await readSelection(bridge, checked, steps, "the bridge plugin predates the programmer op (needs plugin 0.3.4 or newer); re-import it to enable value read-back");
+  if ("verification" in read) return read;
+  const { primary } = read;
   const limitations = [...(primary.limitations ?? [])];
   const indexRows = (rows: ProgrammerRow[]): Map<number, ProgrammerRow[]> => {
     const m = new Map<number, ProgrammerRow[]>();
@@ -622,7 +628,7 @@ export async function verifyProgrammer(bridge: Gma3Bridge, expectations: Expecta
       }
       verdicts.push(judgeFixture(label, key, sub.scannedFixtures ?? [], indexRows(sub.rows ?? []), expectations));
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = errText(err);
       steps.push({ name: "read_programmer_fixture", kind: "read", status: "failed", op: "programmer", error: message });
       verdicts.push({ key, label, problems: [], unavailable: [`${label}: follow-up programmer scan failed: ${message}`], rowsChecked: 0, cellsJudged: 0 });
     }
@@ -691,7 +697,7 @@ async function fixtureAttributeNames(bridge: Gma3Bridge, fid: string): Promise<{
       if ((cell.total ?? 0) > 500) gaps.push(`cell ${i}: only the first 500 of ${cell.total} attributes were read`);
       for (const a of cell.attributes ?? []) names.add((a.attribute ?? "").toLowerCase());
     } catch (err) {
-      gaps.push(`cell ${i} could not be read (${err instanceof Error ? err.message : String(err)})`);
+      gaps.push(`cell ${i} could not be read (${errText(err)})`);
     }
   }
   if (cells > MAX_PRECHECK_CELLS) gaps.push(`only ${MAX_PRECHECK_CELLS} of ${cells} cells were read`);
@@ -758,7 +764,7 @@ function checkFixtureAttributesStep(
       try {
         info = await fixtureAttributeNames(bridge, f.fid as string);
       } catch (err) {
-        return { name, kind: "read", status: "failed", op: "fixtureAttributes", error: `could not read the attributes of ${ref}: ${err instanceof Error ? err.message : String(err)}; nothing was sent` };
+        return { name, kind: "read", status: "failed", op: "fixtureAttributes", error: `could not read the attributes of ${ref}: ${errText(err)}; nothing was sent` };
       }
       if (!info) {
         warnings.push("attribute pre-check skipped: the bridge plugin predates the fixtureAttributes op (needs plugin 0.3.0 or newer)");
@@ -808,23 +814,12 @@ const anySucceeded = (steps: StepResult[], names: string[]): boolean => steps.so
  * itself and its cells (a compound fixture's values live on its cells). The link proves the recall reached the
  * channel; it also survives a later manual value, so the check belongs right after the recall.
  */
-export async function verifyPresetLink(bridge: Gma3Bridge, preset: { addrNative: string; label: string }, steps: StepResult[]): Promise<{ verification: Verification; summary: Record<string, unknown> }> {
+export async function verifyPresetLink(bridge: Gma3Bridge, preset: { addrNative: string; label: string }, steps: StepResult[]): Promise<ReadBack> {
   const checked = `every selected fixture (or its cells) holds programmer values linked to ${preset.label}`;
   const linkedRows = (rows: ProgrammerRow[]) => rows.filter((r) => r.absPreset?.addrNative === preset.addrNative);
-  let primary: ProgrammerResult;
-  try {
-    const read = await readProgrammerPages(bridge, { scope: "selection" });
-    if ("reason" in read) {
-      steps.push({ name: "read_programmer", kind: "read", status: "failed", op: "programmer", error: read.reason });
-      return { verification: unavailable(read.reason, checked), summary: { performed: true, complete: false } };
-    }
-    primary = read.result;
-    steps.push({ name: "read_programmer", kind: "read", status: "succeeded", op: "programmer", detail: { rows: primary.total, coverage: primary.coverage } });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    steps.push({ name: "read_programmer", kind: "read", status: "failed", op: "programmer", error: message });
-    return { verification: unavailable(`programmer read-back failed: ${message}`, checked), summary: { performed: false } };
-  }
+  const read = await readSelection(bridge, checked, steps);
+  if ("verification" in read) return read;
+  const { primary } = read;
   const rows = primary.rows ?? [];
   if (rows.length && rows.every((r) => r.absPreset === undefined)) {
     return { verification: unavailable("the bridge plugin does not report preset links (needs bridge 0.27.0); re-import it to verify a recall", checked), summary: { performed: true } };
@@ -846,7 +841,7 @@ export async function verifyPresetLink(bridge: Gma3Bridge, preset: { addrNative:
         continue;
       }
       followUps++;
-      const sub = await readProgrammerPages(bridge, { scope: "fixtures", fixtures: `Fixture ${f.fid}` }).catch((err: unknown) => ({ reason: err instanceof Error ? err.message : String(err) }));
+      const sub = await readProgrammerPages(bridge, { scope: "fixtures", fixtures: `Fixture ${f.fid}` }).catch((err: unknown) => ({ reason: errText(err) }));
       if ("reason" in sub) {
         unavailableReasons.push(`${label}: ${sub.reason}`);
         continue;
@@ -1501,7 +1496,7 @@ export const registerFixtureTools: RegisterTools = (server, ctx: ToolContext) =>
               found = { addrNative: item.addrNative, label: `${ref} "${item.name ?? ""}"` };
               return { name: "check_preset", kind: "read", status: "succeeded", op: "objects", detail: { name: item.name, addrNative: item.addrNative } };
             } catch (err) {
-              const message = err instanceof Error ? err.message : String(err);
+              const message = errText(err);
               if (/no objects? found|not found/i.test(message)) return { name: "check_preset", kind: "read", status: "failed", op: "objects", error: `${ref} does not exist; nothing was sent` };
               return { name: "check_preset", kind: "read", status: "failed", op: "objects", error: message };
             }
@@ -1592,7 +1587,7 @@ export const registerFixtureTools: RegisterTools = (server, ctx: ToolContext) =>
           let summary: Record<string, unknown> = { performed: false };
           const readBack: StepResult[] = [];
           if (verify && sent && before && targetIdx) {
-            const after = await snapshotProgrammer(bridge).catch((err: unknown) => ({ labelByIndex: new Map(), values: new Map(), complete: false, reason: err instanceof Error ? err.message : String(err) }) as ProgrammerSnapshot);
+            const after = await snapshotProgrammer(bridge).catch((err: unknown) => ({ labelByIndex: new Map(), values: new Map(), complete: false, reason: errText(err) }) as ProgrammerSnapshot);
             readBack.push({ name: "read_after", kind: "read", status: after.complete ? "succeeded" : "failed", op: "programmer", ...(after.complete ? { detail: { values: after.values.size } } : { error: after.reason }) });
             ({ verification, summary } = judgeRelease(before, after, targetIdx, all ? null : attrs));
           }

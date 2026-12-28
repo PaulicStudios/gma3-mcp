@@ -17,8 +17,9 @@
  * failed undo.open): `gma3_undo` (src/tools/undo.ts) undoes only groups that no ungrouped call came after.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { BridgeError, type Gma3Bridge } from "./bridge.js";
+import { BridgeError, type Gma3Bridge, isUnknownOp } from "./bridge.js";
 import type { MutationHooks } from "./mutations.js";
+import { errText } from "./util.js";
 
 const toolScope = new AsyncLocalStorage<string>();
 
@@ -53,7 +54,6 @@ export function undoGroupsEnabled(value: string | undefined): boolean {
   return /^(1|true|yes|on)$/i.test((value ?? "").trim());
 }
 
-const isUnknownOp = (err: unknown) => err instanceof BridgeError && /unknown op/i.test(err.message);
 
 export interface UndoGroupOptions {
   /** Default: GMA3_UNDO_GROUPS from `env`. */
@@ -142,8 +142,8 @@ export class UndoGroups implements MutationHooks {
       } else {
         // A reply lost after dispatch may still have opened the group: close it, which is harmless if it did not.
         if (err instanceof BridgeError && err.dispatched) this.open = tool;
-        else this.ungrouped(tool, `undo.open failed: ${err instanceof Error ? err.message : String(err)}`);
-        this.note(`undo.open failed: ${err instanceof Error ? err.message : String(err)}`);
+        else this.ungrouped(tool, `undo.open failed: ${errText(err)}`);
+        this.note(`undo.open failed: ${errText(err)}`);
       }
     }
   }
@@ -164,8 +164,8 @@ export class UndoGroups implements MutationHooks {
         this.ungrouped(tool, "its undo group was not closed cleanly");
       }
     } catch (err) {
-      this.ungrouped(tool, `undo.close failed: ${err instanceof Error ? err.message : String(err)}`);
-      this.note(`undo.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.ungrouped(tool, `undo.close failed: ${errText(err)}`);
+      this.note(`undo.close failed: ${errText(err)}`);
     }
   }
 }

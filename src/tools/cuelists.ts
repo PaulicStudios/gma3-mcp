@@ -32,7 +32,6 @@ import {
   commandStep,
   compareFields,
   notRequested,
-  outcomeOf,
   requestStep,
   runSteps,
   stepFromError,
@@ -74,6 +73,7 @@ import { VarTracker, variablePresence, variableRefs } from "./variables.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
 import { compactSelection, renderSelection, selectionEntries, splitSelection, type SelectionEntry } from "../selection-batches.js";
 import { captureStoreExpectation, channelFilterWarning, readStorePreferences, verifyStoredValues, type StoreExpectation, type StoredCheck } from "./storeverify.js";
+import { errText, sleep } from "../util.js";
 
 export const MAX_CUES = 100;
 export const MAX_LOOKS = 16;
@@ -501,7 +501,7 @@ async function lookScanSelections(bridge: Gma3Bridge, fixtures: string, t: numbe
       try {
         g = (await bridge.request("group.read", { ref: `Group ${n}` }, t)) as typeof g;
       } catch (err) {
-        return { reason: `the members of Group ${n} could not be read: ${err instanceof Error ? err.message : String(err)}` };
+        return { reason: `the members of Group ${n} could not be read: ${errText(err)}` };
       }
       if (g.truncated) return { reason: `Group ${n} has more members than the bridge lists` };
       for (const it of g.items ?? []) {
@@ -582,7 +582,7 @@ async function checkLookPhaser(bridge: Gma3Bridge, fixtures: string, effect: Eff
     const b = verifyBuild({ effect, rows: rows as never, scope, implied, stepPresets: [] });
     return b.problems.length ? { status: "mismatched", checked, detail: b.problems.join("; ") } : { status: "matched", checked };
   } catch (err) {
-    return unavailable(`the phaser could not be read back: ${err instanceof Error ? err.message : String(err)}`, checked);
+    return unavailable(`the phaser could not be read back: ${errText(err)}`, checked);
   }
 }
 
@@ -671,7 +671,7 @@ export async function buildInPreview(ctx: ToolContext, o: { items: PreviewItem[]
             if (!item.addrNative) return failedRead("check_presets", `${ref} has no readable address`);
             presets.set(ref, { addrNative: item.addrNative, label: `${ref} "${item.name ?? ""}"` });
           } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
+            const message = errText(err);
             return failedRead("check_presets", /no objects? found|not found/i.test(message) ? `${ref} does not exist; nothing was sent` : message);
           }
         }
@@ -1064,7 +1064,7 @@ export async function buildCueBatch(ctx: ToolContext, b: Batch): Promise<BatchRe
         }
         readBack.push(asRead({ name: `cue ${c.cue}: read_back`, status: "succeeded", op: "objects", detail: { verification: props.status } }));
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errText(err);
         readBack.push(asRead({ name: `cue ${c.cue}: read_back`, status: "failed", op: "objects", error: message }));
         props = unavailable(`read-back failed: ${message}`, checked);
       }
@@ -1160,7 +1160,6 @@ export function judgeCycle(expected: number[], observed: Array<{ ms: number; cue
   return problems;
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Start the chase at its start cue with Goto, sample CurrentCue until the expected changes were seen or time ran out. */
 async function observeChase(
@@ -1270,7 +1269,7 @@ export function validatePresetRange(v: Validator, raw: unknown, path: string): P
  */
 async function readPresetRange(bridge: Gma3Bridge, r: PresetRange, t: number): Promise<Array<{ no: number; name: string }>> {
   const res = (await bridge.request("objects", { ref: `Preset ${r.pool}.${r.from} Thru ${r.to}`, fields: ["No", "Name"], limit: MAX_CUES + 1 }, t).catch((err: unknown) => {
-    if (/no objects? found|not found/i.test(err instanceof Error ? err.message : String(err))) return { items: [] };
+    if (/no objects? found|not found/i.test(errText(err))) return { items: [] };
     throw err;
   })) as { items?: Array<{ name?: string; index?: number; fields?: Record<string, unknown> }> };
   const out: Array<{ no: number; name: string }> = [];
@@ -1823,7 +1822,7 @@ export async function editCues(ctx: ToolContext, raw: Record<string, unknown>): 
           report.verification = actual ? compareFields(checked, { ...expected, ...timingExpected }, actual, { normalize: EDIT_NORMALIZERS }) : { status: "mismatched", checked, detail: `cue ${no} no longer exists` };
           readBack.push(asRead({ name: `${pre}read_back`, status: "succeeded", op: "objects", detail: { verification: report.verification.status } }));
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+          const message = errText(err);
           readBack.push(asRead({ name: `${pre}read_back`, status: "failed", op: "objects", error: message }));
           report.verification = unavailable(`read-back failed: ${message}`, checked);
         }
@@ -1954,7 +1953,7 @@ export async function buildChase(ctx: ToolContext, raw: Record<string, unknown>)
       const f = w.items?.[0]?.fields ?? {};
       configVerification = compareFields("the sequence's WrapAround (and name)", { WrapAround: "Yes", ...(name !== undefined ? { Name: name } : {}) }, f);
     } catch (err) {
-      configVerification = unavailable(`WrapAround read-back failed: ${err instanceof Error ? err.message : String(err)}`, "WrapAround");
+      configVerification = unavailable(`WrapAround read-back failed: ${errText(err)}`, "WrapAround");
     }
     if (wrap.outcome !== "succeeded") return batchResult(op, { sequence, steps: cues.length }, r, { ...extra, cycle: { watched: false, reason: "Wrap Around could not be set" } }, worst([r.verification, configVerification], "cues and Wrap Around"));
     // SU-14: replace keeps the executor assignments; the sequence settings (and an override's effect) in the same span.
@@ -1996,7 +1995,7 @@ export async function buildChase(ctx: ToolContext, raw: Record<string, unknown>)
         const checked = `${obs.mode === "full" ? "one full cycle" : `the cycle from cue ${obs.startCue} through the wrap`}: cue order ${obs.expected.join(" -> ")}${predicted !== null ? `, each step ${Math.round(predicted)} ms ± ${Math.round(obs.toleranceMs as number)} ms` : ""}`;
         cycleVerification = obs.problems.length ? { status: "mismatched", checked, detail: obs.problems.join("; ") } : { status: "matched", checked, actual: { observed: obs.observed } };
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errText(err);
         cycle = { watched: false, reason: message };
         cycleVerification = unavailable(`the cycle was not observed: ${message}`, "one observed cycle");
       }

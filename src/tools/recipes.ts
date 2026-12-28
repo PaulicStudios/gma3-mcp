@@ -39,7 +39,7 @@ import { z } from "zod";
 import { aheadTimeout, mapAhead, readAhead } from "../ahead.js";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
-import { presetId, storeTakesMore, type PresetRead, type PresetRow } from "./presets.js";
+import { presetId, storeTakesMore, type PresetRead, type PresetRow, readPreset } from "./presets.js";
 import { cueRef, readObjects } from "./common.js";
 import { CUE_TIME_KEYS, editCues, environmentOf } from "./cuelists.js";
 import { transitionName } from "./cues.js";
@@ -61,13 +61,13 @@ import {
   unavailable,
   validationFailure,
   type OperationResult,
-  type StepFn,
   type StepResult,
   type StepStatus,
   type Verification,
 } from "../results.js";
 import { answeredBy, runPlanned, sendMany, type PlannedStep } from "../requestmany.js";
 import { ValidationError, Validator, describe, finiteNumber, noteText, objectName, objectNumber, oneOf, partNumber, cueNumber, timeSeconds } from "../validate.js";
+import { errText } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Targets
@@ -237,15 +237,6 @@ export async function readGroup(bridge: Gma3Bridge, n: number, t: number, cache:
   return info;
 }
 
-async function readData(bridge: Gma3Bridge, ref: string, t: number, typesFor?: number[]): Promise<PresetRead | null> {
-  try {
-    return (await bridge.request("preset.read", { ref, ...(typesFor ? { typesFor } : {}) }, t)) as PresetRead;
-  } catch (err) {
-    if (notFound(err)) return null;
-    throw err;
-  }
-}
-
 /** What a target holds per fixture: cooked and uncooked attributes. */
 export function coverageOf(rows: Array<PresetRow & { cooked?: boolean }>) {
   const by = (cooked: boolean) => {
@@ -323,7 +314,7 @@ export async function analyzeLines(bridge: Gma3Bridge, lines: Line[], t: number,
     const key = `${l.values.addr ?? l.values.name ?? "?"}|${g.members.map((m) => m.sfIndex).sort((a, b) => a - b).join(",")}`;
     let p = presetCache.get(key);
     if (p === undefined) {
-      p = l.values.addr ? await readData(bridge, l.values.addr, t, g.members.map((m) => m.sfIndex)) : null;
+      p = l.values.addr ? await readPreset(bridge, l.values.addr, t, g.members.map((m) => m.sfIndex)) : null;
       presetCache.set(key, p);
     }
     if (!p) { rep.problems.push(`the values preset ${l.values.name ?? ""} could not be read`); continue; }
@@ -414,7 +405,7 @@ export async function readRecipes(ctx: ToolContext, raw: { target: unknown }): P
   const a = await analyzeLines(bridge, lines, ctx.requestTimeoutMs, new Map(), new Map());
   let data: PresetRead | null;
   try {
-    data = await readData(bridge, targetRef(t), ctx.requestTimeoutMs);
+    data = await readPreset(bridge, targetRef(t), ctx.requestTimeoutMs);
   } catch (err) {
     if (err instanceof BridgeError && /not-preset|not a preset/.test(err.message)) throw new Error(NEEDS_BRIDGE);
     throw err;
@@ -546,7 +537,7 @@ export async function editRecipe(ctx: ToolContext, raw: EditArgs): Promise<Opera
           try {
             if (selection !== undefined && !(await readGroup(bridge, selection, tm, new Map())).exists) missing.push(`Group ${selection}`);
             if (values) {
-              const p = await readData(bridge, `Preset ${values.pool}.${values.number}`, tm);
+              const p = await readPreset(bridge, `Preset ${values.pool}.${values.number}`, tm);
               if (!p) missing.push(`Preset ${values.pool}.${values.number}`);
             }
             if (matricks !== undefined) {
@@ -564,7 +555,7 @@ export async function editRecipe(ctx: ToolContext, raw: EditArgs): Promise<Opera
         name: "read_coverage",
         run: async () => {
           try {
-            dataBefore = await readData(bridge, targetRef(t), tm);
+            dataBefore = await readPreset(bridge, targetRef(t), tm);
             return asRead({ name: "read_coverage", status: "succeeded", op: "preset.read" });
           } catch (err) {
             const s = asRead(stepFromError("read_coverage", err, { op: "preset.read" }));
@@ -625,11 +616,11 @@ export async function editRecipe(ctx: ToolContext, raw: EditArgs): Promise<Opera
     let dataAfter: PresetRead | null = null;
     try {
       after = await readLines(bridge, t, tm);
-      dataAfter = await readData(bridge, targetRef(t), tm);
+      dataAfter = await readPreset(bridge, targetRef(t), tm);
       steps.push(asRead({ name: "read_back", status: "succeeded", op: "children" }));
       const a = after ?? [];
       const problems: string[] = [];
-      const valuesAddr = values ? (await readData(bridge, `Preset ${values.pool}.${values.number}`, tm))?.addr ?? "?" : values === null ? null : undefined;
+      const valuesAddr = values ? (await readPreset(bridge, `Preset ${values.pool}.${values.number}`, tm))?.addr ?? "?" : values === null ? null : undefined;
       const want = { selection, valuesAddr, matricks, enabled: raw.enabled, name, selectionMode: raw.selection_mode ? SELECTION_MODES[raw.selection_mode] : undefined };
       if (action === "add") {
         if (a.length !== b.length + 1) problems.push(`${a.length} line(s) after adding to ${b.length}`);
@@ -746,7 +737,7 @@ async function cookTogether(bridge: Gma3Bridge, targets: Target[], mode: Exclude
       const [lines, part] = await Promise.all([readLines(bridge, x, aheadTimeout(t) * 2), bridge.request("objects", { ref: targetRef(x), fields: ["OwnDataPresent", "OwnNonCookedDataPresent"], limit: 1 }, aheadTimeout(t) * 2)]);
       return { lines, data: (part as { items?: Array<{ fields?: Record<string, unknown> }> } | null)?.items?.[0]?.fields ?? {} };
     } catch (err) {
-      return { error: err instanceof Error ? err.message : String(err) };
+      return { error: errText(err) };
     }
   });
   const partly: string[] = [];
@@ -840,7 +831,7 @@ export async function cookRecipes(ctx: ToolContext, raw: CookArgs, caches: { gro
                 if (!(err instanceof IncompleteRead)) throw err;
                 return { incomplete: err.message };
               }
-              return { lines, before: lines?.length ? await readData(bridge, targetRef(tg), aheadTimeout(t)) : null };
+              return { lines, before: lines?.length ? await readPreset(bridge, targetRef(tg), aheadTimeout(t)) : null };
             };
             for await (const { item: tg, result: got } of readAhead(a.targets, readTarget)) {
               if ("incomplete" in got) {
@@ -941,7 +932,7 @@ export async function cookRecipes(ctx: ToolContext, raw: CookArgs, caches: { gro
     if (verify && steps.at(-1)!.status === "succeeded") {
       const problems: string[] = [];
       try {
-        for await (const { item: p, result: after } of readAhead(plans, (x) => readData(bridge, targetRef(x.target), aheadTimeout(t)))) {
+        for await (const { item: p, result: after } of readAhead(plans, (x) => readPreset(bridge, targetRef(x.target), aheadTimeout(t)))) {
           if (!after) { problems.push(`${label(p.target)} could not be read after the cook`); continue; }
           if (after.truncated) problems.push(`${label(p.target)}: the read-back was truncated, so the cook cannot be confirmed`);
           const diff = verifyCoverage({ rows: after.rows, expected: p.expected, mode, before: p.before?.rows ?? [] });
@@ -1747,7 +1738,7 @@ export const registerRecipeTools: RegisterTools = (server, ctx) => {
       try {
         return json(await readRecipes(ctx, args as { target: unknown }));
       } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text", text: errText(err) }], isError: true };
       }
     },
   );

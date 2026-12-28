@@ -44,7 +44,6 @@ import {
   buildResult,
   compareFields,
   notRequested,
-  requestStep,
   runSteps,
   stepFromError,
   unavailable,
@@ -52,9 +51,12 @@ import {
   type OperationResult,
   type StepResult,
   type Verification,
+  setStep,
+  skippedSteps,
 } from "../results.js";
 import { ValidationError, Validator, objectNumber } from "../validate.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
+import { errText, yesNo } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Vocabulary
@@ -186,11 +188,6 @@ export function lockState(value: unknown): boolean | null {
   return !(s === "" || s === "no" || s === "off" || s === "false");
 }
 /** Yes/No display value as a boolean, or null when missing or not a Yes/No word. */
-const yesNo = (v: unknown): boolean | null => {
-  if (typeof v !== "string") return null;
-  const s = v.trim().toLowerCase();
-  return s === "yes" ? true : s === "no" ? false : null;
-};
 const isYes = (v: unknown) => yesNo(v) === true;
 const displayOf = (v: unknown): string => (v === null || v === undefined ? "" : String(v).trim());
 const isMissing = (v: unknown) => v === null || v === undefined;
@@ -297,7 +294,7 @@ export async function findReferencesWhere(bridge: Gma3Bridge, match: (addr: stri
     if (problems.length) out.error = [...problems.slice(0, 10), ...(problems.length > 10 ? [`and ${problems.length - 10} more`] : [])].join("; ");
     return out;
   } catch (err) {
-    const why = err instanceof Error ? err.message : String(err);
+    const why = errText(err);
     if (!/unknown op/i.test(why)) return { ...out, complete: false, error: why };
     out.requests = 0;
   }
@@ -353,7 +350,7 @@ export async function findReferencesWhere(bridge: Gma3Bridge, match: (addr: stri
       out.error = [...(out.error ? [out.error] : []), ...problems.slice(0, 10), ...(problems.length > 10 ? [`and ${problems.length - 10} more`] : [])].join("; ");
     }
   } catch (err) {
-    out.error = err instanceof Error ? err.message : String(err);
+    out.error = errText(err);
   }
   return out;
 }
@@ -379,25 +376,6 @@ interface Change {
   property: string;
   from: string;
   to: string;
-}
-
-/**
- * One `set` request. The bridge answers with the value read back in the edit role; because the console silently
- * keeps the old value for anything it does not accept, a reply that differs from `expect` fails the step.
- */
-function setStep(ctx: ToolContext, name: string, ref: string, property: string, value: string, expect: (v: unknown) => boolean): () => Promise<StepResult> {
-  return () =>
-    requestStep(ctx.bridge, name, "set", { ref, property, value }, (res) => {
-      const got = (res as { value?: unknown } | null)?.value;
-      if (isMissing(got)) {
-        // Sent, but the reply carries no read-back value: whether the console applied it is unknown.
-        return { name, status: "unknown", op: "set", detail: { ref, property, sent: value }, error: `${property} of ${ref} could not be read back after the write; whether the console applied ${JSON.stringify(value)} is unknown` };
-      }
-      if (!expect(got)) {
-        return { name, status: "failed", op: "set", detail: { ref, property, sent: value, readBack: got ?? null }, error: `the console did not apply ${property}=${JSON.stringify(value)} on ${ref}: it reads ${JSON.stringify(got ?? null)} (the console silently keeps the previous value when it does not accept one)` };
-      }
-      return { name, status: "succeeded", op: "set", detail: { ref, property, value: got } };
-    }, ctx.requestTimeoutMs);
 }
 
 const sameDisplay = (want: string) => (got: unknown) => displayOf(got).toLowerCase() === (want === "Empty" ? "" : want).toLowerCase();
@@ -443,10 +421,6 @@ async function executePlan(ctx: ToolContext, plan: MutationPlan): Promise<{ step
     if (s.status !== "succeeded") relockFailed.push(r.ref);
   }
   return { steps, relockFailed };
-}
-
-function skippedSteps(names: string[], why: string): StepResult[] {
-  return names.map((name) => ({ name, status: "skipped" as const, error: `not attempted: ${why}` }));
 }
 
 function plannedStepNames(plan: MutationPlan): string[] {
@@ -956,7 +930,7 @@ export async function configureSequence(ctx: ToolContext, raw: ConfigureSequence
 // Registration
 // ---------------------------------------------------------------------------
 
-const EXECUTOR_DESC = "Executor number on that page: 101-190 (keys), 201-290 (faders), 301-390 and 401-490 (knobs), plus the Xkeys 191-198 and 291-298.";
+export const EXECUTOR_DESC = "Executor number on that page: 101-190 (keys), 201-290 (faders), 301-390 and 401-490 (knobs), plus the Xkeys 191-198 and 291-298.";
 const COMMON =
   "Never sends Go, On, Off, Toggle, Flash or any other playback keyword and does not touch the selection, the programmer or fader levels; playback state is read before and after (playback.activeBefore/activeAfter) and configuration alone does not start playback. " +
   "A locked target is refused before anything is sent (the console silently ignores writes to it) unless unlock: true, which unlocks the owning object, applies the changes and locks it again (relocking is attempted even after a failed change). " +
@@ -987,7 +961,7 @@ export const registerPlaybackTools: RegisterTools = (server, ctx) => {
       try {
         return json(await executorSettings(ctx, args as { page: number; executor: number; references?: boolean }));
       } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text", text: errText(err) }], isError: true };
       }
     },
   );

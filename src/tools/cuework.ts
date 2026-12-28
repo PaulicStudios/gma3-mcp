@@ -19,10 +19,9 @@ import { presetId } from "./presets.js";
 import { editRecipe, readLines, type Line } from "./recipes.js";
 import { actionOf, readTimecode } from "./timecode.js";
 import { callsCue, editTimecode } from "./timecodeedit.js";
+import { errText, sleep } from "../util.js";
 
 type Row = Record<string, unknown>;
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 export const MAX_SWAPS = 100;
 export const MAX_DELETES = 100;
 

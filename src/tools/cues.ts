@@ -61,6 +61,7 @@ import { cueRef, exists, readFields } from "./common.js";
 import { captureStoreExpectation, channelFilterWarning, readStorePreferences, combineVerifications, verifyStoredValues, type StoreExpectation, type StoredCheck } from "./storeverify.js";
 import { stateAfterFrame } from "./livestate.js";
 import { dataPoolOf, dataPoolShape, inDataPool } from "./datapool.js";
+import { errText } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Console vocabulary
@@ -277,7 +278,7 @@ async function readBack(bridge: Gma3Bridge, reads: Array<{ ref: string; fields: 
     }
     return { actual };
   } catch (err) {
-    return { actual: null, error: err instanceof Error ? err.message : String(err) };
+    return { actual: null, error: errText(err) };
   }
 }
 

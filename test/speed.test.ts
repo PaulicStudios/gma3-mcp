@@ -1,9 +1,12 @@
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
-import { registerSpeedTools, faderToBpm, bpmToFader, parseScale, parseFaderText, tempoBpm, predictedStep, linkedRate, SCALES } from "../src/tools/speed.ts";
+import { registerSpeedTools, faderToBpm, parseScale, parseFaderText, tempoBpm, predictedStep, linkedRate, SCALES } from "../src/tools/speed.ts";
 import { registerPlaybackTools } from "../src/tools/playback.ts";
 import { ValidationError } from "../src/validate.ts";
+
+/** The inverse of faderToBpm. */
+const bpmToFader = (bpm: number) => (bpm > 0 ? 100 * Math.pow(Math.min(bpm, 225) / 225, 1 / (Math.log2(3.75))) : 0);
 
 // ---------------------------------------------------------------------------
 // Tempo model

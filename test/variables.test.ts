@@ -1,7 +1,7 @@
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
-import { registerVariableTools, variableRefs, variablesSet, variableEffects, VarTracker } from "../src/tools/variables.ts";
+import { registerVariableTools, variableRefs, variableEffects, VarTracker } from "../src/tools/variables.ts";
 
 /** Global and user variables as the bridge's vars.* ops (0.31.0) answer, with an optional write the console ignores. */
 class Vars {
@@ -69,7 +69,7 @@ beforeEach(() => {
 test("$variable references are found outside quotes, per statement; SetGlobalVariable / SetUserVariable name what they set", () => {
   assert.deepEqual(variableRefs("Goto Sequence $HexCol Cue $HexCue; Label Sequence 9 \"$notExpanded\""), [{ name: "HexCol", statement: 0 }, { name: "HexCue", statement: 0 }]);
   assert.deepEqual(variableRefs('Echo "a;b"; Go+ Macro $M'), [{ name: "M", statement: 1 }]);
-  assert.deepEqual(variablesSet('SetGlobalVariable "HexCol" 11; SetUserVariable Mode "x"; Go+ Macro 3'), [{ name: "HexCol", statement: 0, scope: "global" }, { name: "Mode", statement: 1, scope: "user" }]);
+  assert.deepEqual(variableEffects('SetGlobalVariable "HexCol" 11; SetUserVariable Mode "x"; Go+ Macro 3'), [{ name: "HexCol", statement: 0, scope: "global", action: "set" }, { name: "Mode", statement: 1, scope: "user", action: "set" }]);
 });
 
 test("gma3_variables reads names in both scopes, says which one a $reference resolves to, and the macros' references", async () => {

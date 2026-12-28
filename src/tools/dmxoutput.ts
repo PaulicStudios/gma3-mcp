@@ -24,6 +24,7 @@ import { requestWhenFree, sameRows, type Row } from "../busy.js";
 import { asRead, buildResult, notRequested, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, finiteNumber } from "../validate.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { errText } from "../util.js";
 
 type Protocol = "artnet" | "sacn";
 interface Entry {
@@ -531,7 +532,7 @@ export const registerDmxOutputTools: RegisterTools = (server, ctx) => {
       try {
         return json(await readOutput(ctx, args as Record<string, unknown>));
       } catch (err) {
-        return { content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text" as const, text: errText(err) }], isError: true };
       }
     },
   );

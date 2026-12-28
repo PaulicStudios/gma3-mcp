@@ -38,16 +38,16 @@ import { z } from "zod";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { requestWhenFree } from "../busy.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
-import { presetId, STEP_DEFAULTS, storeTakesMore, type PresetRead } from "./presets.js";
+import { presetId, STEP_DEFAULTS, storeTakesMore, type PresetRead, readPreset } from "./presets.js";
 import { listComplete, readLines } from "./recipes.js";
 import { asRead, buildResult, commandStep, notRequested, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, finiteNumber, objectName, objectNumber } from "../validate.js";
+import { errText, sleep } from "../util.js";
 
 const POLL_MS = 150;
 const MODE_WAIT_MS = 3000;
 const MAX_LINES = 8;
 const UPDATE_DIALOG = "Update last object?";
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const notFound = (err: unknown) => err instanceof BridgeError && /no objects? found|no object at address|path not found/i.test(err.message);
 
 /** The predefined step curves and what each writes, with Link Steps: [own DECEL, next step's ACCEL, own TRANS or undefined]. */
@@ -96,13 +96,18 @@ async function exists(bridge: Gma3Bridge, ref: string, t: number): Promise<boole
   }
 }
 
-async function readPreset(bridge: Gma3Bridge, ref: string, t: number, typesFor?: number[]): Promise<PresetRead | null> {
-  try {
-    return (await bridge.request("preset.read", { ref, ...(typesFor ? { typesFor } : {}) }, t)) as PresetRead;
-  } catch (err) {
-    if (notFound(err)) return null;
-    throw err;
-  }
+/** Runs one check, adds it to `steps` as a read, and says whether it passed; `fn` returns the problem, or null. */
+function checksInto(steps: StepResult[]) {
+  return async (name_: string, fn: () => Promise<string | null>, opName?: string): Promise<boolean> => {
+    try {
+      const problem = await fn();
+      steps.push(asRead({ name: name_, status: problem ? "failed" : "succeeded", ...(opName ? { op: opName } : {}), ...(problem ? { error: problem } : {}) }));
+      return !problem;
+    } catch (err) {
+      steps.push(asRead(stepFromError(name_, err, opName ? { op: opName } : {})));
+      return false;
+    }
+  };
 }
 
 /** A numeric property reply ("120.00", "360.00°") compared to the value sent. */
@@ -246,16 +251,7 @@ export async function createPhaserRecipe(ctx: ToolContext, raw: CreateArgs): Pro
   const body = async (): Promise<OperationResult> => {
     const steps_: StepResult[] = [];
     const fail = (summary: string, extra: Record<string, unknown> = {}) => buildResult({ operation: op, target: tgt, steps: steps_, summary, extra: { plan, ...extra } });
-    const read = async (name_: string, fn: () => Promise<string | null>, opName?: string): Promise<boolean> => {
-      try {
-        const problem = await fn();
-        steps_.push(asRead({ name: name_, status: problem ? "failed" : "succeeded", ...(opName ? { op: opName } : {}), ...(problem ? { error: problem } : {}) }));
-        return !problem;
-      } catch (err) {
-        steps_.push(asRead(stepFromError(name_, err, opName ? { op: opName } : {})));
-        return false;
-      }
-    };
+    const read = checksInto(steps_);
 
     // ---- Checks: nothing is sent unless all pass.
     const ok =
@@ -312,7 +308,7 @@ export async function createPhaserRecipe(ctx: ToolContext, raw: CreateArgs): Pro
         try {
           last = await readEditState(bridge, tm);
         } catch (err) {
-          return { state: last, error: `recipe.editState failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { state: last, error: `recipe.editState failed: ${errText(err)}` };
         }
         if (last.modal || last.modalError || last.editing === want) return { state: last };
         if (Date.now() > until) return { state: last, error: `the Edit Recipe mode still reads ${last.editing ? "on" : "off"} after ${MODE_WAIT_MS} ms` };
@@ -801,16 +797,7 @@ export async function editPhaserRecipe(ctx: ToolContext, raw: EditArgs): Promise
     const steps_: StepResult[] = [];
     let plan: string[] = [];
     const fail = (summary: string) => buildResult({ operation: op, target: tgt, steps: steps_, summary, extra: { plan } });
-    const read = async (name_: string, fn: () => Promise<string | null>, opName?: string): Promise<boolean> => {
-      try {
-        const problem = await fn();
-        steps_.push(asRead({ name: name_, status: problem ? "failed" : "succeeded", ...(opName ? { op: opName } : {}), ...(problem ? { error: problem } : {}) }));
-        return !problem;
-      } catch (err) {
-        steps_.push(asRead(stepFromError(name_, err, opName ? { op: opName } : {})));
-        return false;
-      }
-    };
+    const read = checksInto(steps_);
 
     // ---- Checks: nothing is sent unless all pass.
     let before: LineDetail[] = [];

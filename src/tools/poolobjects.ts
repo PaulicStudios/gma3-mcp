@@ -33,7 +33,7 @@
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
-import { asRead, buildResult, commandStep, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
+import { asRead, buildResult, commandStep, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification, refuse } from "../results.js";
 import { Validator, ValidationError, describe, objectName, quoteName } from "../validate.js";
 import { readObjects } from "./common.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
@@ -41,6 +41,7 @@ import { dataPoolShape, inDataPool } from "./datapool.js";
 import { findReferencesWhere, lockState } from "./playback.js";
 import { NOT_SEARCHED, buildUsageIndex, usesOf, type UsageIndex } from "./usagescan.js";
 import { ON_NAME_TAKEN, checkPoolName, nameOrSuffixed, type NamePool, type OnNameTaken, type PoolNameCache } from "./poolnames.js";
+import { errText } from "../util.js";
 
 export const POOL_ACTIONS = ["copy", "move", "delete", "rename"] as const;
 export type PoolAction = (typeof POOL_ACTIONS)[number];
@@ -211,7 +212,6 @@ async function readStep<T>(name: string, op: string, fn: () => Promise<T>): Prom
   }
 }
 
-const refuse = (name: string, error: string, detail?: unknown): StepResult => asRead({ name, status: "failed", error, ...(detail !== undefined ? { detail } : {}) });
 
 // ---------------------------------------------------------------------------
 // One item
@@ -267,7 +267,7 @@ export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs, shared:
   try {
     ctx = inDataPool(ctx0, raw);
   } catch (err) {
-    v.fail(err instanceof Error ? err.message : String(err));
+    v.fail(errText(err));
   }
   if (!v.ok || !action || !src) return validationFailure(opName, target, v.errors);
 
@@ -480,7 +480,7 @@ export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs, shared:
       steps.push(asRead({ name: "read_back", status: "succeeded", op: "objects" }));
     } catch (err) {
       steps.push(asRead(stepFromError("read_back", err, { op: "objects" })));
-      unavailable = err instanceof Error ? err.message : String(err);
+      unavailable = errText(err);
     }
     const checked = checks.join("; ");
     const verification: Verification = unavailable !== undefined ? { status: "unavailable", checked, detail: unavailable } : problems.length ? { status: "mismatched", checked, detail: problems.join("; ") } : { status: "matched", checked };

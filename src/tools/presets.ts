@@ -37,7 +37,7 @@
  */
 import { z } from "zod";
 import { aheadTimeout, mapAhead } from "../ahead.js";
-import { BridgeError, type Gma3Bridge } from "../bridge.js";
+import { BridgeError, type Gma3Bridge, isUnknownOp } from "../bridge.js";
 import { ON_NAME_TAKEN, nameHolder, nameOrSuffixed, readPoolNames as readNames, recordLeftName, type OnNameTaken, type PoolName, type PoolNameCache } from "./poolnames.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { BATCH_NOTE, batchItems, batchOptionShape, batchRefused } from "../batch.js";
@@ -60,6 +60,7 @@ import {
 } from "../results.js";
 import { ValidationError, Validator, attributeName, describe, finiteNumber, objectName } from "../validate.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
+import { errText } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Shapes the bridge returns
@@ -452,12 +453,11 @@ function compareRow(r: ProgrammerRow, s: PresetRow, embed: boolean): string[] {
 // ---------------------------------------------------------------------------
 
 const NEEDS_BRIDGE = "the console runs an older bridge plugin without the preset reads (bridge 0.22.0); update the plugin";
-const unknownOp = (err: unknown) => err instanceof BridgeError && /unknown op/.test(err.message);
-const notFound = (err: unknown) => err instanceof BridgeError && /no objects? found|no object at address/i.test(err.message);
+const notFound = (err: unknown) => err instanceof BridgeError && /no objects? found|no object at address|path not found/i.test(err.message);
 
 function readFailure(name: string, op: string, err: unknown): StepResult {
   const s = asRead(stepFromError(name, err, { op }));
-  if (unknownOp(err)) s.error = `${s.error}: ${NEEDS_BRIDGE}`;
+  if (isUnknownOp(err)) s.error = `${s.error}: ${NEEDS_BRIDGE}`;
   return s;
 }
 
@@ -500,7 +500,7 @@ export async function inspectDependencies(bridge: Gma3Bridge, root: PresetRead, 
           else { out.complete = false; out.unreadable.push(`${depLabel(d)} (not found)`); }
         } catch (err) {
           out.complete = false;
-          out.unreadable.push(`${depLabel(d)} (${err instanceof Error ? err.message : String(err)})`);
+          out.unreadable.push(`${depLabel(d)} (${errText(err)})`);
         }
       }
     }
@@ -624,8 +624,8 @@ export async function presetInfo(ctx: ToolContext, raw: PresetInfoArgs): Promise
           const info = await readPresetInfo({ ...ctx, requestTimeoutMs: aheadTimeout(ctx.requestTimeoutMs) }, id, raw.summary !== false);
           return info ? { preset, exists: true, ...info } : { preset, exists: false };
         } catch (err) {
-          if (unknownOp(err)) throw err;
-          return { preset, exists: null, error: err instanceof Error ? err.message : String(err) };
+          if (isUnknownOp(err)) throw err;
+          return { preset, exists: null, error: errText(err) };
         }
       });
       const failed = items.filter((x) => x.exists === null).length;
@@ -642,7 +642,7 @@ export async function presetInfo(ctx: ToolContext, raw: PresetInfoArgs): Promise
       ...(raw.summary === true ? {} : { note: "rows are what the preset stores (mode per row: selective, global on the lowest FID of a fixture type, universal on one holder), read with GetPresetData; values are percent. dependencyInspection follows embedded sources recursively and says when that was incomplete." }),
     };
   } catch (err) {
-    if (unknownOp(err)) throw new Error(NEEDS_BRIDGE);
+    if (isUnknownOp(err)) throw new Error(NEEDS_BRIDGE);
     throw err;
   }
 }
@@ -807,7 +807,7 @@ export function prepareStorePreset(ctx: ToolContext, raw: StorePresetArgs, share
                 pool = await readPoolNames(bridge, id.pool, t, names);
               } catch (err) {
                 if (allowSuffix) {
-                  nameWarnings.push(`the names of preset pool ${id.pool} could not be read (${err instanceof Error ? err.message : String(err)}); with on_name_taken "allow_suffix" the store goes ahead`);
+                  nameWarnings.push(`the names of preset pool ${id.pool} could not be read (${errText(err)}); with on_name_taken "allow_suffix" the store goes ahead`);
                   return asRead({ name: "check_name", status: "succeeded", op: "children", detail: { namesRead: false } });
                 }
                 const s = asRead(stepFromError("check_name", err, { op: "children" }));
@@ -1038,7 +1038,7 @@ export const registerPresetTools: RegisterTools = (server, ctx) => {
       try {
         return json(await presetInfo(inDataPool(ctx, args), args as PresetInfoArgs));
       } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text", text: errText(err) }], isError: true };
       }
     },
   );

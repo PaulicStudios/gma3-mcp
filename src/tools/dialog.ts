@@ -18,6 +18,7 @@ import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { asRead, buildResult, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator } from "../validate.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { errText, sleep } from "../util.js";
 
 export interface DialogRow {
   class?: string;
@@ -37,7 +38,6 @@ export interface DialogRead {
 
 const POLL_TRIES = 15;
 const POLL_MS = 100;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function readDialog(bridge: Gma3Bridge, t: number): Promise<DialogRead> {
   return (await bridge.request("dialog.read", {}, t)) as DialogRead;
@@ -125,7 +125,7 @@ export async function pressDialog(ctx: ToolContext, raw: PressArgs): Promise<Ope
         after = await readDialog(bridge, t);
         readError = undefined;
       } catch (err) {
-        readError = err instanceof Error ? err.message : String(err);
+        readError = errText(err);
         continue;
       }
       // A dialog read only in part cannot be told apart from the one pressed: not a closed, replaced or unchanged dialog.

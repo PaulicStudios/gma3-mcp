@@ -229,3 +229,6 @@ export class Gma3Bridge {
     return reply.finally(stopBeats);
   }
 }
+
+/** The bridge plugin is older than the op. */
+export const isUnknownOp = (err: unknown): boolean => err instanceof BridgeError && /unknown op/i.test(err.message);

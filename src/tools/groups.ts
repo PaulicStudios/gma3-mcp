@@ -44,7 +44,7 @@
  *     baked into programmer values, so they are verified as the object's settings only.
  */
 import { z } from "zod";
-import { BridgeError, type Gma3Bridge } from "../bridge.js";
+import { BridgeError, type Gma3Bridge, isUnknownOp } from "../bridge.js";
 import { existsMany, readObjects } from "./common.js";
 import { answeredBy, runPlanned, sendMany } from "../requestmany.js";
 import { resolveCellLists } from "./cellorder.js";
@@ -57,7 +57,6 @@ import {
   buildResult,
   commandStep,
   notRequested,
-  requestStep,
   runSteps,
   stepFromError,
   timeToSeconds,
@@ -66,10 +65,13 @@ import {
   type OperationResult,
   type StepResult,
   type Verification,
+  setStep,
+  skippedSteps,
 } from "../results.js";
 import { ValidationError, Validator, describe, finiteNumber, objectName, objectNumber } from "../validate.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
 import { ON_NAME_TAKEN, checkPoolName, nameOrSuffixed, recordLeftName, type NamePool, type OnNameTaken, type PoolNameCache } from "./poolnames.js";
+import { errText, yesNo } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Fixture ids and grid items
@@ -380,19 +382,13 @@ interface SelectionRead {
 }
 
 const NEEDS_BRIDGE = "the console runs an older bridge plugin without the selection-grid reads (bridge 0.21.0); update the plugin";
-const unknownOp = (err: unknown) => err instanceof BridgeError && /unknown op/.test(err.message);
 
 function readFailure(name: string, op: string, err: unknown): StepResult {
   const s = asRead(stepFromError(name, err, { op }));
-  if (unknownOp(err)) s.error = `${s.error}: ${NEEDS_BRIDGE}`;
+  if (isUnknownOp(err)) s.error = `${s.error}: ${NEEDS_BRIDGE}`;
   return s;
 }
 
-const yesNo = (v: unknown): boolean | null => {
-  if (typeof v !== "string") return null;
-  const s = v.trim().toLowerCase();
-  return s === "yes" ? true : s === "no" ? false : null;
-};
 /** Lock display value ("UL" locked, "" unlocked on 2.5.1); null when missing. */
 const lockState = (v: unknown): boolean | null => {
   if (v === null || v === undefined) return null;
@@ -485,7 +481,7 @@ export async function selectionGrid(ctx: ToolContext, raw: { group?: number }): 
     const a = analyzeGrid(gridOf(res.items));
     return { source: "selection", count: res.count ?? res.items.length, ...(res.truncated ? { truncated: true } : {}), items: presentItems(res.items), sharedCells: a.sharedCells, bounds: a.bounds, gaps: a.gaps, note: `${note}. With MAtricks active on the selection these are the transformed positions.` };
   } catch (err) {
-    if (unknownOp(err)) throw new Error(NEEDS_BRIDGE);
+    if (isUnknownOp(err)) throw new Error(NEEDS_BRIDGE);
     throw err;
   }
 }
@@ -538,16 +534,6 @@ function selectionCheck(name: string, bridge: Gma3Bridge, want: GridItem[], coor
   };
 }
 
-function setStep(ctx: ToolContext, name: string, ref: string, property: string, value: string, expect: (v: unknown) => boolean): () => Promise<StepResult> {
-  return () =>
-    requestStep(ctx.bridge, name, "set", { ref, property, value }, (res) => {
-      const got = (res as { value?: unknown } | null)?.value;
-      if (got === undefined || got === null) return { name, status: "unknown", op: "set", detail: { ref, property, sent: value }, error: `${property} of ${ref} could not be read back after the write; whether the console applied ${JSON.stringify(value)} is unknown` };
-      if (!expect(got)) return { name, status: "failed", op: "set", detail: { ref, property, sent: value, readBack: got }, error: `the console did not apply ${property}=${JSON.stringify(value)} on ${ref}: it reads ${JSON.stringify(got)} (the console silently keeps the previous value when it does not accept one)` };
-      return { name, status: "succeeded", op: "set", detail: { ref, property, value: got } };
-    }, ctx.requestTimeoutMs);
-}
-
 /**
  * SU-19: resolve {cells_of} entries (a fixture's cells in DMX or cell-number order) through the console, then store.
  * The result says what each entry stood for.
@@ -569,7 +555,7 @@ export async function storeGroup(ctx: ToolContext, raw: StoreGroupArgs, shared: 
     try {
       resolved = await resolveCellLists(c, raw.arrangement);
     } catch (err) {
-      return validationFailure("store_group", { group: raw.group }, [`cells_of: ${err instanceof Error ? err.message : String(err)}`]);
+      return validationFailure("store_group", { group: raw.group }, [`cells_of: ${errText(err)}`]);
     }
     const result = await storeGroupResolved(c, { ...raw, arrangement: resolved.arrangement as Arrangement }, shared);
     return { ...result, cellLists: resolved.resolved };
@@ -971,10 +957,6 @@ export function matricksWanted(raw: Partial<Record<Axis, unknown>>): Wanted[] {
 
 const sendValue = (w: { value: number | null }) => (w.value === null ? "None" : String(w.value));
 
-function skippedSteps(names: string[], why: string): StepResult[] {
-  return names.map((name) => ({ name, status: "skipped" as const, error: `not attempted: ${why}` }));
-}
-
 export async function configureMatricks(ctx: ToolContext, raw: ConfigureMatricksArgs): Promise<OperationResult> {
   const op = "configure_matricks";
   const v = new Validator();
@@ -1145,7 +1127,7 @@ export async function configureMatricks(ctx: ToolContext, raw: ConfigureMatricks
         } else verification = unavailable(`${ref} could not be read back`, ref);
       } catch (err) {
         steps.push(readFailure("read_back", "objects", err));
-        verification = unavailable(err instanceof Error ? err.message : String(err), ref);
+        verification = unavailable(errText(err), ref);
       }
     }
     return buildResult({ operation: op, target, steps, verification, warnings, extra: { intended, resulting } });
@@ -1237,7 +1219,7 @@ export const registerGroupTools: RegisterTools = (server, ctx) => {
         if (a.groups !== undefined && a.group !== undefined) throw new Error("give group or groups, not both");
         return json(a.groups !== undefined ? await groupMembers(inDataPool(ctx, args), a.groups) : await selectionGrid(inDataPool(ctx, args), a));
       } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text", text: errText(err) }], isError: true };
       }
     },
   );
@@ -1305,7 +1287,7 @@ export const registerGroupTools: RegisterTools = (server, ctx) => {
       try {
         return json(await readMatricks(ctx, args as { matricks: number }));
       } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text", text: errText(err) }], isError: true };
       }
     },
   );

@@ -26,7 +26,7 @@ import { progressSteps } from "../progress.js";
 import { z } from "zod";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
 import { existsMany } from "./common.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import {
   asRead,
   buildResult,
@@ -44,6 +44,7 @@ import {
 import { ValidationError, Validator, finiteNumber } from "../validate.js";
 import { ASSERT_WARNING, decideFlow, type FlowSlot } from "./cueflow.js";
 import { editTimecode, editTimecodeSchema } from "./timecodeedit.js";
+import { sleep } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Time
@@ -562,7 +563,6 @@ export function parseSettings(raw: unknown): Settings {
   return out;
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Events per timecode.edit add_events request: a longer track is sent in several requests, in time order (#145). */
 export const TC_EVENTS_PER_REQUEST = 100;
@@ -1318,14 +1318,6 @@ export function matchEvents(input: { events: Array<{ seconds: number; time: stri
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
-
-async function readOnly(fn: () => Promise<unknown>) {
-  try {
-    return json(await fn());
-  } catch (err) {
-    return { content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }], isError: true };
-  }
-}
 
 export const timeSchema = z.union([z.number(), z.string(), z.object({ frames: z.number(), fps: z.number() })]);
 

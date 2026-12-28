@@ -35,13 +35,14 @@
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
-import { asRead, buildResult, commandStep, requestStep, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
+import { asRead, buildResult, commandStep, requestStep, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification, refuse } from "../results.js";
 import { Validator, ValidationError, describe, objectName, quoteName } from "../validate.js";
 import { readObjects } from "./common.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { readDialog } from "./dialog.js";
 import { lockState } from "./playback.js";
 import { ON_NAME_TAKEN, checkPoolName, nameOrSuffixed, type OnNameTaken, type PoolNameCache } from "./poolnames.js";
+import { errText, yesNo } from "../util.js";
 
 const MAX_NUMBER = 9999;
 const ATTRIBUTES_REF = "ShowData.LivePatch.AttributeDefinitions.Attributes";
@@ -101,7 +102,7 @@ export async function readCatalog(bridge: Gma3Bridge, t: number): Promise<Attrib
     try {
       features = await fullListing(bridge, g.addr, ["Name"], t);
     } catch (err) {
-      groupGaps.push(`the features of feature group ${gname} could not be listed (${err instanceof Error ? err.message : String(err)})`);
+      groupGaps.push(`the features of feature group ${gname} could not be listed (${errText(err)})`);
       continue;
     }
     for (const f of features) {
@@ -193,11 +194,6 @@ const leadingNumber = (v: unknown): number | undefined => {
   const m = String(v ?? "").match(/^\s*(\d+)/);
   return m ? Number(m[1]) : undefined;
 };
-const yesNo = (v: unknown): boolean | null => {
-  if (typeof v !== "string") return null;
-  const s = v.trim().toLowerCase();
-  return s === "yes" ? true : s === "no" ? false : null;
-};
 
 interface PoolState {
   exists: boolean;
@@ -220,7 +216,6 @@ async function readOne(bridge: Gma3Bridge, ref: string, fields: string[], asText
   return { exists: true, total: typeof res?.total === "number" ? res.total : undefined, name: nm, addr: item.addr, locked: errs.Lock !== undefined ? null : lockState(f.Lock), fields: f, fieldErrors: errs };
 }
 
-const refuse = (name: string, error: string, detail?: unknown): StepResult => asRead({ name, status: "failed", error, ...(detail !== undefined ? { detail } : {}) });
 
 async function readStepOf<T>(name: string, op: string, fn: () => Promise<T>, detail?: (v: T) => unknown): Promise<{ step: StepResult; value?: T }> {
   try {
@@ -405,7 +400,7 @@ export async function poolDetails(ctx: ToolContext, raw: { kind?: unknown; range
           if (items.some((x) => ["X", "Y", "W", "H"].some((k) => num(x, k) === null))) warnings.push(`view ${String(row.no)}: the position of some windows could not be read (null)`);
         } catch (err) {
           row.windows = null;
-          warnings.push(`the windows of view ${String(row.no)} could not be read (${err instanceof Error ? err.message : String(err)})`);
+          warnings.push(`the windows of view ${String(row.no)} could not be read (${errText(err)})`);
         }
       }
     }
@@ -583,7 +578,7 @@ export async function storeFilter(ctx: ToolContext, raw: StoreFilterArgs): Promi
       steps.push(asRead({ name: "read_back", status: "succeeded", op: "objects" }));
     } catch (err) {
       steps.push(asRead(stepFromError("read_back", err, { op: "objects" })));
-      unavailable = err instanceof Error ? err.message : String(err);
+      unavailable = errText(err);
     }
     const checked = `${ref} ${checks.join("; ")}`;
     const verification: Verification = unavailable !== undefined ? { status: "unavailable", checked, detail: unavailable } : problems.length ? { status: "mismatched", checked, detail: problems.join("; ") } : { status: "matched", checked };
@@ -824,7 +819,7 @@ export async function setAppearance(ctx: ToolContext, raw: SetAppearanceArgs): P
       steps.push(asRead({ name: "read_back", status: "succeeded", op: "objects" }));
     } catch (err) {
       steps.push(asRead(stepFromError("read_back", err, { op: "objects" })));
-      unavailable = err instanceof Error ? err.message : String(err);
+      unavailable = errText(err);
     }
     const checked = checks.join("; ");
     const verification: Verification = unavailable !== undefined ? { status: "unavailable", checked, detail: unavailable } : problems.length ? { status: "mismatched", checked, detail: problems.join("; ") } : { status: "matched", checked };

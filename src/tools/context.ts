@@ -5,6 +5,7 @@ import type { UndoGroups } from "../undo.js";
 import type { OscOptions } from "../osc.js";
 import type { OperationResult, ToolResult } from "../results.js";
 import { toToolResult } from "../results.js";
+import { errText } from "../util.js";
 
 /** What every tool module gets from index.ts. */
 export interface ToolContext {
@@ -33,7 +34,7 @@ export type RegisterTools = (server: McpServer, ctx: ToolContext) => void;
  */
 export function operation(fn: () => Promise<OperationResult>): Promise<ToolResult> {
   return fn().then(toToolResult, (err: unknown) => {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errText(err);
     return { content: [{ type: "text", text: message }], isError: true };
   });
 }
@@ -41,4 +42,13 @@ export function operation(fn: () => Promise<OperationResult>): Promise<ToolResul
 /** Plain JSON tool result for read-only tools (no outcome model). */
 export function json(value: unknown): ToolResult {
   return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }] };
+}
+
+/** The answer of a tool that only reads; a failure is an MCP tool error with its message. */
+export async function readOnly(fn: () => Promise<unknown>): Promise<ToolResult> {
+  try {
+    return json(await fn());
+  } catch (err) {
+    return { content: [{ type: "text", text: errText(err) }], isError: true };
+  }
 }

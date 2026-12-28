@@ -29,7 +29,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { crc32 } from "node:zlib";
 import { z } from "zod";
-import { MVR_MAX_BYTES, MVR_MAX_FIXTURES, parseMvr, type MvrFixture, type MvrGdtf, type MvrScene, type Vec3 } from "../mvr.js";
+import { MVR_MAX_BYTES, MVR_MAX_FIXTURES, parseMvr, type MvrFixture, type MvrGdtf, type MvrScene } from "../mvr.js";
 import { progressSteps } from "../progress.js";
 import { asRead, buildResult, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { NAME_FORBIDDEN_CHARS } from "../validate.js";

@@ -150,7 +150,6 @@
 --            {"id": "<any>", "ok": false, "error": "..."}
 
 local pluginName    = select(1, ...)
-local componentName = select(2, ...)
 local signalTable   = select(3, ...)
 local my_handle     = select(4, ...)
 
@@ -7564,7 +7563,6 @@ end)()
     local d = displayProp(f, "FixtureType")
     return d and (d:gsub("^%d+%s+", "")) or nil
   end
-  local function fidOf(e) return e and numericFid(e.fixture) or nil end
   local function parentArg(v)
     if v == "root" then return nil end
     return integerArg(v, "parent", 1, PATCH_MAX_FID)

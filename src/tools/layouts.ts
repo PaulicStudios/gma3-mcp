@@ -28,6 +28,7 @@ import { asRead, buildResult, commandStep, stepFromError, unavailable, validatio
 import { readObjects } from "./common.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { checkPoolName, ON_NAME_TAKEN, type OnNameTaken, type PoolNameCache, nameOrSuffixed } from "./poolnames.js";
+import { errText } from "../util.js";
 
 /** Pool keywords an element may show (one object per element). */
 const KEYWORDS: Record<string, string> = {
@@ -654,7 +655,7 @@ export const registerLayoutTools: RegisterTools = (server, ctx) => {
       try {
         return json(await readLayouts(ctx, args as { layout?: number; offset?: number }));
       } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text", text: errText(err) }], isError: true };
       }
     },
   );

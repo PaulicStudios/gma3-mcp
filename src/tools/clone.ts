@@ -27,6 +27,7 @@ import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
 import { fidNumber, listFids, type FixtureRow } from "./patch.js";
 import { presentRows, presetId, readPreset, type PresetRead, type PresetRow } from "./presets.js";
+import { errText } from "../util.js";
 
 const MAX_FIXTURES = 256;
 const MAX_PRESETS = 100;
@@ -285,7 +286,7 @@ export async function cloneFixtures(ctx0: ToolContext, raw: CloneArgs): Promise<
       steps.push(asRead({ name: "read_back", status: "succeeded", op: "preset.read", detail: { presets: touched.length } }));
     } catch (err) {
       steps.push(asRead(stepFromError("read_back", err, { op: "preset.read" })));
-      return done({ status: "unavailable", checked, detail: err instanceof Error ? err.message : String(err) });
+      return done({ status: "unavailable", checked, detail: errText(err) });
     }
     delete extra.plan;
     extra.presets = items;

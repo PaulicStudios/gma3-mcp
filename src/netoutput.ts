@@ -12,6 +12,7 @@
  */
 import dgram from "node:dgram";
 import os from "node:os";
+import { errText } from "./util.js";
 
 export type NetProtocol = "sacn" | "artnet";
 
@@ -326,7 +327,7 @@ export class NetOutputListener {
             joined.push(iface);
           } catch (err) {
             // The default interface and its own address are the same membership; an interface may not do multicast.
-            firstError ??= err instanceof Error ? err.message : String(err);
+            firstError ??= errText(err);
           }
         }
         if (joined.length) {

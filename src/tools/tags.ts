@@ -29,13 +29,14 @@
  *     flag, so the flag reads as unknown there (protect still applies, and can be written).
  */
 import { z } from "zod";
-import { BridgeError, type Gma3Bridge } from "../bridge.js";
+import { type Gma3Bridge, isUnknownOp } from "../bridge.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
 import { asRead, buildResult, commandStep, requestStep, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, ValidationError, describe, objectName, safeRef } from "../validate.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
 import { FRAME_DELAY_MS, playbackState } from "./livestate.js";
+import { errText } from "../util.js";
 
 export const NEEDS_BRIDGE = "the console runs an older bridge plugin without the tag ops (bridge 0.36.0); update the plugin";
 export const TAG_TYPES = ["None", "Kill Instant", "Kill Delayed"] as const;
@@ -108,8 +109,7 @@ export interface TagsRead {
   incomplete: boolean;
 }
 
-const unknownOp = (err: unknown) => err instanceof BridgeError && /unknown op/.test(err.message);
-const errText = (err: unknown) => (unknownOp(err) ? NEEDS_BRIDGE : err instanceof Error ? err.message : String(err));
+const tagError = (err: unknown) => (isUnknownOp(err) ? NEEDS_BRIDGE : errText(err));
 
 /** A tag given by number (1-9999) or by its exact name. */
 export function tagKey(field: string, v: unknown): number | string {
@@ -264,7 +264,7 @@ async function readStepOf<T>(name: string, op: string, fn: () => Promise<T>): Pr
     return { step: asRead({ name, status: "succeeded", op }), value };
   } catch (err) {
     const step = asRead(stepFromError(name, err, { op }));
-    if (unknownOp(err)) step.error = `${step.error}: ${NEEDS_BRIDGE}`;
+    if (isUnknownOp(err)) step.error = `${step.error}: ${NEEDS_BRIDGE}`;
     return { step };
   }
 }
@@ -276,7 +276,7 @@ function poolContext(ctx: ToolContext, raw: { data_pool?: unknown }, v: Validato
   try {
     return inDataPool(ctx, raw);
   } catch (err) {
-    v.fail(err instanceof Error ? err.message : String(err));
+    v.fail(errText(err));
     return ctx;
   }
 }
@@ -358,7 +358,7 @@ export async function readTagsTool(ctx: ToolContext, raw: ReadToolArgs): Promise
       note: `Tags are show-wide (one pool for every data pool). objects lists the objects that carry each tag (tag:GetReferences), one page each (objectsIncomplete: more with references_offset); incomplete: more tags with offset. A cue's tag is on its Part 0. ${KILL_NOTE} Forward Commands decides whether a command on the tag (Go+ Tag n, Off Tag n) reaches the tagged objects.`,
     };
   } catch (err) {
-    throw new Error(errText(err));
+    throw new Error(tagError(err));
   }
 }
 
@@ -427,7 +427,7 @@ export async function storeTag(ctx: ToolContext, raw: StoreArgs): Promise<Operat
         else verification = { status: "matched", checked };
       } catch (err) {
         steps.push(asRead(stepFromError("read_back", err, { op: "tags" })));
-        verification = { status: "unavailable", checked, detail: errText(err) };
+        verification = { status: "unavailable", checked, detail: tagError(err) };
       }
     }
     return buildResult({
@@ -491,7 +491,7 @@ export async function deleteTag(ctx: ToolContext, raw: DeleteArgs): Promise<Oper
             after.set(i, { carries });
             if (carries) still.push(objectLabel(r));
           } catch (err) {
-            after.set(i, { carries: null, error: errText(err) });
+            after.set(i, { carries: null, error: tagError(err) });
           }
         }
         steps.push(asRead({ name: "read_back", status: "succeeded", op: "tags.of" }));
@@ -504,7 +504,7 @@ export async function deleteTag(ctx: ToolContext, raw: DeleteArgs): Promise<Oper
             : { status: "matched", checked };
       } catch (err) {
         steps.push(asRead(stepFromError("read_back", err, { op: "tags" })));
-        verification = { status: "unavailable", checked, detail: errText(err) };
+        verification = { status: "unavailable", checked, detail: tagError(err) };
       }
     }
     return buildResult({
@@ -612,7 +612,7 @@ export async function assignTag(base: ToolContext, raw: AssignArgs): Promise<Ope
         verification = wrong.length ? { status: "mismatched", checked, detail: wrong.map((o) => `${objectLabel(o)} reads ${JSON.stringify(tagList(o.tags))}`).join("; ") } : { status: "matched", checked };
       } catch (err) {
         steps.push(asRead(stepFromError("read_back", err, { op: "tags.of" })));
-        verification = { status: "unavailable", checked, detail: errText(err) };
+        verification = { status: "unavailable", checked, detail: tagError(err) };
       }
     }
     const rows = (after ?? before).map((o, i) => {
@@ -726,7 +726,7 @@ export async function configureTag(ctx: ToolContext, raw: ConfigureArgs): Promis
         verification = !after ? { status: "mismatched", checked, detail: `Tag ${no} no longer exists` } : bad.length ? { status: "mismatched", checked, expected, actual, detail: bad.join("; ") } : { status: "matched", checked, expected, actual };
       } catch (err) {
         steps.push(asRead(stepFromError("read_back", err, { op: "tags" })));
-        verification = { status: "unavailable", checked, detail: errText(err) };
+        verification = { status: "unavailable", checked, detail: tagError(err) };
       }
     }
     return buildResult({
@@ -764,11 +764,11 @@ export async function tagPlayback(ctx: ToolContext, keyword: string, target: str
   try {
     found = await findTag(bridge, key, t);
   } catch (err) {
-    throw new Error(`${target}: the tag could not be read, nothing was sent: ${errText(err)}`);
+    throw new Error(`${target}: the tag could not be read, nothing was sent: ${tagError(err)}`);
   }
   if (!found.tag) throw new Error(`${found.error}; nothing was sent`);
   const all = await readAllRefs(bridge, found.tag.no, t, "Sequence").catch((err: unknown) => {
-    throw new Error(`Tag ${found.tag!.no}: its sequences could not be read, nothing was sent: ${errText(err)}`);
+    throw new Error(`Tag ${found.tag!.no}: its sequences could not be read, nothing was sent: ${tagError(err)}`);
   });
   if (!all) throw new Error(`Tag ${found.tag.no} no longer exists; nothing was sent`);
   const command = `${keyword} Tag ${all.tag.no}${fade !== undefined ? ` Fade ${fade}` : ""}`;
@@ -780,7 +780,7 @@ export async function tagPlayback(ctx: ToolContext, keyword: string, target: str
       const o = (await bridge.request("object", { ref: s.addr ?? objectLabel(s), properties: false }, t)) as Record<string, unknown>;
       sequences.push({ ...presentObject(s), ...playbackState(o) });
     } catch (err) {
-      sequences.push({ ...presentObject(s), notRead: errText(err) });
+      sequences.push({ ...presentObject(s), notRead: tagError(err) });
     }
   }
   const warnings = [
@@ -834,7 +834,7 @@ export const registerTagTools: RegisterTools = (server, ctx) => {
       try {
         return json(await readTagsTool(ctx, args as ReadToolArgs));
       } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text", text: errText(err) }], isError: true };
       }
     },
   );
