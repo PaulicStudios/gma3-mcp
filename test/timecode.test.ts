@@ -2,7 +2,7 @@ import { cueFlow } from "../src/tools/cueflow.js";
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
-import { registerTimecodeTools, parseTime, formatTime, toRaw, displaySeconds, orderEvents, pairProblems, parseTrack, tcSlotOf, matchEvents, durationText, RAW_PER_SECOND, TC_EVENTS_PER_REQUEST } from "../src/tools/timecode.ts";
+import { registerTimecodeTools, compareShow, parseTime, formatTime, toRaw, displaySeconds, orderEvents, pairProblems, parseTrack, tcSlotOf, matchEvents, durationText, RAW_PER_SECOND, TC_EVENTS_PER_REQUEST } from "../src/tools/timecode.ts";
 import { ValidationError } from "../src/validate.ts";
 
 // ---------------------------------------------------------------------------
@@ -81,8 +81,11 @@ class Console {
   offCueTrigger = "";
   ignoreToken = false;
   failCueList = false;
-  /** A Play the console does not take. */
+  /** A Play the console does not take; tracks ("group.track") whose Play cannot be read; time ranges that are off; markers. */
   ignorePlay = false;
+  darkPlay = new Set<string>();
+  rangeOff = new Set<string>();
+  markers = 0;
   /** Fields the read leaves out. */
   omit = new Set<string>();
   /** A delay on the show's playback-status read (ms). */
@@ -129,15 +132,15 @@ class Console {
     const subtracks: unknown[] = [];
     const events: unknown[] = [];
     s.groups.forEach((g, gi) => g.forEach((t, ti) => {
-      tracks.push({ group: gi + 1, track: ti + 1, name: t.target ? `<Sequence ${t.target}>` : `Track ${ti + 1}`, target: t.sound ? { class: "Sound", no: t.sound, addr: `snd.${t.sound}`, name: `Song ${t.sound}` } : t.target && this.seqs.has(t.target) ? { class: "Sequence", no: t.target, addr: `seq.${t.target}`, name: `Sequence ${t.target}` } : null, play: t.play ?? "" });
-      ranges.push({ group: gi + 1, track: ti + 1, range: 1, rawStart: t.rawStart === undefined ? 0 : t.rawStart ?? undefined, offset: t.offset === undefined ? "0.00" : t.offset ?? undefined, ...(t.sound && t.speed === undefined ? {} : { speedFactor: t.speed ?? "1.0000000000" }), ...(t.rangeDuration ? { duration: t.rangeDuration } : {}) });
+      tracks.push({ group: gi + 1, track: ti + 1, name: t.target ? `<Sequence ${t.target}>` : `Track ${ti + 1}`, target: t.sound ? { class: "Sound", no: t.sound, addr: `snd.${t.sound}`, name: `Song ${t.sound}` } : t.target && this.seqs.has(t.target) ? { class: "Sequence", no: t.target, addr: `seq.${t.target}`, name: `Sequence ${t.target}` } : null, ...(this.darkPlay.has(`${gi + 1}.${ti + 1}`) ? {} : { play: t.play ?? "" }) });
+      ranges.push({ group: gi + 1, track: ti + 1, range: 1, play: this.rangeOff.has(`${gi + 1}.${ti + 1}`) ? "No" : "", rawStart: t.rawStart === undefined ? 0 : t.rawStart ?? undefined, offset: t.offset === undefined ? "0.00" : t.offset ?? undefined, ...(t.sound && t.speed === undefined ? {} : { speedFactor: t.speed ?? "1.0000000000" }), ...(t.rangeDuration ? { duration: t.rangeDuration } : {}) });
       if (t.events.length) subtracks.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, class: "CmdSubTrack", count: t.events.length });
       if (!this.dropEvents) t.events.forEach((e, ei) => events.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, index: ei + 1, raw: e.raw, token: e.token, tokenCode: code(e.token), name: e.status === "Off" ? `${e.token}(Release)` : e.token, ...(e.status ? { status: e.status } : {}), cue: e.cue ? { sequence: e.cue.seq, no: e.cue.no * 1000, addr: `cue.${e.cue.seq}.${e.cue.no}` } : null }));
     }));
     const settings: Record<string, unknown> = { Name: s.name, Cursor: s.cursor.toFixed(2), RawDuration: Math.round(this.duration(s) * RAW_PER_SECOND), ...s.settings };
     if (this.omit.has("RawDuration")) delete settings.RawDuration;
     for (const k of this.omit) delete settings[k];
-    return { no: n, settings, ...(this.omit.has("playing") ? {} : { playing: !!s.playing }), groups: s.groups.map((_, i) => ({ group: i + 1, name: s.groupNames?.[i + 1] ?? `TrackGroup ${i + 1}` })), tracks, ranges, subtracks, events, eventCount: events.length, truncated: false };
+    return { no: n, settings, ...(this.omit.has("playing") ? {} : { playing: !!s.playing }), groups: s.groups.map((_, i) => ({ group: i + 1, name: s.groupNames?.[i + 1] ?? `TrackGroup ${i + 1}`, markers: this.markers })), tracks, ranges, subtracks, events, eventCount: events.length, truncated: false };
   }
 
   install(h: Harness): void {
@@ -395,7 +398,7 @@ test("replace_group builds the last group again: its name, switched off tracks a
   await h.callJson("gma3_build_timecode", { timecode: 901, mode: "append", group_name: "FX", tracks: [{ sequence: 909, play: false, events: "0.2 flash for 0.5" }] });
   const main = structuredClone(con.shows.get(901)!.groups[0]);
   con.commands = [];
-  const { result } = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace_group", tracks: [{ sequence: 909, events: "5 flash for 1; 7 1 for 1" }, { sequence: 908, events: "20 2 for 1" }] });
+  const { result } = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace_group", group: 2, tracks: [{ sequence: 909, events: "5 flash for 1; 7 1 for 1" }, { sequence: 908, events: "20 2 for 1" }] });
   assert.equal(result.verification.status, "matched", JSON.stringify(result.verification));
   const s = con.shows.get(901)!;
   assert.deepEqual(con.commands.filter((c) => /^Delete/.test(c)), ["Delete Timecode 901.2 /NoConfirmation"]);
@@ -403,7 +406,7 @@ test("replace_group builds the last group again: its name, switched off tracks a
   assert.equal(s.groups.length, 2);
   assert.equal(s.groupNames![2], "FX");
   assert.deepEqual(s.groups[1].map((t) => t.play), ["No", "No"], "a sequence new in a group that was all off is off too");
-  assert.match(result.warnings.join(), /switched off as the track group was before: Sequence 909, 908/);
+  assert.match(result.warnings.join(), /Sequence 909, 908: switched off, as in the show before/);
   assert.equal(con.duration(s), 30, "the length of the song stays");
   const armed = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace_group", group: 2, group_name: "FX armed", tracks: [{ sequence: 909, play: true, events: "5 flash for 1" }] });
   assert.equal(armed.result.verification.status, "matched", JSON.stringify(armed.result.verification));
@@ -416,9 +419,106 @@ test("replace_group builds the last group again: its name, switched off tracks a
     assert.match(stepError(r.result, "read_timecode"), re);
   }
   con.show(902);
-  assert.match(stepError((await h.callJson("gma3_build_timecode", { timecode: 902, mode: "replace_group", tracks: [SHOW[0]] })).result, "read_timecode"), /no track group; use mode append/);
+  assert.match(stepError((await h.callJson("gma3_build_timecode", { timecode: 902, mode: "replace_group", group: 1, tracks: [SHOW[0]] })).result, "read_timecode"), /no track group; use mode append/);
   assert.match((await h.callJson("gma3_build_timecode", { timecode: 901, mode: "append", group: 2, tracks: [SHOW[0]] })).result.validationErrors.join(), /group goes with mode replace_group/);
   assert.deepEqual([con.commands, con.edits], [[], []]);
+});
+
+const FX = { sequence: 909, events: "5 flash for 1" };
+const effects = async () => {
+  await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: [SHOW[0]] });
+  const r = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "append", tracks: [{ ...FX, play: false }] });
+  assert.equal(r.result.verification.status, "matched");
+  con.commands = [];
+  con.edits = [];
+  return con.shows.get(901)!;
+};
+const build = (args: Record<string, unknown>) => h.callJson("gma3_build_timecode", { timecode: 901, tracks: [FX], ...args });
+
+test("replace_group: the same call again after a failed one cannot hit another group", async () => {
+  const s = await effects();
+  assert.match((await build({ mode: "replace_group" })).result.validationErrors.join(), /needs group/);
+  con.failAddGroup = true;
+  const failed = await build({ mode: "replace_group", group: 2 });
+  assert.equal(failed.isError, true);
+  assert.match(failed.result.warnings.join(), /track group 2 of before is deleted.*not built.*play: false for Sequence 909/);
+  assert.doesNotMatch(failed.result.warnings.join(), /as in the show before/, "nothing was switched off");
+  con.failAddGroup = false;
+  const main = structuredClone(s.groups[0]);
+  const again = await build({ mode: "replace_group", group: 2 });
+  assert.match(stepError(again.result, "read_timecode"), /has no track group 2/);
+  assert.deepEqual(s.groups, [main]);
+});
+
+test("a build that failed halfway is not taken for a group that was switched on", async () => {
+  const s = await effects();
+  con.ignorePlay = true;
+  const failed = await build({ mode: "replace_group", group: 2 });
+  assert.match(failed.result.warnings.join(), /only partly built.*play: false for Sequence 909/);
+  con.ignorePlay = false;
+  for (const mode of ["replace_group", "replace"]) {
+    const again = await build({ mode, ...(mode === "replace" ? {} : { group: 2 }) });
+    assert.match(stepError(again.result, "read_timecode"), /no target or no events.*Give play/, mode);
+  }
+  const told = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace_group", group: 2, tracks: [{ ...FX, play: false }] });
+  assert.equal(told.result.verification.status, "matched", JSON.stringify(told.result.verification));
+  assert.deepEqual(s.groups[1].map((t) => t.play), ["No"]);
+});
+
+test("switched off stays off with replace and append too, also through a time range; an unread state refuses", async () => {
+  let s = await effects();
+  for (const [args, group] of [[{ mode: "append" }, 3], [{ mode: "replace" }, 1]] as const) {
+    const r = await build(args);
+    assert.equal(r.result.verification.status, "matched", JSON.stringify(r.result.verification));
+    assert.match(r.result.warnings.join(), /Sequence 909: switched off, as in the show before/);
+    assert.deepEqual(s.groups[group - 1].map((t) => t.play), ["No"]);
+  }
+  con.shows.clear();
+  s = await effects();
+  s.groups[1][0].play = undefined;
+  con.rangeOff.add("2.1");
+  const read = await h.callJson("gma3_timecodes", { timecode: 901, summary: true });
+  assert.equal(read.result.tracks[1].play, false);
+  const preview = await build({ mode: "replace_group", group: 2, preview: true });
+  assert.deepEqual(preview.result.keptOff, [909]);
+  con.rangeOff.clear();
+  con.darkPlay.add("2.1");
+  const dark = await h.callJson("gma3_timecodes", { timecode: 901, summary: true });
+  assert.equal(dark.result.tracks[1].play, null);
+  assert.match(dark.result.problems.join(), /whether it is switched off could not be read/);
+  for (const args of [{ mode: "replace_group", group: 2 }, { mode: "replace" }, { mode: "append" }]) {
+    assert.match(stepError((await build(args)).result, "read_timecode"), /Sequence 909 is switched off could not be read/);
+  }
+  const blind = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace_group", group: 2, tracks: [{ ...FX, play: false }] });
+  assert.equal(blind.result.verification.status, "mismatched", "off cannot be confirmed");
+});
+
+test("replace names what it does not build again; an earlier group whose Play changes is a mismatch", async () => {
+  const s = await effects();
+  con.markers = 3;
+  s.groups[1][0].offset = "2.00";
+  const r = await build({ mode: "replace_group", group: 2, preview: true });
+  assert.match(r.result.warnings.join(), /not built again: 3 marker\(s\) of track group 2; the time ranges .* of track 1 of group 2/);
+  const before = con.read(901) as any;
+  const after = structuredClone(before);
+  after.tracks[0].play = "No";
+  assert.match(compareShow(after, before, "append", 2, [], []).join(), /track group 1, which existed before, changed/);
+});
+
+test("for: an end meets the next event exactly; an off that ends a later cue is a warning; off tracks do not count for go", async () => {
+  const at = (events: string) => orderEvents(parseTrack("t", { sequence: 909, events }, undefined).events).map((e) => [e.action, e.raw]);
+  for (let a = 1; a < 60; a++) for (let l = 1; l < 20; l++) {
+    const [x, y] = [a / 10, l / 10];
+    const e = at(`${x} flash for ${y}; ${Number((x + y).toFixed(1))} flash for 0.1`);
+    assert.deepEqual([e.map((q) => q[0]).join(), e[1][1]], ["flash_press,flash_release,flash_press,flash_release", e[2][1]], `${x} for ${y}`);
+  }
+  const cut = await h.callJson("gma3_build_timecode", { timecode: 903, mode: "create", preview: true, tracks: [{ sequence: 908, events: "12.5 1 for 5; 14 2" }] });
+  assert.match(cut.result.warnings.join(), /off at 0:00:17.500 .* also ends what starts at 0:00:14.000/);
+
+  const go = await h.callJson("gma3_build_timecode", { timecode: 903, mode: "create", preview: true, detail: true, tracks: [{ sequence: 908, play: false, events: "1 1" }, { sequence: 908, events: "2 2" }] });
+  assert.equal(go.result.plan[1].events[0].action, "goto", "cue 1 is on a track that does not run");
+  const both = await h.callJson("gma3_build_timecode", { timecode: 903, mode: "create", preview: true, detail: true, tracks: [{ sequence: 908, events: "1 1" }, { sequence: 908, events: "2 2" }] });
+  assert.equal(both.result.plan[1].events[0].action, "go");
 });
 
 test("while a build waits for the console the events are not read", async () => {

@@ -36,9 +36,9 @@ export const TASK_TOOLS: ReadonlyArray<{ task: string; tools: readonly string[] 
 /** Tools that watch the console over time on the server side: no Lua loop, no Lua time budget. */
 export const OBSERVING_TOOLS: ReadonlyArray<{ tool: string; what: string }> = [
   { tool: "gma3_observe_tempo", what: "how fast running sequences (chases) advance" },
-  { tool: "gma3_observe_values", what: "programmer or DMX output values over time" },
-  { tool: "gma3_build_chase", what: "one cycle of the chase it built" },
-  { tool: "gma3_run_macro", what: "a macro's running line" },
+  { tool: "gma3_observe_values", what: "programmer or DMX values over time" },
+  { tool: "gma3_build_chase", what: "a cycle of its chase" },
+  { tool: "gma3_run_macro", what: "its running line" },
   { tool: "gma3_timecode_transport", what: "a timecode show's cursor" },
 ];
 
@@ -50,7 +50,7 @@ export const BATCH_TOOLS: ReadonlyArray<{ tool: string; list: string }> = [
   { tool: "gma3_edit_macro_line", list: "edits" },
   { tool: "gma3_assign_to_executor", list: "assignments" },
   { tool: "gma3_configure_executor", list: "executors" },
-  { tool: "gma3_configure_sequence", list: "sequences, with ranges" },
+  { tool: "gma3_configure_sequence", list: "sequences" },
   { tool: "gma3_set_variable", list: "variables" },
   { tool: "gma3_store_cues", list: "sequences" },
   { tool: "gma3_store_tag", list: "tags" },
@@ -61,7 +61,7 @@ export const BATCH_TOOLS: ReadonlyArray<{ tool: string; list: string }> = [
   { tool: "gma3_set_property", list: "refs" },
 ];
 
-const BATCH_NOTE = `Many objects: ${BATCH_TOOLS.map((b) => `${b.tool} (${b.list})`).join(", ")} take a list; never loop in Lua.`;
+const BATCH_NOTE = `Many objects at once: ${BATCH_TOOLS.map((b) => `${b.tool} (${b.list})`).join(", ")} take a list per call; never loop over them in Lua.`;
 
 const OBSERVE_NOTE = `Watching over time: ${OBSERVING_TOOLS.map((o) => `${o.tool} (${o.what})`).join(", ")}. So never write a Lua waiting or polling loop.`;
 

@@ -95,13 +95,22 @@ Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
 | `replace_group` | the same, and a track group | `Delete Timecode N.G /NoConfirmation` for the last group only, then builds it again; the other groups are verified unchanged |
 
 **One group of several.** `replace_group` is for a part of a show that is built again and again, such as effects beside the
-cues of the song. Groups are addressed by position, so only the last one can be replaced (`group`, its number, is a check).
-What it had stays unless the call says otherwise: its name (`group_name`), its sound, and which sequences are switched off.
-A sequence that is new in a group whose tracks were all off comes off too. The result names what came off.
+cues of the song. Groups are addressed by position, so only the last one can be replaced. `group`, its number, is required:
+the same call sent again after a failed one is then refused instead of taking the group before for the last one. The name of
+the group (`group_name`) and its sound stay unless the call says otherwise. What is not built again (markers, time ranges
+with their own start, offset or speed, tracks that control something else) is named in `warnings`.
 
 **Switched off tracks.** `play: false` on a track writes `Play` = `No` to it before it gets its events, so that a track that
 must not fire yet never holds events while it is on. The read-back checks it, and `gma3_timecodes` shows `play: false` on
-such a track. `group_name` names the track group.
+such a track (`null` when it could not be read). Without `play`, what is switched off stays off, in every mode:
+
+- a sequence whose track is off now (itself or its time range) is built switched off, also in a second track by `append`;
+- with `replace` and `replace_group`, a sequence that is new where every track was off is built switched off too;
+- when `Play` could not be read, or a track without target or events shows that an earlier build failed halfway, the build
+  is refused before anything is sent and asks for `play` on the tracks.
+
+`keptOff` and `warnings` name what came off that way, and a build that fails after the old group was deleted names the
+sequences that need `play: false` next time. Go or Goto is chosen without the events of switched off tracks.
 
 **Sound.** `sound: N` adds a track with Sound N after the sequence tracks (`Assign Sound N At Timecode T.G.K`), playing from
 the start of the show; `duration` (a time like `at`) sets the length of the show, which otherwise ends at its last event (a length that was set once stays, also with `sound: false`).
@@ -118,7 +127,8 @@ so a missing one counts as normal speed.
 - `tracks: [{sequence, events, play?}]`. `events` is a list of `{at, action, cue?, for?}`, or text with one event per line
   or `;`: `"<time> <cue or action>[ go|goto][ for <seconds>]"`. Text and objects mean the same and can be mixed in a list:
   `"12.5 3; 20 off; 31 flash for 0.3; 40 4 for 5"`. `for` adds the end: `flash` and `temp` become a press and its release, a
-  cue (or `go`, `on`) gets an `off` that much later. An end is stored before other events at the same time. Each `action` maps to a token:
+  cue (or `go`, `on`) gets an `off` that much later. An end is stored before other events at the same time. An `off` made
+  by `for` ends the sequence, so a later cue that starts before it is named in `warnings`. Each `action` maps to a token:
 
   | `action` | Token |
   | --- | --- |

@@ -177,6 +177,8 @@ export interface EventSpec {
   /** "Sequence S Cue C". */
   cue?: string;
   cueNo?: number;
+  /** The end of an event given with `for`: when that event starts. */
+  since?: number;
   /** Position in the request, which orders events at the same time. */
   order: number;
 }
@@ -236,8 +238,10 @@ export function parseTrack(field: string, raw: unknown, fps: Fps | undefined): T
     const cueNo = o.cue !== undefined && o.cue !== null ? cueNumber(`${f}.cue`, o.cue) : undefined;
     const first: EventSpec = { action, ...(asked === "auto" ? { auto: true } : {}), raw: t.raw, seconds: t.seconds, ...(cueNo !== undefined ? { cue: `Sequence ${sequence} Cue ${cueNo}`, cueNo } : {}), order: i };
     // The end comes before anything else at its time: the next press or cue can start right there.
-    return length ? [first, { action: held ? `${held}_release` : "off", raw: t.raw + length.raw, seconds: t.seconds + length.seconds, order: i - list.length }] : [first];
+    return length ? [first, { action: held ? `${held}_release` : "off", raw: toRaw(t.seconds + length.seconds), seconds: t.seconds + length.seconds, since: t.raw, order: i - list.length }] : [first];
   });
+  // An end meant for the time of the next event (0.6 for 0.3, then 0.9) can come out a unit beside it, and so after it.
+  for (const e of events) if (e.since !== undefined) e.raw = events.find((x) => x.since === undefined && x.raw !== e.raw && Math.abs(x.raw - e.raw) <= 2)?.raw ?? e.raw;
   return { sequence, events, ...(r.play !== undefined ? { play: r.play as boolean } : {}) };
 }
 
@@ -261,6 +265,15 @@ export function pairProblems(events: EventSpec[]): string[] {
     if (open) out.push(`${kind}_press at ${formatTime(open.raw)} is never released`);
   }
   return out;
+}
+
+/** Events that the off of an earlier `for` ends as well: the off is the sequence's, not the cue's. */
+export function cutShort(events: EventSpec[]): string[] {
+  return events.flatMap((end) => {
+    if (end.since === undefined || end.action !== "off") return [];
+    const inside = orderEvents(events).filter((e) => e.raw > end.since! && e.raw < end.raw && ["go", "goto", "on"].includes(e.action));
+    return inside.length ? [`the off at ${formatTime(end.raw)} (for of the event at ${formatTime(end.since!)}) also ends what starts at ${inside.map((e) => formatTime(e.raw)).slice(0, 4).join(", ")}`] : [];
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -295,7 +308,7 @@ export interface TimecodeRead {
   /** Targets, cues or child lists that could not be read (bridge 0.61.0). */
   readErrors?: number;
   tracks: Array<{ group: number; track: number; name?: string; target?: { class?: string; addr?: string; name?: string; no?: number; invalid?: boolean } | null; play?: string; rec?: string }>;
-  ranges: Array<{ group: number; track: number; range: number; rawStart?: number | null; duration?: string; offset?: string; speedFactor?: string }>;
+  ranges: Array<{ group: number; track: number; range: number; rawStart?: number | null; duration?: string; offset?: string; speedFactor?: string; play?: string }>;
   subtracks: Array<{ group: number; track: number; range: number; subtrack: number; class?: string; count?: number }>;
   events: RawEvent[];
   eventCount: number;
@@ -346,8 +359,15 @@ export const shiftedTracks = (r: TimecodeRead): Set<string> =>
   }));
 export const sequenceAddresses = (r: TimecodeRead): Map<number, string> => new Map(r.tracks.flatMap((x) => (x.target?.class === "Sequence" && typeof x.target.no === "number" && x.target.addr ? [[x.target.no, x.target.addr] as const] : [])));
 
-/** A track's Play reads "No" when it is switched off, and nothing otherwise. */
-const isOff = (play: unknown) => /^no$/i.test(String(play ?? "").trim());
+/** Play reads "No" on what is switched off, and "" otherwise. */
+const isOff = (play: unknown) => typeof play === "string" && /^no$/i.test(play.trim());
+/** Whether a track is switched off, itself or through a time range; null when its Play could not be read. */
+export function trackOff(r: TimecodeRead, tr: TimecodeRead["tracks"][number]): boolean | null {
+  if (isOff(tr.play) || r.ranges.some((x) => x.group === tr.group && x.track === tr.track && isOff(x.play))) return true;
+  return typeof tr.play === "string" ? false : null;
+}
+/** The lanes ("group.track") that are switched off: their events do not run. */
+export const offLanes = (r: TimecodeRead): Set<string> => new Set(r.tracks.filter((x) => trackOff(r, x) === true).map((x) => `${x.group}.${x.track}`));
 
 /** The show as a tool presents it: times in seconds and as timecode, actions by name, problems named. */
 export function presentShow(r: TimecodeRead, fps?: Fps) {
@@ -358,6 +378,8 @@ export function presentShow(r: TimecodeRead, fps?: Fps) {
     if (!tr.target) problems.push(`group ${tr.group} track ${tr.track} has no target (none assigned, or it was deleted)${evs.length ? `; its ${evs.length} event(s) do nothing` : ""}`);
     else if (tr.target.invalid) problems.push(`group ${tr.group} track ${tr.track}: its target no longer exists`);
     else if (tr.target.class !== "Sequence" && tr.target.class !== "Sound") problems.push(`group ${tr.group} track ${tr.track}: target ${tr.target.name} is a ${tr.target.class}, which this release does not model`);
+    const off = trackOff(r, tr);
+    if (off === null) problems.push(`group ${tr.group} track ${tr.track}: whether it is switched off could not be read`);
     const events = evs
       .map((e) => {
         const action = actionOf(e.token ?? e.name, e.status);
@@ -379,7 +401,7 @@ export function presentShow(r: TimecodeRead, fps?: Fps) {
         };
       })
       .sort((a, b) => (a.raw ?? 0) - (b.raw ?? 0) || a.subtrack - b.subtrack || a.index - b.index);
-    return { group: tr.group, track: tr.track, name: tr.name, target: tr.target ?? null, sequence: tr.target?.class === "Sequence" ? tr.target.no ?? null : null, ...(isOff(tr.play) ? { play: false } : {}), ranges: r.ranges.filter((x) => x.group === tr.group && x.track === tr.track).length, events };
+    return { group: tr.group, track: tr.track, name: tr.name, target: tr.target ?? null, sequence: tr.target?.class === "Sequence" ? tr.target.no ?? null : null, ...(off === null ? { play: null } : off ? { play: false } : {}), ranges: r.ranges.filter((x) => x.group === tr.group && x.track === tr.track).length, events };
   });
   if (r.truncated) problems.push(`only ${r.events.length} of ${r.eventCount} events were read`);
   const s = r.settings;
@@ -598,6 +620,19 @@ export function soundTracksOf(r: TimecodeRead): { tracks: SoundTrack[]; problems
   return { tracks, problems };
 }
 
+/** What the groups that go hold and the build does not bring back. */
+function notRebuilt(gone: TimecodeRead): string[] {
+  const out: string[] = [];
+  const at = (x: { group: number; track: number }) => `track ${x.track} of group ${x.group}`;
+  for (const g of gone.groups) if (g.markers) out.push(`${g.markers} marker(s) of track group ${g.group}`);
+  const shifted = shiftedTracks(gone);
+  for (const tr of gone.tracks) {
+    if (tr.target && tr.target.class !== "Sequence" && tr.target.class !== "Sound") out.push(`${at(tr)}, which controls ${tr.target.class} ${tr.target.name ?? ""}`.trim());
+    else if (tr.target?.class === "Sequence" && shifted.has(`${tr.group}.${tr.track}`)) out.push(`the time ranges (start, offset, speed) of ${at(tr)}`);
+  }
+  return out.length ? [`not built again: ${out.join("; ")}`] : [];
+}
+
 interface BuildArgs {
   timecode: unknown;
   sound?: unknown;
@@ -622,6 +657,8 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
   if (!mode) v.fail("mode must be create (refuses an existing show), replace (removes its track groups first), append (adds a track group) or replace_group (builds one track group again)");
   const givenGroup = raw.group === undefined ? undefined : v.check(() => finiteNumber("group", raw.group, { integer: true, min: 1, max: 999 }));
   if (raw.group !== undefined && mode !== "replace_group") v.fail("group goes with mode replace_group");
+  // Without it, the same call sent again after a failed one would take the group before for the last one.
+  if (raw.group === undefined && mode === "replace_group") v.fail("replace_group needs group, the number of the track group to build again (gma3_timecodes lists them)");
   const fps = v.check(() => fpsOf("fps", raw.fps));
   const settings = v.check(() => parseSettings(raw.settings)) ?? {};
   const oneLine = (x: unknown): x is string => typeof x === "string" && !!x.trim() && !/["\r\n]/.test(x);
@@ -644,12 +681,37 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
   const preview = raw.preview === true;
   const ordered = tracks.map((tr) => ({ ...tr, events: orderEvents(tr.events) }));
   // The track groups that go, and what is left of the show after that.
-  const goes = (b: TimecodeRead, g: number) => mode === "replace" || (mode === "replace_group" && g === (givenGroup ?? b.groups.length));
+  const goes = (b: TimecodeRead, g: number) => mode === "replace" || (mode === "replace_group" && g === givenGroup);
   const only = (b: TimecodeRead, keep: (g: number) => boolean): TimecodeRead => ({ ...b, groups: b.groups.filter((x) => keep(x.group)), tracks: b.tracks.filter((x) => keep(x.group)), ranges: b.ranges.filter((x) => keep(x.group)), subtracks: b.subtracks.filter((x) => keep(x.group)), events: b.events.filter((x) => keep(x.group)) });
+
+  // The sequences that come off because they are off in the show now.
+  const carried: number[] = [];
+  /**
+   * What is switched off stays off unless the call says play: true: such a track may hold effects that must not fire. A
+   * sequence that is new where every track was off comes off too. Returns why it cannot be known.
+   */
+  const carryPlay = (b: TimecodeRead): string | undefined => {
+    const silent = ordered.filter((tr) => tr.play === undefined);
+    if (!silent.length) return undefined;
+    const had = b.tracks.filter((x) => mode === "append" || goes(b, x.group));
+    if (mode !== "append") {
+      // What a build that failed halfway leaves behind reads as switched on.
+      const undone = had.filter((x) => !x.target || (x.target.class === "Sequence" && !b.events.some((e) => e.group === x.group && e.track === x.track)));
+      if (undone.length) return `track ${undone.map((x) => `${x.track} of group ${x.group}`).join(", ")} of ${ref} has no target or no events, as after a build that failed halfway, so which tracks were switched off is not known. Give play (true or false) on every track`;
+    }
+    const lit = had.filter((x) => x.target?.class === "Sequence").map((x) => ({ no: x.target!.no, off: trackOff(b, x) }));
+    const allOff = mode !== "append" && lit.length > 0 && lit.every((x) => x.off === true);
+    for (const tr of silent) {
+      const was = lit.filter((x) => x.no === tr.sequence);
+      if (was.some((x) => x.off === true) || (!was.length && allOff)) { tr.play = false; carried.push(tr.sequence); }
+      else if ((was.length ? was : mode === "append" ? [] : lit).some((x) => x.off === null)) return `whether the track of Sequence ${tr.sequence} is switched off could not be read; nothing was sent. Give play (true or false) on it`;
+    }
+    return undefined;
+  };
 
   const body = async (): Promise<OperationResult> => {
     let before: TimecodeRead | null = null;
-    const warnings: string[] = [];
+    const warnings: string[] = tracks.flatMap((tr, i) => cutShort(tr.events).map((x) => `tracks[${i}]: ${x}`));
     const missing: string[] = [];
     const sounds: SoundTrack[] = typeof sound === "number" ? [{ sound }] : [];
     const inspect = await runSteps([
@@ -669,23 +731,16 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
             if (refusal) return asRead({ name: "read_timecode", status: "failed", error: refusal });
             // Groups are addressed by their position: only the last one can go without moving another.
             if (mode === "replace_group" && !b.groups.length) return asRead({ name: "read_timecode", status: "failed", error: `${ref} has no track group; use mode append` });
-            if (mode === "replace_group" && givenGroup !== undefined && givenGroup !== b.groups.length) return asRead({ name: "read_timecode", status: "failed", error: givenGroup > b.groups.length ? `${ref} has no track group ${givenGroup} (it has ${b.groups.length})` : `only the last track group of ${ref} (${b.groups.length}) can be replaced, not group ${givenGroup}; use gma3_edit_timecode for events in it` });
+            if (mode === "replace_group" && givenGroup !== b.groups.length) return asRead({ name: "read_timecode", status: "failed", error: givenGroup! > b.groups.length ? `${ref} has no track group ${givenGroup} (it has ${b.groups.length}); mode append builds a new one` : `only the last track group of ${ref} (${b.groups.length}) can be replaced, not group ${givenGroup}; use gma3_edit_timecode for events in it` });
             if (mode === "replace_group") {
               if (b.readErrors) return asRead({ name: "read_timecode", status: "failed", error: `${b.readErrors} target(s), cue(s) or child list(s) of ${ref} could not be read, so what the group holds is not known` });
               // What the old group had stays unless the call says otherwise: its name, and which sequences are switched off.
               const old = b.groups[b.groups.length - 1].name;
               if (groupName === undefined && oneLine(old)) groupName = old;
-              // A sequence that is new in a group whose tracks were all off comes off too: such a group waits to be armed.
-              const had = b.tracks.filter((x) => x.group === b.groups.length && x.target?.class === "Sequence");
-              const allOff = had.length > 0 && had.every((x) => isOff(x.play));
-              const off: number[] = [];
-              for (const tr of ordered) {
-                if (tr.play !== undefined) continue;
-                const was = had.filter((x) => x.target!.no === tr.sequence);
-                if (was.length ? was.some((x) => isOff(x.play)) : allOff) { tr.play = false; off.push(tr.sequence); }
-              }
-              if (off.length) warnings.push(`switched off as the track group was before: Sequence ${off.join(", ")} (play: true builds a track switched on)`);
             }
+            const refusedPlay = carryPlay(b);
+            if (refusedPlay) return asRead({ name: "read_timecode", status: "failed", error: refusedPlay });
+            if (mode !== "append") warnings.push(...notRebuilt(only(b, (g) => goes(b, g))));
             if ((mode === "replace" || mode === "replace_group") && sound === undefined) {
               // Unreadable targets could be sounds: they would be deleted with their group and not come back.
               if (b.readErrors) return asRead({ name: "read_timecode", status: "failed", error: `${b.readErrors} target(s) or child list(s) of ${ref} could not be read, so a sound track cannot be ruled out; replace would remove it. Give sound (its number, or false for none)` });
@@ -722,8 +777,20 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
       const stays = old ? flowSlots(old) : [];
       const first = (old?.groups.length ?? 0) + 1;
       const made = ordered.flatMap((tr, i) => tr.events.map((e): FlowSlot => ({ raw: e.raw, lane: `${first}.${i + 1}`, sequence: tr.sequence, action: e.auto ? "auto" : e.action, cue: e.cueNo ?? null, own: true, changed: true, ...(e.auto ? { put: (a: "go" | "goto") => void (e.action = a) } : {}) })));
-      const flow = await decideFlow(bridge, { slots: [...stays, ...made], before: stays, shifted: old ? shiftedTracks(old) : new Set(), addresses: old ? sequenceAddresses(old) : new Map() }, t);
-      warnings.push(...flow.warnings, ...flow.undecided.map((x) => `${x}: auto became goto`));
+      // Switched off tracks do not run: the others are judged without them, and they themselves as if switched on.
+      const off = new Set([...(old ? offLanes(old) : []), ...ordered.flatMap((tr, i) => (tr.play === false ? [`${first}.${i + 1}`] : []))]);
+      const judge = async (slots: FlowSlot[], was: FlowSlot[]) => {
+        const flow = await decideFlow(bridge, { slots, before: was, shifted: old ? shiftedTracks(old) : new Set(), addresses: old ? sequenceAddresses(old) : new Map() }, t);
+        warnings.push(...[...flow.warnings, ...flow.undecided.map((x) => `${x}: auto became goto`)].filter((x) => !warnings.includes(x)));
+      };
+      const runs = (x: FlowSlot) => !off.has(x.lane);
+      if (made.some(runs)) await judge([...stays, ...made].filter(runs), stays.filter(runs));
+      if (!made.every(runs)) {
+        const actions = new Map(ordered.flatMap((tr, i) => tr.events.map((e, k) => [`${i}.${k}`, e] as const)));
+        let at = 0;
+        const now = ordered.flatMap((tr, i) => tr.events.map((_, k) => { const x = made[at++]; return runs(x) ? { ...x, action: actions.get(`${i}.${k}`)!.action, own: false, changed: false, put: undefined } : x; }));
+        await judge([...stays, ...now], stays);
+      }
     }
     const plan = ordered.map((tr, i) => ({ track: i + 1, sequence: tr.sequence, ...(tr.play === false ? { play: false } : {}), events: tr.events.map((e) => ({ at: formatTime(e.raw, fps), seconds: fromRaw(e.raw), action: e.action, ...(e.cueNo !== undefined ? { cue: e.cueNo } : {}) })) }));
     const shared = sameTimeAcrossTracks(ordered);
@@ -744,14 +811,19 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
     const oldRaw = typeof b?.settings.RawDuration === "number" ? b.settings.RawDuration : 0;
     const oldLast = Math.max(0, ...(b?.events ?? []).map((e) => e.raw ?? 0));
     const ownLength = replaces && fromRaw(oldRaw) - fromRaw(oldLast) > 0.01;
-    const keepLength = !duration && ownLength && sound !== false && oldRaw > lastRaw;
+    const hadSound = !!b?.tracks.some((tr) => goes(b, tr.group) && tr.target?.class === "Sound");
+    const muted = sound === false && (mode === "replace" || hadSound);
+    const keepLength = !duration && ownLength && !muted && oldRaw > lastRaw;
     const wantDuration = duration?.raw ?? (keepLength ? oldRaw : undefined);
     if (wantDuration !== undefined) extra.duration = { seconds: fromRaw(wantDuration), time: formatTime(wantDuration, fps), ...(keepLength ? { kept: true } : {}) };
-    if (!duration && ownLength && sound === false) warnings.push(`the show was ${formatTime(oldRaw, fps)} long; the console keeps a length that was set, so it stays that long without its sound: give duration for another length`);
+    if (!duration && ownLength && muted) warnings.push(`the show was ${formatTime(oldRaw, fps)} long; the console keeps a length that was set, so it stays that long without its sound: give duration for another length`);
     if (replaces && !duration && typeof b?.settings.RawDuration !== "number") warnings.push(`the length of ${ref} could not be read; a length that was set stays, otherwise the show ends at its last event`);
     if (duration && duration.raw < lastRaw) warnings.push(`the duration ${formatTime(duration.raw, fps)} is before the last event at ${formatTime(lastRaw, fps)}`);
     if (typeof sound === "number" && wantDuration === undefined) warnings.push("no duration given: the show may end at its last event, before the sound does; give duration (the length of the song)");
-    if (replaces && sound === false && b!.tracks.some((tr) => goes(b!, tr.group) && tr.target?.class === "Sound")) warnings.push("the sound track the show had is removed (sound: false)");
+    if (replaces && sound === false && hadSound) warnings.push("the sound track the show had is removed (sound: false)");
+    if (carried.length) extra.keptOff = carried;
+    const keptOff = `Sequence ${carried.join(", ")}: switched off, as in the show before (play: true builds a track switched on)`;
+    if (preview && carried.length) warnings.push(keptOff);
     if (preview) return buildResult({ operation: op, target, steps: inspect.steps, warnings, summary: `Preview only; nothing was sent. ${mode} ${ref}: track group ${group} with ${ordered.length} track(s)${sounds.length ? ` and ${sounds.length} sound track(s)` : ""}; the show is never played or recorded.`, extra: { ...extra, preview: true } });
 
     const steps: StepResult[] = [...inspect.steps];
@@ -778,9 +850,11 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
         ok = push(r && r.ranges.some((rg) => rg.group === group && rg.track === i) ? asRead({ name: `wait_track_${i}`, status: "succeeded" }) : asRead({ name: `wait_track_${i}`, status: "failed", error: `track ${i} did not appear with its time range` }));
       }
     }
-    for (const [i, tr] of ordered.entries()) if (ok) ok = push(await edit(bridge, { timecode: n, action: "set_target", group, track: i + 1, target: `Sequence ${tr.sequence}` }, t, `target_${i + 1}`));
-    // Before the events: a track that is to stay off never holds events while it is on.
-    for (const [i, tr] of ordered.entries()) if (ok && tr.play === false) ok = push(await setStep(ctx, `play_off_${i + 1}`, `${ref}.${group}.${i + 1}`, "Play", "No"));
+    // Off before the events: a track that is to stay off never holds events while it is on.
+    for (const [i, tr] of ordered.entries()) {
+      if (ok) ok = push(await edit(bridge, { timecode: n, action: "set_target", group, track: i + 1, target: `Sequence ${tr.sequence}` }, t, `target_${i + 1}`));
+      if (ok && tr.play === false) ok = push(await setStep(ctx, `play_off_${i + 1}`, `${ref}.${group}.${i + 1}`, "Play", "No"));
+    }
     // The bridge's set_target takes sequences only; Assign does it for a sound (tracks count from 1, the marker track aside).
     for (const [i, x] of sounds.entries()) if (ok) ok = push(await commandStep(bridge, `sound_${ordered.length + i + 1}`, `Assign Sound ${x.sound} At ${ref}.${group}.${ordered.length + i + 1}`, t));
     const progress = progressSteps(ordered.length);
@@ -812,6 +886,13 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
     const removals = steps.filter((s) => s.name.startsWith("remove_group_") && (s.status === "succeeded" || s.status === "unknown"));
     const may = removals.length > 0 && removals.every((s) => s.status === "unknown") ? "may be gone" : "are NOT back";
     const lost = removals.length ? sounds.filter((x, i) => x.kept && !steps.some((s) => s.name === `sound_${ordered.length + i + 1}` && s.status === "succeeded")) : [];
+    if (ok && carried.length) warnings.push(keptOff);
+    if (!ok && (removals.length || steps.some((s) => s.name === "add_group" && s.status !== "failed"))) {
+      const off = ordered.filter((tr) => tr.play === false).map((tr) => tr.sequence);
+      const part = steps.some((s) => s.name === "add_group" && s.status !== "failed");
+      if (removals.length) warnings.push(`${removals.length === 1 ? "track group" : "the track groups"} ${removals.map((s) => s.name.replace("remove_group_", "")).reverse().join(", ")} of before ${removals.every((s) => s.status === "unknown") ? "may be" : removals.length === 1 ? "is" : "are"} deleted`);
+      warnings.push(`${part ? `track group ${group} is only partly built` : `track group ${group} is not built`}: read the show (gma3_timecodes) before the next build${removals.length ? "; where the group is missing, use mode append" : ""}${off.length ? `. Give play: false for Sequence ${off.join(", ")} then: it was to be switched off, and the show may no longer say so` : ""}`);
+    }
     if (lost.length) {
       warnings.push(`the sound track(s) the show had ${may}: ${lost.map((x) => `Sound ${x.sound}`).join(", ")} (length ${formatTime(oldRaw, fps)}); build again with sound and duration`);
       extra.sounds = (extra.sounds as Array<Record<string, unknown>>).map((x, i) => (lost.includes(sounds[i]) ? { track: x.track, sound: x.sound, lost: true } : x));
@@ -887,7 +968,9 @@ export function compareShow(after: TimecodeRead, before: TimecodeRead | null, mo
     const tr = built.find((x) => x.track === i + 1);
     if (!tr) return;
     if (tr.target?.class !== "Sequence" || tr.target.no !== want.sequence) out.push(`track ${i + 1} targets ${tr.target ? `${tr.target.class} ${tr.target.no}` : "nothing"}, not Sequence ${want.sequence}`);
-    if (want.play === false && !isOff(tr.play)) out.push(`track ${i + 1} (Sequence ${want.sequence}) is switched ON, it should be off`);
+    const off = trackOff(after, tr);
+    if (want.play === false && off !== true) out.push(`track ${i + 1} (Sequence ${want.sequence}) ${off === null ? "should be switched off, which could not be read" : "is switched ON, it should be off"}`);
+    if (want.play === true && off !== false) out.push(`track ${i + 1} (Sequence ${want.sequence}) ${off === null ? "should be switched on, which could not be read" : "is switched off, it should be on"}`);
     const got = after.events.filter((e) => e.group === group && e.track === i + 1).sort((a, b) => a.subtrack - b.subtrack || a.index - b.index);
     if (got.length !== want.events.length) out.push(`track ${i + 1} has ${got.length} event(s), ${want.events.length} expected`);
     want.events.forEach((w, k) => {
@@ -901,7 +984,7 @@ export function compareShow(after: TimecodeRead, before: TimecodeRead | null, mo
     });
   });
   if ((mode === "append" || mode === "replace_group") && before) {
-    const sig = (r: TimecodeRead, g: number) => JSON.stringify({ t: r.tracks.filter((x) => x.group === g).map((x) => [x.track, x.target?.addr ?? null]), e: r.events.filter((x) => x.group === g).map((x) => [x.track, x.range, x.subtrack, x.index, x.raw, x.token, x.status ?? null, x.cue?.addr ?? null]) });
+    const sig = (r: TimecodeRead, g: number) => JSON.stringify({ t: r.tracks.filter((x) => x.group === g).map((x) => [x.track, x.target?.addr ?? null, trackOff(r, x)]), n: r.groups.find((x) => x.group === g)?.name ?? null, e: r.events.filter((x) => x.group === g).map((x) => [x.track, x.range, x.subtrack, x.index, x.raw, x.token, x.status ?? null, x.cue?.addr ?? null]) });
     for (const g of before.groups) if (g.group < group && sig(after, g.group) !== sig(before, g.group)) out.push(`track group ${g.group}, which existed before, changed`);
   }
   return out;
@@ -1223,7 +1306,7 @@ export const registerTimecodeTools: RegisterTools = (server, ctx) => {
       inputSchema: {
         timecode: z.number(),
         mode: z.enum(["create", "replace", "append", "replace_group"]),
-        group: z.number().optional().describe("With replace_group: the track group's number; must be the last one (the default)."),
+        group: z.number().optional().describe("With replace_group: the track group's number; required, and must be the last one."),
         name: z.string().optional(),
         group_name: z.string().optional().describe("Name of the built track group."),
         fps: z.number().optional(),

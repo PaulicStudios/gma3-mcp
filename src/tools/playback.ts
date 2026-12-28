@@ -971,6 +971,21 @@ export const registerPlaybackTools: RegisterTools = (server, ctx) => {
     },
   );
 
+  const settings = {
+    key_press: fnSchema("key_press"),
+    key_unpress: fnSchema("key_unpress"),
+    ma_key_press: fnSchema("ma_key_press"),
+    ma_key_unpress: fnSchema("ma_key_unpress"),
+    fader: fnSchema("fader"),
+    encoder: fnSchema("encoder"),
+    encoder_left: fnSchema("encoder_left"),
+    encoder_right: fnSchema("encoder_right"),
+    fix: z.boolean().optional().describe("Fix the executor on every page (Fix)."),
+    lock: z.boolean().optional().describe("Final state of the executor's own Lock; lock: false on a locked executor removes the lock (explicit unlock)."),
+    unlock: z.boolean().optional().describe("Allow unlocking a locked executor and/or page for this call; the locks are restored afterwards (default false: refuse)."),
+    preview: z.boolean().optional().describe("Only read and report the planned changes (default false)."),
+    verify: z.boolean().optional().describe("Read the changed properties back and compare (default true)."),
+  };
   server.registerTool(
     "gma3_configure_executor",
     {
@@ -983,20 +998,9 @@ export const registerPlaybackTools: RegisterTools = (server, ctx) => {
       inputSchema: {
         page: z.number().optional().describe("Executor page number (1-9999); the page must exist. With executors: a default for every item."),
         executor: z.number().optional().describe(`${EXECUTOR_DESC} Not with executors.`),
-        executors: z.array(z.object({ page: z.number().optional(), executor: z.number() }).passthrough()).optional().describe("Batch form: several executors, each {page?, executor, and any of the settings below}; settings given for the whole call are defaults for every item."),
-        key_press: fnSchema("key_press"),
-        key_unpress: fnSchema("key_unpress"),
-        ma_key_press: fnSchema("ma_key_press"),
-        ma_key_unpress: fnSchema("ma_key_unpress"),
-        fader: fnSchema("fader"),
-        encoder: fnSchema("encoder"),
-        encoder_left: fnSchema("encoder_left"),
-        encoder_right: fnSchema("encoder_right"),
-        fix: z.boolean().optional().describe("Fix the executor on every page (Fix)."),
-        lock: z.boolean().optional().describe("Final state of the executor's own Lock; lock: false on a locked executor removes the lock (explicit unlock)."),
-        unlock: z.boolean().optional().describe("Allow unlocking a locked executor and/or page for this call; the locks are restored afterwards (default false: refuse)."),
-        preview: z.boolean().optional().describe("Only read and report the planned changes (default false)."),
-        verify: z.boolean().optional().describe("Read the changed properties back and compare (default true)."),
+        executors: z.array(z.object({ page: z.number().optional(), executor: z.number(), ...settings }).strict()).optional().describe("Batch form: several executors, each {page?, executor, and any of the settings below}; settings given for the whole call are defaults for every item."),
+        ...settings,
+        ...batchOptionShape,
       },
     },
     async (args) =>
@@ -1009,11 +1013,7 @@ export const registerPlaybackTools: RegisterTools = (server, ctx) => {
               identityKeys: ["executor"],
               label: (it) => `Page ${String(it.page)}.${String(it.executor)}`,
               key: (it) => `Page ${String(it.page)}.${String(it.executor)}`,
-              check: (items) => [
-                ...duplicates(items.map((it) => `Page ${String(it.page)}.${String(it.executor)}`)).map((x) => `${x} is listed more than once in executors`),
-                // The items are open objects: a misspelt setting must not pass as nothing.
-                ...items.flatMap((it, i) => Object.keys(it).filter((k) => !["page", "executor", ...FUNCTION_KEYS, "fix", "lock", "unlock", "preview", "verify"].includes(k)).map((k) => `executors[${i}].${k} is not a setting of an executor`)),
-              ],
+              check: (items) => duplicates(items.map((it) => `Page ${String(it.page)}.${String(it.executor)}`)).map((x) => `${x} is listed more than once in executors`),
               run: (it, c) => configureExecutor(c, it as unknown as ConfigureExecutorArgs),
             })
           : configureExecutor(ctx, args as ConfigureExecutorArgs),

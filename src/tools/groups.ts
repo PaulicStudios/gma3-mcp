@@ -513,12 +513,13 @@ async function buildSelection(bridge: Gma3Bridge, items: GridItem[], t: number):
   const commands = items.flatMap((it) => [`Grid ${it.x}/${it.y}/${it.z}`, `Fixture ${it.fixture}`]);
   let sent = 0;
   let bad: StepResult | undefined;
-  await sendMany(bridge, commands.map((command) => ({ op: "cmd" as const, args: { command } })), async (i, reply) => {
+  const sentMany = await sendMany(bridge, commands.map((command) => ({ op: "cmd" as const, args: { command } })), async (i, reply) => {
     const s = await commandStep(answeredBy(bridge, reply), "build_selection", commands[i], t);
     if (s.status === "succeeded") sent++;
     else bad ??= { ...s, name: "build_selection", detail: { commandsSent: sent, commandsPlanned: commands.length, failedCommand: commands[i] }, error: `${commands[i]}: ${s.error}` };
     return s.status === "succeeded";
   }, { timeoutMs: t });
+  if (bad && sentMany.lost) return { ...bad, detail: { commandsSent: sent, commandsPlanned: commands.length, mayHaveRun: sentMany.lost.to - sentMany.lost.from + 1 }, error: `${bad.error}; it was sent together with the ${sentMany.lost.to - sentMany.lost.from} command(s) after it, and which of them ran is not known` };
   if (bad) return bad;
   return { name: "build_selection", status: "succeeded", op: "cmd", detail: { commandsSent: sent, items: items.length } };
 }

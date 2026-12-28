@@ -203,13 +203,14 @@ test("configure_executor executors: one call for many; defaults, a misspelt sett
   assert.deepEqual(sets(), ["Page 1.201 KeyPress=Toggle", "Page 1.202 KeyPress=Flash", "Page 2.305 KeyPress=Toggle"]);
   h.fake.requests.length = 0;
   for (const [args, re] of [
-    [{ page: 1, executors: [{ executor: 201, key: "Flash" }] }, /executors\[0\]\.key is not a setting/],
+    [{ page: 1, executors: [{ executor: 201, key: "Flash" }] }, /unrecognized.*key/i],
     [{ page: 1, key_press: "Go+", executors: [{ executor: 201 }, { executor: 201 }] }, /listed more than once/],
     [{ page: 1, executor: 201, executors: [{ executor: 202 }] }, /give executor in each item/],
+    [{ page: 1, executors: [{ executor: 201, key_press: "Flash", preview: "true" }] }, /preview/],
   ] as const) {
     const bad = await h.callJson("gma3_configure_executor", args);
     assert.equal(bad.isError, true);
-    assert.match(bad.result.validationErrors.join(), re);
+    assert.match(JSON.stringify(bad.result), re);
   }
   assert.equal(h.fake.requests.length, 0);
 });

@@ -305,7 +305,7 @@ export async function assignAndConfigure(ctx: ToolContext, raw: AssignArgs & Par
       outcome,
       verification,
       steps: [...a.steps, ...c.steps.map((s) => ({ ...s, name: `functions_${s.name}` }))],
-      summary: set ? `${a.summary} ${Object.entries(functions).map(([k, x]) => `${k} ${x}`).join(", ")}${c.noop ? " already set" : " set"}.` : `${a.summary} The functions were NOT set: ${c.summary}`,
+      summary: set ? `${c.noop ? a.summary : String(a.summary).replace(/;? *no command was sent\.?/i, ".")} ${Object.entries(functions).map(([k, x]) => `${k} ${x}`).join(", ")}${c.noop ? " already set" : " set"}.` : `${a.summary} The functions were NOT set: ${c.summary}`,
       ...(a.warnings?.length || c.warnings?.length ? { warnings: [...(a.warnings ?? []), ...(c.warnings ?? [])] } : {}),
       functions,
     } as OperationResult;

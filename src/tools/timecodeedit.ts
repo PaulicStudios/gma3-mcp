@@ -26,6 +26,7 @@ import {
   edit,
   formatTime,
   flowSlots,
+  offLanes,
   fpsOf,
   fromRaw,
   pairProblems,
@@ -358,7 +359,10 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     });
     // At the same time: storage order, new events last.
     slots.push(...added.map((a): FlowSlot => ({ raw: a.raw, lane: `${a.group}.${a.track}`, sequence: a.sequence, action: a.action, cue: a.cue ?? null, own: true, changed: true, ...(a.action === "auto" ? { put: (x: "go" | "goto") => void (a.action = x) } : {}) })));
-    const flow = await decideFlow(bridge, { slots, before: flowBefore, shifted: shiftedTracks(b), addresses: sequenceAddresses(b), coming: around.coming, leaving: around.leaving }, t);
+    // The events of a switched off track do not run, so they do not count for the others.
+    const touched = new Set([...slots.filter((x) => x.changed), ...flowBefore.filter((x) => planned.has(x.was as RawEvent))].map((x) => x.lane));
+    const quiet = new Set([...offLanes(b)].filter((x) => !touched.has(x)));
+    const flow = await decideFlow(bridge, { slots: slots.filter((x) => !quiet.has(x.lane)), before: flowBefore.filter((x) => !quiet.has(x.lane)), shifted: shiftedTracks(b), addresses: sequenceAddresses(b), coming: around.coming, leaving: around.leaving }, t);
     if (flow.undecided.length) return refuse("check_cues", `${flow.undecided.join("; ")}, so go or goto cannot be chosen; give the action`);
     warnings.push(...flow.warnings);
     if (b.settings.AssertPrevEvents === "No" && ([...planned.values()].some((p) => p.newAction === "go") || added.some((a) => a.action === "go" && a.cue !== undefined))) warnings.push(ASSERT_WARNING);
