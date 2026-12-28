@@ -570,7 +570,7 @@ The bridge answers once per console frame. When everything it answered in a fram
 too), it waits up to 3 ms for the next line and answers it in the same frame, for at most 12 ms per frame. A request that
 is not a read ends the frame, because the console applies some changes one frame later. So does a held key or control.
 
-`executor.references {resume?, budgetMs?}` (0.64.0, read-only): every executor with an object on every page of the current data pool,
+`executor.references {ref?, resume?, budgetMs?}` (0.64.0, read-only): every executor with an object on every page of `ref` (default `DataPool.Pages`),
 `{refs: [[page, executor, object address]], problems, pages, total, next?}`; with `next`, ask again with `resume: next`.
 
 `children` and `objects` take `slim: true` (0.64.0): items with `name`, `class`, `index` and the asked `fields` only.

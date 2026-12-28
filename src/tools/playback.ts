@@ -285,7 +285,7 @@ export async function findReferencesWhere(bridge: Gma3Bridge, match: (addr: stri
     let resume: number | undefined;
     do {
       out.requests++;
-      const r = (await bridge.request("executor.references", resume === undefined ? {} : { resume }, timeoutMs)) as { refs?: Array<[number, number, string]>; problems?: string[]; pages?: number; next?: number };
+      const r = (await bridge.request("executor.references", { ref: "DataPool.Pages", ...(resume === undefined ? {} : { resume }) }, timeoutMs)) as { refs?: Array<[number, number, string]>; problems?: string[]; pages?: number; next?: number };
       if (!Array.isArray(r?.refs)) throw new Error("unknown op");
       out.pagesScanned += r.pages ?? 0;
       if (strict) problems.push(...(r.problems ?? []));

@@ -1172,16 +1172,16 @@ test("edits in a row: the second one starts from what the first one left, and re
   assert.equal(first[0], "events");
   assert.equal(first.at(-1), "touched");
   assert.match(a.result.verification.checked, /the number of events on every track/);
-  const b = await edit1([{ op: "remove", cue: 3 }, { op: "add", at: 3.5, action: "goto", cue: 3 }]);
+  const b = await edit1([{ op: "remove", at: 3 }, { op: "add", at: 3.5, action: "goto", cue: 3 }]);
   assert.equal(b.result.verification.status, "matched", b.text);
   assert.ok(!reads().includes("events"), "no full read");
-  const c = await edit1([{ op: "move", cue: 3, to: 3.25 }]);
+  const c = await edit1([{ op: "move", at: 3.5, to: 3.25 }]);
   assert.equal(c.result.verification.status, "matched", c.text);
   assert.ok(!reads().includes("events"));
   assert.ok(eventsOf().includes("Goto 3@3.25"), eventsOf().join());
   // Any other change through the server: read again.
   await h.ctx.mutations.run(async () => {});
-  await edit1([{ op: "move", cue: 3, to: 3.5 }]);
+  await edit1([{ op: "move", at: 3.25, to: 3.5 }]);
   assert.equal(reads()[0], "events");
 });
 
@@ -1245,4 +1245,34 @@ test("append: the new group is read, the earlier ones are counted; an event lost
   assert.match((await add(30)).text, /has 3 event\(s\), 2 expected/);
   after(() => { s.groups.at(-1)![0].events[1].raw += 5; });
   assert.equal((await add(40)).result.verification.status, "mismatched");
+});
+
+test("edits in a row: what is chosen by cue, range or auto is chosen on a full read, so a change by hand counts", async () => {
+  await song();
+  const evs = con.shows.get(901)!.groups[0][0].events;
+  await edit1([{ op: "move", at: 2, to: 2.5 }]);
+  evs[2].cue = { seq: 908, no: 2 };
+  const two = await edit1([{ op: "move", cue: 2, to: 2.6 }]);
+  assert.match(two.text, /2 events match/);
+  await edit1([{ op: "move", at: 2.5, to: 2.6 }]);
+  evs[2].raw = toRaw(2.7);
+  const range = await edit1([{ op: "remove", from: 2.5, until: 2.8 }]);
+  assert.equal(range.result.edits[0].events, 2, range.text);
+  await edit1([{ op: "move", at: 1, to: 1.1 }]);
+  reads();
+  await edit1([{ op: "add", at: 2, cue: 2 }], { preview: true });
+  assert.equal(reads()[0], "events", "go or goto is to be chosen");
+});
+
+test("a preview while another change runs reads everything", async () => {
+  await song();
+  await edit1([{ op: "move", at: 2, to: 2.5 }]);
+  let free!: () => void;
+  const running = h.ctx.mutations.run(() => new Promise<void>((r) => (free = r)), { counted: false });
+  await new Promise((r) => setTimeout(r, 5));
+  reads();
+  await edit1([{ op: "move", at: 2.5, to: 2.6 }], { preview: true });
+  assert.equal(reads()[0], "events");
+  free();
+  await running;
 });

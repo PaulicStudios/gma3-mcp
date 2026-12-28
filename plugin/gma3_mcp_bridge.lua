@@ -8196,11 +8196,11 @@ local function slimRow(fixtureKey, attr, ch, refInfo)
   return setmetatable(toJsonSafe(row), { __jsonsafe = true })
 end
 
--- executor.references (0.64.0, read-only): every executor with an object, on every page of the current data pool, as
+-- executor.references (0.64.0, read-only): every executor with an object, on every page of `ref` (default: DataPool.Pages, the current data pool), as
 -- { page, executor, address of the object }. One request instead of one per page with a summary of every executor.
 -- It stops after budgetMs and goes on at page index `resume`; what could not be read is in `problems`.
 ops["executor.references"] = function(args)
-  local pool = resolve("DataPool.Pages")
+  local pool = resolve(args.ref or "DataPool.Pages")
   local budget = math.max(1, math.min(tonumber(args.budgetMs) or 50, 1000)) / 1000
   local started = now()
   local function kidsOf(h, what, problems)
@@ -8219,9 +8219,11 @@ ops["executor.references"] = function(args)
     if not no then out.problems[#out.problems + 1] = "page " .. i .. " has no readable number"
     else
       for _, x in ipairs(kidsOf(pg, "the executors of page " .. string.format("%d", no), out.problems)) do
+        local okX, good = pcall(IsObjectValid, x)
         local ok, obj = pcall(x.Get, x, "Object")
         local why
-        if not ok then why = "its Object could not be read (" .. tostring(obj) .. ")"
+        if okX and good == false then why = "it could not be read (invalid handle)"
+        elseif not ok then why = "its Object could not be read (" .. tostring(obj) .. ")"
         elseif isHandle(obj) then
           local okV, valid = pcall(IsObjectValid, obj)
           if not (okV and valid == false) then

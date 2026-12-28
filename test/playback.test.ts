@@ -751,6 +751,13 @@ test("findReferencesWhere: one request with bridge 0.64.0, resumed; a problem ma
   const strict = await findReferencesWhere(h.bridge, () => true, 500, { failClosed: true });
   assert.equal(strict.complete, false);
   assert.match(strict.error!, /page 5/);
+  // In another data pool the scan is about the pages of that pool.
+  const { scopedBridge } = await import("../src/tools/datapool.ts");
+  const kids = h.fake.handlerFor("children")!;
+  h.fake.on("children", (a, req) => (a.ref === "DataPool 2" ? { total: 1, items: [{ name: "Pages", addr: "14.14.2.13" }] } : kids(a, req)));
+  h.fake.on("executor.references", (a) => ({ refs: a.ref === "14.14.2.13" ? [[1, 201, "a.1"]] : [], problems: [], pages: 1, total: 1 }));
+  assert.deepEqual((await findReferencesWhere(scopedBridge(h.bridge, 2), () => true, 500, { failClosed: true })).executors.map((x) => x.executor), [201]);
+  assert.deepEqual((await findReferencesWhere(h.bridge, () => true, 500)).executors, []);
   h.fake.on("executor.references", () => { throw new Error("gone"); });
   assert.deepEqual([(await findReferencesWhere(h.bridge, () => true, 500)).complete], [false]);
 });

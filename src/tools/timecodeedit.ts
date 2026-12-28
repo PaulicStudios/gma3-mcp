@@ -245,31 +245,37 @@ function compareTouched(after: TimecodeRead, before: TimecodeRead, expected: Map
 }
 
 /**
- * The show as the last edit left it, for the next edit in a row. Used only when the show's tracks, targets, time ranges,
+ * The show as the last edit left it, for the next edit in a row. Used only for edits that name each event by its time and
+ * leave nothing to choose (namesExactly): a cue, a time range or action auto depends on every event as it is now. And only when the show's tracks, targets, time ranges,
  * settings and number of events per track still read the same; and each event an edit touches is compared with the console
- * right before it is written, a difference makes the edit start over with a full read. Forgotten after KEEP_MS and by
+ * right before it is written, a difference makes the edit start over with a full read. Forgotten KEEP_MS after the last full read and by
  * every other change this server sends (MutationLock.changes).
  */
 const KEEP_MS = 120_000;
 let kept: { bridge: Gma3Bridge; lock: MutationLock; changes: number; n: number; read: TimecodeRead; at: number } | undefined;
 const outline = (r: TimecodeRead) => JSON.stringify([Object.entries(r.settings).filter(([k]) => !["Cursor"].includes(k)).sort(([x], [y]) => (x < y ? -1 : 1)), r.groups, r.tracks, r.ranges, r.subtracks, r.eventCount]);
 
-async function readForEdit({ bridge, mutations: lock }: ToolContext, n: number, t: number, fresh: boolean): Promise<{ read: TimecodeRead | null; known: boolean }> {
+/** Whether an edit says which event it means, and what becomes of it, without a look at the other events. */
+const namesExactly = (e: Edit | undefined): boolean =>
+  !!e && (e.op === "add" ? e.action !== undefined && e.action !== "auto" : e.at !== undefined && e.from === undefined && e.until === undefined && e.nth === undefined && e.newAction !== "auto");
+
+async function readForEdit({ bridge, mutations: lock }: ToolContext, n: number, t: number, fresh: boolean): Promise<{ read: TimecodeRead | null; known: boolean; readAt: number }> {
   const k = kept;
   if (!fresh && k && k.bridge === bridge && k.lock === lock && k.changes === lock.changes && k.n === n && Date.now() - k.at < KEEP_MS) {
     const now = await readTimecode(bridge, n, t, "structure");
-    if (now && !now.readErrors && outline(now) === outline(k.read)) return { read: { ...now, events: k.read.events, truncated: false }, known: true };
+    if (now && !now.readErrors && outline(now) === outline(k.read)) return { read: { ...now, events: k.read.events, truncated: false }, known: true, readAt: k.at };
   }
   kept = undefined;
-  return { read: await readTimecode(bridge, n, t, "events"), known: false };
+  const readAt = Date.now();
+  return { read: await readTimecode(bridge, n, t, "events"), known: false, readAt };
 }
 
 /** The whole show after a verified edit: the plan, with what was read back in its place. */
-function keepRead({ bridge, mutations: lock }: ToolContext, n: number, after: TimecodeRead, expected: Map<string, RawEvent[]>): void {
+function keepRead({ bridge, mutations: lock }: ToolContext, n: number, since: number, after: TimecodeRead, expected: Map<string, RawEvent[]>): void {
   const got = new Map(after.events.map((e) => [`${placeOf(e)}:${e.index}`, e]));
   const events = [...expected].flatMap(([k, xs]) => xs.map((x, i) => got.get(`${k}:${i + 1}`) ?? { ...x, index: i + 1 }));
   const { only: _only, ...rest } = after;
-  kept = { bridge, lock, changes: lock.changes, n, at: Date.now(), read: { ...rest, events } };
+  kept = { bridge, lock, changes: lock.changes, n, at: since, read: { ...rest, events } };
 }
 
 const describe = (e: RawEvent, fps?: Fps) => `${actionOf(e.token ?? e.name, e.status) ?? e.token ?? "?"}${eventCue(e) !== null ? ` cue ${eventCue(e)}` : ""} at ${e.raw === null ? "?" : formatTime(e.raw, fps)}`;
@@ -310,6 +316,9 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
   const t = ctx.requestTimeoutMs;
 
   let known = false;
+  let readAt = 0;
+  // Without the lock another change can be under way.
+  const exact = edits.every(namesExactly) && !(raw.preview === true && ctx.mutations.busy);
   let sent = false;
   const body = async (fresh = false): Promise<OperationResult> => {
     const steps: StepResult[] = [];
@@ -322,7 +331,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     // 1. The show as it is.
     let before: TimecodeRead | null;
     try {
-      ({ read: before, known } = await readForEdit(ctx, n, t, fresh));
+      ({ read: before, known, readAt } = await readForEdit(ctx, n, t, fresh || !exact));
     } catch (err) {
       return refuse("read_timecode", err instanceof Error ? err.message : String(err));
     }
@@ -561,6 +570,11 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     if (bridgeProblem) return refuse("check_events", bridgeProblem, extra);
     if (!work.length && !added.length) return buildResult({ operation: op, target, steps, verification: { status: "matched", checked: "every named event already reads as asked" }, warnings, summary: `${ref} already is as asked; nothing was sent.`, extra });
 
+    const addedPer = new Map<string, number>();
+    for (const a of added) { const k = `${a.group}.${a.track}.1.${expectedSubtrack(b, a.group, a.track)}`; addedPer.set(k, (addedPer.get(k) ?? 0) + 1); }
+    const positions = touchedPositions(b, work, expected, addedPer);
+    // Everything will be read back: then it is compared with a full read of now, not with the kept one.
+    if (known && !positions) return body(true);
     kept = undefined;
     sent = true;
 
@@ -601,10 +615,8 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
         }
       }
       if (raw.verify !== false || !ok) {
-        const addedPer = new Map<string, number>();
-        for (const a of added) { const k = `${a.group}.${a.track}.1.${expectedSubtrack(b, a.group, a.track)}`; addedPer.set(k, (addedPer.get(k) ?? 0) + 1); }
         // Only what the edits touched, and the number of all others; everything after a failed step or a difference.
-        const at = ok ? touchedPositions(b, work, expected, addedPer) : null;
+        const at = ok ? positions : null;
         let problems: string[] = [];
         if (at) {
           after = await readTimecode(bridge, n, t, at);
@@ -623,13 +635,14 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
         }
         const checked = `${after?.only ? `${ref} against the plan: the edited events and the ones beside removed ones, the number of events on every track` : `the whole ${ref} against the plan: the edited events, the time, action and cue of every other event`}, and that the tracks, targets, sounds and the start, offset and speed of the time ranges are unchanged${keep !== undefined ? ", the length too" : ""}`;
         verification = problems.length ? { status: "mismatched", checked, detail: `${problems.slice(0, 12).join("; ")}${problems.length > 12 ? `; and ${problems.length - 12} more` : ""}` } : { status: "matched", checked };
-        if (after?.only && ok && !problems.length) keepRead(ctx, n, after, expected);
+        if (after?.only && ok && !problems.length) keepRead(ctx, n, readAt, after, expected);
         if (after) extra.show = { eventCount: after.eventCount, durationSeconds: typeof after.settings.RawDuration === "number" ? fromRaw(after.settings.RawDuration) : null };
       }
     } catch (err) {
       steps.push(asRead(stepFromError("read_back", err, { op: "timecode.read" })));
       verification = unavailable("the show could not be read back");
     }
+    if (known && verification.status === "mismatched") warnings.push("the events were last read in full before an earlier edit: a difference on an event this call did not name can also be a change made at the console since then");
     if (!ok) warnings.push("a step failed: some of the edits may be stored. Read the show (gma3_timecodes) before sending the rest");
     return buildResult({ operation: op, target, steps, verification, warnings, ...(ok && verification.status !== "mismatched" ? { summary: `${ref}: ${said}; ${untouched} event(s) left as they were${verification.status === "matched" ? ", read back and compared" : ""}.` } : {}), extra });
   };
