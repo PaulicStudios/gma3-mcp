@@ -349,7 +349,7 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>, q
         ...(afterSave ? { afterSave } : {}),
       },
     });
-  });
+  }, { counted: false });
 }
 
 /**

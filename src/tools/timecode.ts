@@ -314,6 +314,7 @@ export interface TimecodeRead {
   eventCount: number;
   truncated: boolean;
   /** Bridge 0.64.0, when asked for: the events as one text (plugin: tcPacker); unpackEvents puts them into `events`. */
+  only?: boolean;
   packed?: { tokens?: Record<string, string>; cues?: Array<NonNullable<RawEvent["cue"]>>; text?: string };
 }
 
@@ -336,7 +337,7 @@ export function unpackEvents(r: TimecodeRead): TimecodeRead {
     }
   }
   const all = [...events, ...rest.events].sort((a, b) => a.group - b.group || a.track - b.track || a.range - b.range || a.subtrack - b.subtrack || a.index - b.index);
-  if (!rest.truncated && all.length !== rest.eventCount) throw new Error(`the bridge listed ${all.length} of ${rest.eventCount} events`);
+  if (!rest.truncated && !rest.only && all.length !== rest.eventCount) throw new Error(`the bridge listed ${all.length} of ${rest.eventCount} events`);
   return { ...rest, events: all };
 }
 
@@ -347,11 +348,12 @@ const unknownOp = (err: unknown) => err instanceof BridgeError && /unknown op|no
 /**
  * One show through `timecode.read`; null when it does not exist. "structure": without the events, which are most of the
  * work. "events": each event's time, action and cue only (not its ExecuteCommand, FadeOverride and Note), in a fraction of
- * the time; an older bridge gives everything.
+ * the time; an older bridge gives everything. A record: only these events (place "group.track.range.subtrack": positions),
+ * with `only: true` in the result; an older bridge gives everything, without `only`.
  */
-export async function readTimecode(bridge: Gma3Bridge, n: number, t: number, what: "all" | "events" | "structure" = "all"): Promise<TimecodeRead | null> {
+export async function readTimecode(bridge: Gma3Bridge, n: number, t: number, what: "all" | "events" | "structure" | Record<string, number[]> = "all"): Promise<TimecodeRead | null> {
   try {
-    return unpackEvents((await bridge.request("timecode.read", { timecode: n, ...(what === "structure" ? { maxEvents: 0 } : what === "events" ? { packed: true } : {}) }, t)) as TimecodeRead);
+    return unpackEvents((await bridge.request("timecode.read", { timecode: n, ...(what === "structure" ? { maxEvents: 0 } : what === "events" ? { packed: true } : what === "all" ? {} : { packed: true, only: what }) }, t)) as TimecodeRead);
   } catch (err) {
     if (unknownOp(err)) throw new Error(NEEDS_BRIDGE);
     if (notFound(err)) return null;
@@ -820,8 +822,8 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
       const made = ordered.flatMap((tr, i) => tr.events.map((e): FlowSlot => ({ raw: e.raw, lane: `${first}.${i + 1}`, sequence: tr.sequence, action: e.auto ? "auto" : e.action, cue: e.cueNo ?? null, own: true, changed: true, ...(e.auto ? { put: (a: "go" | "goto") => void (e.action = a) } : {}) })));
       // Switched off tracks do not run: the others are judged without them, and they themselves as if switched on.
       const off = new Set([...(old ? offLanes(old) : []), ...ordered.flatMap((tr, i) => (tr.play === false ? [`${first}.${i + 1}`] : []))]);
-      const judge = async (slots: FlowSlot[], was: FlowSlot[]) => {
-        const flow = await decideFlow(bridge, { slots, before: was, shifted: old ? shiftedTracks(old) : new Set(), addresses: old ? sequenceAddresses(old) : new Map() }, t);
+      const judge = async (slots: FlowSlot[], was: FlowSlot[], about?: ReadonlySet<string>) => {
+        const flow = await decideFlow(bridge, { slots, before: was, about, shifted: old ? shiftedTracks(old) : new Set(), addresses: old ? sequenceAddresses(old) : new Map() }, t);
         warnings.push(...[...flow.warnings, ...flow.undecided.map((x) => `${x}: auto became goto`)].filter((x) => !warnings.includes(x)));
       };
       const runs = (x: FlowSlot) => !off.has(x.lane);
@@ -830,7 +832,7 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
         const actions = new Map(ordered.flatMap((tr, i) => tr.events.map((e, k) => [`${i}.${k}`, e] as const)));
         let at = 0;
         const now = ordered.flatMap((tr, i) => tr.events.map((_, k) => { const x = made[at++]; return runs(x) ? { ...x, action: actions.get(`${i}.${k}`)!.action, own: false, changed: false, put: undefined } : x; }));
-        await judge([...stays, ...now], stays);
+        await judge([...stays, ...now], stays, made.some(runs) ? off : undefined);
       }
     }
     const plan = ordered.map((tr, i) => ({ track: i + 1, sequence: tr.sequence, ...(tr.play === false ? { play: false } : {}), events: tr.events.map((e) => ({ at: formatTime(e.raw, fps), seconds: fromRaw(e.raw), action: e.action, ...(e.cueNo !== undefined ? { cue: e.cueNo } : {}) })) }));
@@ -947,10 +949,15 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
     let after: TimecodeRead | null = null;
     if (raw.verify !== false && ok) {
       try {
-        after = await readTimecode(bridge, n, t, "events");
+        // Beside earlier groups only the new one is read, one position further than asked for, and the others are counted.
+        const mine = Object.fromEntries(ordered.map((tr, i) => [`${group}.${i + 1}.1.1`, Array.from({ length: tr.events.length + 1 }, (_, k) => k + 1)]));
+        after = await readTimecode(bridge, n, t, base && b ? mine : "events");
+        const counted = after?.only === true;
         if (after && wantDuration !== undefined) await settledLength(bridge, n, t, after, wantDuration);
         steps.push(asRead({ name: "read_back", status: "succeeded", op: "timecode.read" }));
         const problems = after ? compareShow(after, b, mode, group, ordered, sounds) : [`${ref} does not exist after the build`];
+        // For the summary of the show: what was there before and still has the same number of events.
+        if (after?.only && b) after = { ...after, events: [...b.events.filter((e) => e.group < group), ...after.events] };
         if (after) warnings.push(...keptDifferences(after, group, ordered.length, sounds));
         if (name !== undefined && after && after.settings.Name !== name) problems.push(`the show is named ${JSON.stringify(after.settings.Name)}`);
         const named = after?.groups.find((x) => x.group === group)?.name;
@@ -959,7 +966,7 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
           const got = after.settings.RawDuration;
           if (typeof got !== "number" || Math.abs(fromRaw(got) - fromRaw(wantDuration)) > 0.01) problems.push(`the duration reads ${typeof got === "number" ? formatTime(got, fps) : "nothing"}, not ${formatTime(wantDuration, fps)}`);
         }
-        const checked = `track group ${group} of ${ref}: every track's target${ordered.some((x) => x.play === false) ? " (and that it is switched off where asked)" : ""} and every event's time (exact), action, press/release state and cue, in time order${sounds.length ? ", the sound track(s)" : ""}${wantDuration !== undefined ? ", the duration" : ""}${base ? ", and the earlier groups unchanged" : ""}`;
+        const checked = `track group ${group} of ${ref}: every track's target${ordered.some((x) => x.play === false) ? " (and that it is switched off where asked)" : ""} and every event's time (exact), action, press/release state and cue, in time order${sounds.length ? ", the sound track(s)" : ""}${wantDuration !== undefined ? ", the duration" : ""}${base ? counted ? ", and that the earlier groups have the tracks, targets and number of events they had" : ", and the earlier groups unchanged" : ""}`;
         verification = problems.length ? { status: "mismatched", checked, detail: problems.slice(0, 12).join("; ") } : { status: "matched", checked };
       } catch (err) {
         steps.push(asRead(stepFromError("read_back", err, { op: "timecode.read" })));
@@ -993,6 +1000,10 @@ function keptDifferences(after: TimecodeRead, group: number, before: number, sou
 export function compareShow(after: TimecodeRead, before: TimecodeRead | null, mode: string, group: number, tracks: TrackSpec[], sounds: SoundTrack[] = []): string[] {
   const out: string[] = [];
   if (after.truncated) out.push(`only ${after.events.length} of ${after.eventCount} events were read back`);
+  if (after.only) {
+    // What is stored elsewhere in the new group than where the events were read.
+    for (const x of after.subtracks) if (x.group === group && (x.range !== 1 || x.subtrack !== 1) && Number(x.count ?? 0) > 0) out.push(`track ${x.track} has ${x.count} event(s) in a place of their own`);
+  }
   if (after.groups.length !== group) out.push(`${after.groups.length} track group(s), ${group} expected`);
   const built = after.tracks.filter((tr) => tr.group === group);
   const expected = tracks.length + sounds.length;
@@ -1026,7 +1037,8 @@ export function compareShow(after: TimecodeRead, before: TimecodeRead | null, mo
     });
   });
   if ((mode === "append" || mode === "replace_group") && before) {
-    const sig = (r: TimecodeRead, g: number) => JSON.stringify({ t: r.tracks.filter((x) => x.group === g).map((x) => [x.track, x.target?.addr ?? null, trackOff(r, x)]), n: r.groups.find((x) => x.group === g)?.name ?? null, e: r.events.filter((x) => x.group === g).map((x) => [x.track, x.range, x.subtrack, x.index, x.raw, x.token, x.status ?? null, x.cue?.addr ?? null]) });
+    const counts = (r: TimecodeRead, g: number) => r.subtracks.filter((x) => x.group === g).map((x) => [x.track, x.range, x.subtrack, x.count ?? null]);
+    const sig = (r: TimecodeRead, g: number) => JSON.stringify(after.only ? { t: r.tracks.filter((x) => x.group === g).map((x) => [x.track, x.target?.addr ?? null, trackOff(r, x)]), n: r.groups.find((x) => x.group === g)?.name ?? null, c: counts(r, g) } : { t: r.tracks.filter((x) => x.group === g).map((x) => [x.track, x.target?.addr ?? null, trackOff(r, x)]), n: r.groups.find((x) => x.group === g)?.name ?? null, e: r.events.filter((x) => x.group === g).map((x) => [x.track, x.range, x.subtrack, x.index, x.raw, x.token, x.status ?? null, x.cue?.addr ?? null]) });
     for (const g of before.groups) if (g.group < group && sig(after, g.group) !== sig(before, g.group)) out.push(`track group ${g.group}, which existed before, changed`);
   }
   return out;

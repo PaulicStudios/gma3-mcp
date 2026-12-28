@@ -165,7 +165,11 @@ class Console {
       const n = Number(args.timecode);
       if (!this.shows.has(n)) throw new Error(`[not-found] Timecode ${n} does not exist`);
       const full = this.read(n);
-      return this.packs && args.packed === true ? packEvents(full) : full;
+      if (args.maxEvents === 0) return this.packs ? { ...full, events: [], truncated: full.eventCount > 0 } : full;
+      if (!this.packs || args.packed !== true) return full;
+      const only = args.only as Record<string, number[]> | undefined;
+      const some = only ? full.events.filter((e: any) => (only[`${e.group}.${e.track}.${e.range}.${e.subtrack}`] ?? []).includes(e.index)) : full.events;
+      return { ...packEvents({ ...full, events: some }), ...(only ? { only: true } : {}) };
     });
     h.fake.on("timecode.edit", (args) => {
       const s = this.shows.get(Number(args.timecode))!;
@@ -1149,4 +1153,96 @@ test("edit: go or goto when one call changes switched on and switched off tracks
   // The other way round the switched off one is judged as if it ran: cue 3 after cue 1 is a goto.
   const o = await h.callJson("gma3_edit_timecode", { timecode: 901, preview: true, edits: [{ op: "change", group: 1, track: 1, cue: 2, new_action: "auto" }, { op: "change", group: 1, track: 2, cue: 3, new_action: "auto" }] });
   assert.deepEqual([o.result.edits[0].newAction, o.result.edits[1].newAction], ["go", "goto"], o.text);
+  for (const x of [r, o]) assert.doesNotMatch(String(x.result.warnings ?? ""), /go to cue 2/, "what was chosen right is not warned about");
+  s.groups[0][0].events[1].note = "keep me";
+  const range = await h.callJson("gma3_edit_timecode", { timecode: 901, preview: true, edits: [{ op: "change", group: 1, track: 1, from: 0, until: 9, new_action: "auto" }] });
+  assert.ok(range.text.includes("keep me"), range.text);
+});
+
+/** What the reads since the last look asked for. */
+const reads = () => { const r = h.fake.requests.filter((x) => x.op === "timecode.read").map((x) => (x.args.maxEvents === 0 ? "structure" : x.args.only ? "touched" : x.args.packed ? "events" : "all")); h.fake.requests.length = 0; return r; };
+const edit1 = (edits: unknown[], o = {}) => h.callJson("gma3_edit_timecode", { timecode: 901, edits, ...o });
+
+test("edits in a row: the second one starts from what the first one left, and reads back only what it touched", async () => {
+  await song();
+  reads();
+  const a = await edit1([{ op: "move", cue: 2, to: 2.5 }]);
+  assert.equal(a.result.verification.status, "matched", a.text);
+  const first = reads();
+  assert.equal(first[0], "events");
+  assert.equal(first.at(-1), "touched");
+  assert.match(a.result.verification.checked, /the number of events on every track/);
+  const b = await edit1([{ op: "remove", cue: 3 }, { op: "add", at: 3.5, action: "goto", cue: 3 }]);
+  assert.equal(b.result.verification.status, "matched", b.text);
+  assert.ok(!reads().includes("events"), "no full read");
+  const c = await edit1([{ op: "move", cue: 3, to: 3.25 }]);
+  assert.equal(c.result.verification.status, "matched", c.text);
+  assert.ok(!reads().includes("events"));
+  assert.ok(eventsOf().includes("Goto 3@3.25"), eventsOf().join());
+  // Any other change through the server: read again.
+  await h.ctx.mutations.run(async () => {});
+  await edit1([{ op: "move", cue: 3, to: 3.5 }]);
+  assert.equal(reads()[0], "events");
+});
+
+test("edits in a row: what somebody changed at the console in between is seen", async () => {
+  await song();
+  await edit1([{ op: "move", cue: 2, to: 2.5 }]);
+  const evs = con.shows.get(901)!.groups[0][0].events;
+  // The event itself was moved by hand: found at its new time, by a full read.
+  evs[1].raw = toRaw(2.75);
+  reads();
+  const a = await edit1([{ op: "change", at: 2.75, new_cue: 1 }]);
+  assert.equal(a.result.verification.status, "matched", a.text);
+  assert.ok(reads().includes("events"));
+  evs[1].cue = { seq: 908, no: 3 };
+  const b = await edit1([{ op: "move", at: 2.75, to: 2.8 }]);
+  assert.equal(b.result.verification.status, "matched", b.text);
+  assert.equal(eventsOf()[1], "Goto 3@2.8", "its hand-made cue stays");
+  // Already as asked by the kept read, but not at the console.
+  evs[1].raw = toRaw(2.6);
+  const c = await edit1([{ op: "move", at: 2.8, to: 2.8 }]);
+  assert.match(c.text, /no event|not found|matches|match/);
+  // One more event: the numbers differ.
+  await edit1([{ op: "move", at: 2.6, to: 2.8 }]);
+  evs.push({ raw: toRaw(6), token: "Off" });
+  reads();
+  await edit1([{ op: "move", at: 2.8, to: 2.9 }]);
+  assert.ok(reads().includes("events"));
+});
+
+test("a removal that takes the wrong event, and a move the console ignores, are still found", async () => {
+  await song();
+  const s = con.shows.get(901)!;
+  const real = h.fake.handlerFor("timecode.edit")!;
+  h.fake.on("timecode.edit", (args, req) => {
+    const r = real(args, req);
+    if (args.removes && !args.check) { const evs = s.groups[0][0].events; evs[0] = { ...evs[0], raw: evs[0].raw + 1000 }; }
+    return r;
+  });
+  const wrong = await edit1([{ op: "remove", cue: 2 }]);
+  assert.equal(wrong.result.verification.status, "mismatched", wrong.text);
+  h.fake.on("timecode.edit", real);
+  con.ignoreMove = true;
+  const still = await edit1([{ op: "move", cue: 3, to: 3.3 }]);
+  assert.equal(still.result.verification.status, "mismatched", still.text);
+});
+
+test("append: the new group is read, the earlier ones are counted; an event lost there, a wrong or an extra new one is found", async () => {
+  await song();
+  reads();
+  const add = (at: number) => h.callJson("gma3_build_timecode", { timecode: 901, mode: "append", tracks: [{ sequence: 909, events: [{ at, action: "goto", cue: 1 }, { at: at + 1, action: "off" }] }] });
+  const a = await add(10);
+  assert.equal(a.result.verification.status, "matched", a.text);
+  assert.equal(reads().at(-1), "touched");
+  assert.match(a.result.verification.checked, /number of events they had/);
+  const s = con.shows.get(901)!;
+  const real = h.fake.handlerFor("timecode.edit")!;
+  const after = (what: () => void) => h.fake.on("timecode.edit", (args, req) => { const r = real(args, req); if (args.action === "add_events") what(); return r; });
+  after(() => void s.groups[0][0].events.pop());
+  assert.match((await add(20)).text, /track group 1, which existed before, changed/);
+  after(() => void s.groups.at(-1)![0].events.push({ raw: toRaw(50), token: "Off" }));
+  assert.match((await add(30)).text, /has 3 event\(s\), 2 expected/);
+  after(() => { s.groups.at(-1)![0].events[1].raw += 5; });
+  assert.equal((await add(40)).result.verification.status, "mismatched");
 });

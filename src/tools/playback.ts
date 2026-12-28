@@ -280,6 +280,27 @@ export async function findReferencesWhere(bridge: Gma3Bridge, match: (addr: stri
   type Listing = { total?: number; items?: ObjectSummary[]; enumerationError?: unknown };
   const strict = opts.failClosed === true;
   const problems: string[] = [];
+  // Bridge 0.64.0: one request for all pages.
+  try {
+    let resume: number | undefined;
+    do {
+      out.requests++;
+      const r = (await bridge.request("executor.references", resume === undefined ? {} : { resume }, timeoutMs)) as { refs?: Array<[number, number, string]>; problems?: string[]; pages?: number; next?: number };
+      if (!Array.isArray(r?.refs)) throw new Error("unknown op");
+      out.pagesScanned += r.pages ?? 0;
+      if (strict) problems.push(...(r.problems ?? []));
+      for (const [page, executor, addr] of r.refs) if (match(addr)) out.executors.push({ page, executor, ref: executorRef(page, executor), addr });
+      if (r.next !== undefined && resume !== undefined && r.next <= resume) throw new Error("the executor scan did not get on");
+      resume = r.next;
+    } while (resume !== undefined);
+    out.complete = problems.length === 0;
+    if (problems.length) out.error = [...problems.slice(0, 10), ...(problems.length > 10 ? [`and ${problems.length - 10} more`] : [])].join("; ");
+    return out;
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    if (!/unknown op/i.test(why)) return { ...out, complete: false, error: why };
+    out.requests = 0;
+  }
   const enumFailed = (l: Listing | null | undefined) => l?.enumerationError !== undefined && l?.enumerationError !== null;
   try {
     out.requests++;

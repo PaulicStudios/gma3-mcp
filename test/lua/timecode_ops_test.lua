@@ -171,6 +171,23 @@ check("a missing show is not found", not r.ok and r.code == "not-found", J(r))
 r = request("timecode.read", { timecode = 901 })
 check("an empty show reads with no groups", r.ok and #r.result.groups == 0 and #r.result.events == 0 and r.result.settings.TCSlot == "-1" and r.result.truncated == false, J(r))
 
+do -- executor.references (0.64.0)
+  local function ex(no, obj, extra) return handle(node("Executor", "x", { props = { no = no, object = obj }, parent = nil })) end
+  local pool = handle(node("Pages", "Pages"))
+  for p = 1, 3 do
+    local pg = add(pool, "Page", "Page " .. p, { props = { no = p } })
+    registry[pg].children = { ex(101, p ~= 2 and seq or nil), ex(p ~= 3 and 102 or nil, preset) }
+  end
+  registry[pool].children = registry[pool].kids
+  local before = DataPool
+  DataPool = function() return { Pages = pool } end
+  r = request("executor.references", {})
+  check("every executor with an object, on every page, and what has no number", r.ok and #r.result.refs == 4 and r.result.refs[1][1] == 1 and r.result.refs[1][2] == 101 and r.result.refs[1][3] == "14.14.1.7.908" and r.result.pages == 3 and #r.result.problems == 1 and r.result.problems[1]:find("page 3", 1, true) and r.result.next == nil, J(r))
+  r = request("executor.references", { resume = 3 })
+  check("resume goes on at that page", r.ok and #r.result.refs == 1 and r.result.refs[1][1] == 3 and r.result.pages == 1, J(r))
+  DataPool = before
+end
+
 r = request("timecode.edit", { timecode = 901, action = "add_group" })
 check("add_group appends a track group", r.ok and r.result.groups == 1, J(r))
 r = request("timecode.edit", { timecode = 901, action = "add_track", group = 1 })
@@ -233,6 +250,10 @@ do -- packed (0.64.0): the same events as one text; structure only counts them
     end
   end
   check("packed names every event as the full read does", same, J({ got.packed, full.events }))
+  local some = request("timecode.read", { timecode = 901, packed = true, only = { ["1.1.1.1"] = { 2, 99 } } }).result
+  local idx = {}
+  for ei in some.packed.text:gsub("^[%d,]+:", ""):gmatch("(%d+),%d+,%-?%d+,[^,]*,%d+") do idx[#idx + 1] = ei end
+  check("only reads the named positions and counts the rest", some.only == true and some.eventCount == full.eventCount and #idx == 1 and idx[1] == "2" and some.truncated == false, J(some))
   local none = request("timecode.read", { timecode = 901, maxEvents = 0 }).result
   check("maxEvents 0 counts the events and says that they are missing", none.eventCount == full.eventCount and none.truncated and #none.events == 0, J(none))
   local part = request("timecode.read", { timecode = 901, maxEvents = 2, packed = true }).result

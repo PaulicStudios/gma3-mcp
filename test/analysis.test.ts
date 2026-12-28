@@ -38,7 +38,7 @@ interface FakeSeq {
   cues: FakeCue[];
 }
 
-const READ_OPS = new Set(["ping", "children", "cueContents", "preset.read"]);
+const READ_OPS = new Set(["ping", "children", "cueContents", "preset.read", "executor.references"]);
 
 const presetRef = (pool: number, no: number, name: string): Ref => ({ valid: true, addr: `14.14.1.4.${pool}.${no}`, addrNative: `ShowData.DataPools.Default.PresetPools.${pool}.${no}`, name, pool, no });
 const RED = presetRef(4, 12, "Red");

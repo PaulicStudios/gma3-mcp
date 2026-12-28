@@ -196,8 +196,14 @@ rebuilt, so other events, tracks, the sound and the settings are never touched.
   written again only when the console let it follow the events, after a failed step too. Event times count from the start of
   their time range; when a range with events has its own start, offset or speed, the length is left to the console and a
   warning says so.
-- Verification compares the whole show with the plan: the edited events, and that the time, action and cue of every other
-  event, every track, target and time range read as before. After a failed step the show is read too, and `verification` says what differs from the plan.
+- Verification reads the edited events, the ones beside removed events, and the number of events on every track, and compares
+  every track, target and time range with before. When something differs, after a failed step, or with a bridge older than
+  0.64.0, the whole show is read and compared.
+- For two minutes the next edit starts from what this one left instead of reading every event again, unless this server
+  changed anything else, or the show's settings, tracks, time ranges or number of events read differently. Each event an edit
+  touches is compared with the console right before it is written; if one was changed by hand, the edit starts over with a
+  full read. The one thing that can be missed is another event of that sequence re-cued by hand in those two minutes: the
+  choice of go or goto beside it then does not know that.
 - Not checked: locks on groups and tracks, the length of time ranges, fader values and the settings of the show.
 - There is no undo. `edits` in the result has the old time and cue of each event; removed and changed events are listed one by one with
   the exact time (`raw`, seconds x 2^24) and their own settings.

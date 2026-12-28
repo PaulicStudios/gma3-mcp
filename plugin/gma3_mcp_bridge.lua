@@ -8196,6 +8196,51 @@ local function slimRow(fixtureKey, attr, ch, refInfo)
   return setmetatable(toJsonSafe(row), { __jsonsafe = true })
 end
 
+-- executor.references (0.64.0, read-only): every executor with an object, on every page of the current data pool, as
+-- { page, executor, address of the object }. One request instead of one per page with a summary of every executor.
+-- It stops after budgetMs and goes on at page index `resume`; what could not be read is in `problems`.
+ops["executor.references"] = function(args)
+  local pool = resolve("DataPool.Pages")
+  local budget = math.max(1, math.min(tonumber(args.budgetMs) or 50, 1000)) / 1000
+  local started = now()
+  local function kidsOf(h, what, problems)
+    local ok, kids = pcall(h.Children, h)
+    if ok and type(kids) == "table" then return kids end
+    problems[#problems + 1] = what .. " could not be listed: " .. tostring(kids)
+    return {}
+  end
+  local out = { refs = {}, problems = {}, pages = 0 }
+  local pages = kidsOf(pool, "the pages", out.problems)
+  out.total = #pages
+  local i = math.max(1, tonumber(args.resume) or 1)
+  while i <= #pages do
+    local pg = pages[i]
+    local no = tonumber((getProp(pg, "No")))
+    if not no then out.problems[#out.problems + 1] = "page " .. i .. " has no readable number"
+    else
+      for _, x in ipairs(kidsOf(pg, "the executors of page " .. string.format("%d", no), out.problems)) do
+        local ok, obj = pcall(x.Get, x, "Object")
+        local why
+        if not ok then why = "its Object could not be read (" .. tostring(obj) .. ")"
+        elseif isHandle(obj) then
+          local okV, valid = pcall(IsObjectValid, obj)
+          if not (okV and valid == false) then
+            local addr, ex = safeCall(obj, "Addr"), tonumber((getProp(x, "No")))
+            if not ex then why = "it has no readable number" elseif not addr then why = "the address of its object could not be read"
+            else out.refs[#out.refs + 1] = { no, ex, addr } end
+          end
+        end
+        if why then out.problems[#out.problems + 1] = string.format("an executor of page %d: %s", no, why) end
+      end
+    end
+    out.pages = out.pages + 1
+    i = i + 1
+    if i <= #pages and now() - started > budget then out.next = i; break end
+  end
+  out.refs, out.problems = emptyArray(out.refs), emptyArray(out.problems)
+  return out
+end
+
 ops["cue.values"] = function(args)
   local n = tonumber(args.sequence)
   if not n or n < 1 or n ~= math.floor(n) then raise("[bad-args] args.sequence (a number) is required") end
@@ -8406,7 +8451,7 @@ end
 -- An event without a readable time or token is not packed. Status "~": there is none; cue 0: none.
 local function tcPacker()
   local p = { tokens = {}, cues = {}, lines = {} }
-  local cueNo, texts = {}, {}
+  local cueNo, texts, byHandle = {}, {}, {}
   return {
     result = function() return { tokens = p.tokens, cues = emptyArray(p.cues), text = table.concat(p.lines, "\n") } end,
     line = function(gi, ti, ri, si) p.at = string.format("%d,%d,%d,%d:", gi, ti, ri, si); p.now = {} end,
@@ -8422,13 +8467,18 @@ local function tcPacker()
       local okC, c = pcall(e.Get, e, "CueDestination")
       if not okC then return false end
       local at = 0
-      if isHandle(c) then
+      -- The same cue again, known by its handle: its address, a text the console builds, is asked for once.
+      local okI, id = pcall(function() return isHandle(c) and HandleToInt(c) or nil end)
+      if not okI or type(id) ~= "number" then id = nil end
+      if id and byHandle[id] then at = byHandle[id]
+      elseif isHandle(c) then
         local okV, valid = pcall(IsObjectValid, c)
         local addr = not (okV and valid == false) and safeCall(c, "Addr") or nil
         if addr == nil and not (okV and valid == false) then return false end
         local k = addr or "invalid"
         if not cueNo[k] then p.cues[#p.cues + 1] = tcCue(e); cueNo[k] = #p.cues end
         at = cueNo[k]
+        if id and addr then byHandle[id] = at end
       end
       p.tokens[key] = texts[key]
       p.now[#p.now + 1] = string.format("%d,%d,%s,%s,%d", ei, raw, key, status or "~", at)
@@ -8446,6 +8496,8 @@ ops["timecode.read"] = function(args)
   local tc = tcShow(args.timecode)
   local pack = args.packed == true and tcPacker() or nil
   local packedCount = 0
+  -- only (0.64.0): with packed, only these events are read: { ["group.track.range.subtrack"] = { index... } }; the rest is counted.
+  local only = pack and type(args.only) == "table" and args.only or nil
   local maxEvents = math.min(tonumber(args.maxEvents) or TC_MAX_EVENTS, TC_MAX_EVENTS)
   local out = { no = safeProp(tc, "no"), addr = safeCall(tc, "Addr"), settings = {}, groups = {}, tracks = {}, ranges = {}, subtracks = {}, events = {}, eventCount = 0, truncated = false }
   for _, f in ipairs(TC_SHOW_FIELDS) do out.settings[f] = getProp(tc, f, true) end
@@ -8464,12 +8516,25 @@ ops["timecode.read"] = function(args)
           local okN, n = pcall(st.Count, st)
           out.subtracks[#out.subtracks + 1] = { group = gi, track = ti, range = ri, subtrack = si, class = safeCall(st, "GetClass"), name = safeProp(st, "name"), count = okN and n or nil }
           -- Without the events their number is enough: no handle per event.
-          if maxEvents <= 0 and okN then
+          if only and okN then
+            out.eventCount = out.eventCount + n
+            pack.line(gi, ti, ri, si)
+            for _, i in ipairs(only[string.format("%d.%d.%d.%d", gi, ti, ri, si)] or {}) do
+              local okP, e = pcall(st.Ptr, st, i)
+              if okP and isHandle(e) and not pack.add(e, i) then
+                local ev = tcEvent(e, i)
+                ev.group, ev.track, ev.range, ev.subtrack = gi, ti, ri, si
+                out.events[#out.events + 1] = ev
+              end
+            end
+            pack.close()
+            okN = nil
+          elseif maxEvents <= 0 and okN then
             out.eventCount = out.eventCount + n
             if n > 0 then out.truncated = true end
           end
-          if pack then pack.line(gi, ti, ri, si) end
-          for ei, e in ipairs((maxEvents > 0 or not okN) and tcChildren(st, nil) or {}) do
+          if pack and okN ~= nil then pack.line(gi, ti, ri, si) end
+          for ei, e in ipairs(okN ~= nil and (maxEvents > 0 or not okN) and tcChildren(st, nil) or {}) do
             out.eventCount = out.eventCount + 1
             if #out.events + packedCount >= maxEvents then out.truncated = true
             elseif pack and pack.add(e, ei) then packedCount = packedCount + 1
@@ -8479,13 +8544,14 @@ ops["timecode.read"] = function(args)
               out.events[#out.events + 1] = ev
             end
           end
-          if pack then pack.close() end
+          if pack and okN ~= nil then pack.close() end
         end
       end
     end
   end
   for _, k in ipairs({ "groups", "tracks", "ranges", "subtracks", "events" }) do out[k] = emptyArray(out[k]) end
   if pack then out.packed = pack.result() end
+  if only then out.only = true end
   if state.tcReadErrors > 0 then out.readErrors = state.tcReadErrors end
   return out
 end
@@ -8798,7 +8864,7 @@ state._opClass = {
   -- Core & inspection reads
   ping = "read", modules = "read", api = "read",
   object = "read", children = "read", objects = "read", dump = "read",
-  getfader = "read", executor = "read", executors = "read",
+  getfader = "read", executor = "read", executors = "read", ["executor.references"] = "read",
   fixtureAttributes = "read", programmer = "read", fixtureOutput = "read", dmx = "read", cueContents = "read",
   ["feedback.describe"] = "read", ["feedback.read"] = "read", ["feedback.context"] = "read", ["feedback.watch"] = "read", ["feedback.unwatch"] = "read",
   ["undo.list"] = "read",

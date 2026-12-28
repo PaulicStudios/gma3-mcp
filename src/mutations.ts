@@ -18,6 +18,8 @@ export interface MutationHooks {
 export class MutationLock {
   private tail: Promise<void> = Promise.resolve();
   private depth = 0;
+  /** How many spans may have changed something a caller remembers (timecodeedit.ts keeps its last read between edits). */
+  changes = 0;
 
   /**
    * `hooks` wrap every outermost span, e.g. one console undo group per span (src/undo.ts, off by default). A hook
@@ -35,8 +37,13 @@ export class MutationLock {
     }
   }
 
-  /** Run `fn` after every previously queued mutation has finished. */
-  async run<T>(fn: () => Promise<T>): Promise<T> {
+  /**
+   * Run `fn` after every previously queued mutation has finished. `counted: false`: it changes nothing that is remembered, or
+   * looks after that itself.
+   */
+  async run<T>(fn: () => Promise<T>, opts: { counted?: boolean } = {}): Promise<T> {
+    // At once, also for a span that still waits: what is remembered is not used any more from here on.
+    if (opts.counted !== false) this.changes++;
     const previous = this.tail;
     let release!: () => void;
     this.tail = new Promise<void>((resolve) => {
@@ -52,6 +59,8 @@ export class MutationLock {
         if (this.depth === 1) await this.hook("exit");
       }
     } finally {
+      // And once more for what was read while it ran.
+      if (opts.counted !== false) this.changes++;
       this.depth--;
       release();
     }

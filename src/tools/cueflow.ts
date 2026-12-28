@@ -85,6 +85,8 @@ export interface FlowInput {
   addresses: ReadonlyMap<number, string>;
   /** Cues ("Sequence S Cue C") the caller creates for, or deletes after, this call. */
   coming?: ReadonlySet<string>;
+  /** Warn only about events on these tracks. */
+  about?: ReadonlySet<string>;
   leaving?: ReadonlySet<string>;
 }
 
@@ -144,8 +146,9 @@ export async function decideFlow(bridge: Gma3Bridge, input: FlowInput, t: number
     // What did not fit before the call is not its doing.
     const oldFlow = cueFlow(was, all.filter((c) => !coming.has(c.no)));
     const wasWrong = new Set<unknown>(was.flatMap((x, i) => (x.action === "go" && oldFlow[i] === "goto" ? [x.was] : [])));
-    const go = now.flatMap((x, i) => (x.action === "go" && flow[i] === "goto" && (x.own || x.was === undefined || !wasWrong.has(x.was)) ? [x.cue!] : []));
-    const goto = now.flatMap((x, i) => (x.action === "goto" && flow[i] === "go" && x.own ? [x.cue!] : []));
+    const told = (x: FlowSlot) => !input.about || input.about.has(x.lane);
+    const go = now.flatMap((x, i) => (told(x) && x.action === "go" && flow[i] === "goto" && (x.own || x.was === undefined || !wasWrong.has(x.was)) ? [x.cue!] : []));
+    const goto = now.flatMap((x, i) => (told(x) && x.action === "goto" && flow[i] === "go" && x.own ? [x.cue!] : []));
     if (go.length) warnings.push(`Sequence ${s}: go to cue ${some(go)}, but it is not certain that the cue directly before was called last: values of other cues can be missing there; use goto (or action auto)`);
     if (goto.length) warnings.push(`Sequence ${s}: goto cue ${some(goto)} right after the cue before it: effects that run on from earlier cues start over there and jump; go with the cue lets them run (action auto chooses it)`);
     now.forEach((x, i) => { if (x.put && flow[i]) x.put(flow[i]!); });

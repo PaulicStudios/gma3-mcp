@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { savesDone, savesInBackground, startSave, takeSaveProblems } from "../src/bgsave.ts";
 import { withFollowUps } from "../src/followup.ts";
+import { withProgress } from "../src/progress.ts";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
 
 process.env.GMA3_AFTER_SAVE_HOOK = "";
@@ -61,6 +62,22 @@ test("save on a write tool: answered before the file is written; the next change
     assert.equal(seen, 201, "the next change came after the file");
     await savesDone();
     assert.deepEqual(takeSaveProblems(), []);
+  } finally { await h.close(); }
+});
+
+test("no progress after the answer; wait_stopped waits for a running save first", async () => {
+  const h = await startHarness(() => {}, { requestTimeoutMs: 1000 });
+  try {
+    const f = files(h);
+    let after = 0;
+    let done = false;
+    const extra = { _meta: { progressToken: 1 }, sendNotification: async () => { if (done) after++; } };
+    await withProgress(extra, () => run(h));
+    done = true;
+    h.fake.on("timecode.read", () => { assert.equal(f.time, 201, "looked before the save was done"); return { playing: true, settings: {}, groups: [], tracks: [], ranges: [], subtracks: [], events: [], eventCount: 0, truncated: false }; });
+    const x = await withFollowUps(() => h.ctx, "gma3_edit_cues", { wait_stopped: { timecode: 1, seconds: 0 } }, async () => { throw new Error("must not run"); });
+    assert.match(x.content[0].text, /still plays/);
+    assert.equal(after, 0);
   } finally { await h.close(); }
 });
 

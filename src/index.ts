@@ -157,7 +157,8 @@ let listFullTools: () => Promise<ListToolsResult> = async () => ({ tools: [] });
       }
       const answer = (shortens && detail !== true ? shortenResult(name, result as ToolResult) : result) as ToolResult;
       const unsaved = takeSaveProblems();
-      return unsaved.length ? { ...answer, content: [...(answer.content ?? []), { type: "text", text: `ATTENTION, about an earlier call: ${unsaved.join("; ")}. Save again (gma3_save_show).` }] } : answer;
+      const saves = (n: string, a: ToolResult) => n === "gma3_save_show" && !a.isError && /"outcome":\s*"succeeded"/.test(a.content?.[0]?.text ?? "");
+      return unsaved.length ? { ...answer, content: [...(answer.content ?? []), { type: "text", text: `ATTENTION, about an earlier call: ${unsaved.join("; ")}.${saves(name, answer) ? " This call saved the show since." : " Save again (gma3_save_show)."}` }] } : answer;
     });
   };
 }

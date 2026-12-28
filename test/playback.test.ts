@@ -741,3 +741,16 @@ test("configure_executor watches the playback of the sequence the executor actua
   const playbackReads = h.fake.requests.filter((r) => r.op === "object").map((r) => r.args.ref);
   assert.deepEqual(playbackReads, ["14.14.2.7.5", "14.14.2.7.5"]);
 });
+
+test("findReferencesWhere: one request with bridge 0.64.0, resumed; a problem makes only the strict scan incomplete", async () => {
+  const { findReferencesWhere } = await import("../src/tools/playback.ts");
+  h.fake.on("executor.references", (a) => (a.resume === 3 ? { refs: [[4, 201, "a.1"]], problems: ["page 5 has no readable number"], pages: 1, total: 3 } : { refs: [[1, 101, "a.1"], [2, 102, "b.2"]], problems: [], pages: 2, total: 3, next: 3 }));
+  const loose = await findReferencesWhere(h.bridge, (a) => a === "a.1", 500);
+  assert.deepEqual(loose.executors.map((x) => [x.page, x.executor]), [[1, 101], [4, 201]]);
+  assert.deepEqual([loose.complete, loose.requests, loose.pagesScanned], [true, 2, 3]);
+  const strict = await findReferencesWhere(h.bridge, () => true, 500, { failClosed: true });
+  assert.equal(strict.complete, false);
+  assert.match(strict.error!, /page 5/);
+  h.fake.on("executor.references", () => { throw new Error("gone"); });
+  assert.deepEqual([(await findReferencesWhere(h.bridge, () => true, 500)).complete], [false]);
+});

@@ -570,6 +570,9 @@ The bridge answers once per console frame. When everything it answered in a fram
 too), it waits up to 3 ms for the next line and answers it in the same frame, for at most 12 ms per frame. A request that
 is not a read ends the frame, because the console applies some changes one frame later. So does a held key or control.
 
+`executor.references {resume?, budgetMs?}` (0.64.0, read-only): every executor with an object on every page of the current data pool,
+`{refs: [[page, executor, object address]], problems, pages, total, next?}`; with `next`, ask again with `resume: next`.
+
 `children` and `objects` take `slim: true` (0.64.0): items with `name`, `class`, `index` and the asked `fields` only.
 
 ### Preset reads (plugin v0.22.0, SB-03)
@@ -649,7 +652,7 @@ Timecode events have no command-line address, so two ops reach them (evidence:
   - `events`, each with `group`, `track`, `range`, `subtrack` and `index` (storage order), `raw` (seconds × 2^24),
     `time`, `token`, `status`, `cue` (addr, no ×1000, sequence) and `executeCommand`.
 
-  With `packed: true` (0.64.0) the events come as one text, for about a third of the console calls:
+  With `packed: true` (0.64.0; `only: {"group.track.range.subtrack": [index...]}` reads just these events and counts the others) the events come as one text, for about a third of the console calls:
   `packed: {tokens: {code: name}, cues: [cue...], text}` with a line `group,track,range,subtrack:` per subtrack, then
   `index,raw,token code,status,cue;...` (`~`: no status; `cue` counts from 1 in `cues`, 0: none). It has no `executeCommand`,
   `fadeOverride` and `note`. An event that cannot be read this way is still in `events`. `maxEvents: 0` only counts the events.

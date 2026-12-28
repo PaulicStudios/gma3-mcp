@@ -12,6 +12,7 @@ import { asRead, buildResult, commandStep, notRequested, requestStep, stepFromEr
 import { ValidationError, Validator, finiteNumber } from "../validate.js";
 import { existsMany } from "./common.js";
 import type { ToolContext } from "./context.js";
+import type { MutationLock } from "../mutations.js";
 import { ASSERT_WARNING, decideFlow, type FlowSlot } from "./cueflow.js";
 import {
   ACTIONS,
@@ -169,16 +170,9 @@ function expectedEvents(b: TimecodeRead, planned: Planned[], added: Added[]): Ma
 
 /** The read after against the plan, the untouched part included. New events are compared by what was asked for. */
 export function compareEdited(after: TimecodeRead, before: TimecodeRead, expected: Map<string, RawEvent[]>, addedPer: Map<string, number>): string[] {
-  const out: string[] = [];
+  const out = shapeProblems(after, before);
   if (after.truncated) out.push(`only ${after.events.length} of ${after.eventCount} events were read back`);
   if (after.readErrors) out.push(`${after.readErrors} target(s), cue(s) or child list(s) could not be read back`);
-  const shape = (r: TimecodeRead) => ({
-    "track groups": r.groups.map((g) => [g.group, g.name, g.markers]),
-    tracks: r.tracks.map((t) => [t.group, t.track, t.name, t.target?.class, t.target?.no, t.play, t.rec]),
-    "time ranges": r.ranges.map((x) => [x.group, x.track, x.range, x.rawStart, x.offset, x.speedFactor]),
-  });
-  const [a, b] = [shape(after), shape(before)];
-  for (const k of Object.keys(a) as Array<keyof typeof a>) if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) out.push(`the ${k} differ from before the edit`);
   const got = new Map<string, RawEvent[]>();
   for (const e of after.events) got.set(placeOf(e), [...(got.get(placeOf(e)) ?? []), e]);
   for (const k of new Set([...expected.keys(), ...got.keys()])) {
@@ -191,14 +185,91 @@ export function compareEdited(after: TimecodeRead, before: TimecodeRead, expecte
       continue;
     }
     const firstNew = want.length - (addedPer.get(k) ?? 0);
-    want.forEach((w, i) => {
-      const h = have[i];
-      // A new event has the console's own defaults in the fields this tool does not set.
-      const same = i < firstNew ? content(w) === content(h) : content({ ...w, executeCommand: undefined, fadeOverride: undefined, note: undefined }) === content({ ...h, status: w.status === undefined ? undefined : h.status, executeCommand: undefined, fadeOverride: undefined, note: undefined });
-      if (!same) out.push(`event ${i + 1} on ${where} reads ${describe(h)}, not ${describe(w)}`);
-    });
+    want.forEach((w, i) => { if (!sameEvent(w, have[i], i >= firstNew)) out.push(`event ${i + 1} on ${where} reads ${describe(have[i])}, not ${describe(w)}`); });
   }
   return out;
+}
+
+/** A new event has the console's own defaults in the fields this tool does not set. */
+const sameEvent = (w: RawEvent, h: RawEvent, fresh: boolean): boolean =>
+  fresh ? content({ ...w, executeCommand: undefined, fadeOverride: undefined, note: undefined }) === content({ ...h, status: w.status === undefined ? undefined : h.status, executeCommand: undefined, fadeOverride: undefined, note: undefined }) : content(w) === content(h);
+
+/** The tracks and time ranges of the two reads. */
+function shapeProblems(after: TimecodeRead, before: TimecodeRead): string[] {
+  const out: string[] = [];
+  const shape = (r: TimecodeRead) => ({
+    "track groups": r.groups.map((g) => [g.group, g.name, g.markers]),
+    tracks: r.tracks.map((t) => [t.group, t.track, t.name, t.target?.class, t.target?.no, t.play, t.rec]),
+    "time ranges": r.ranges.map((x) => [x.group, x.track, x.range, x.rawStart, x.offset, x.speedFactor]),
+  });
+  const [a, b] = [shape(after), shape(before)];
+  for (const k of Object.keys(a) as Array<keyof typeof a>) if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) out.push(`the ${k} differ from before the edit`);
+  return out;
+}
+
+/**
+ * The positions that show whether an edit did what it should: every changed and new event, and the ones beside each removed
+ * one (another event removed instead would move them). null when that is most of a big show: then everything is read.
+ */
+function touchedPositions(b: TimecodeRead, work: Planned[], expected: Map<string, RawEvent[]>, addedPer: Map<string, number>): Record<string, number[]> | null {
+  const out: Record<string, number[]> = {};
+  let n = 0;
+  for (const [k, want] of expected) {
+    const mine = work.filter((p) => placeOf(p.event) === k);
+    const gone = mine.filter((p) => p.remove).map((p) => p.event.index).sort((x, y) => x - y);
+    const now = (index: number) => index - gone.filter((g) => g < index).length;
+    const at = new Set<number>();
+    for (const p of mine) if (!p.remove) at.add(now(p.event.index));
+    for (const g of gone) for (const i of [now(g) - 1, now(g)]) at.add(i);
+    for (let i = want.length - (addedPer.get(k) ?? 0) + 1; i <= want.length; i++) at.add(i);
+    out[k] = [...at].filter((i) => i >= 1 && i <= want.length).sort((x, y) => x - y);
+    n += out[k].length;
+  }
+  return n * 2 > b.eventCount + 20 ? null : out;
+}
+
+/** compareEdited for a read of the touched positions: those events, the number of events per place, tracks and time ranges. */
+function compareTouched(after: TimecodeRead, before: TimecodeRead, expected: Map<string, RawEvent[]>, addedPer: Map<string, number>, at: Record<string, number[]>): string[] {
+  const out = shapeProblems(after, before);
+  if (after.readErrors) out.push(`${after.readErrors} target(s), cue(s) or child list(s) could not be read back`);
+  const counts = new Map(after.subtracks.map((s) => [placeOf(s), Number(s.count ?? NaN)]));
+  for (const k of new Set([...expected.keys(), ...counts.keys()])) if ((counts.get(k) ?? 0) !== (expected.get(k)?.length ?? 0)) out.push(`track ${k.split(".")[1]} of group ${k.split(".")[0]} has ${counts.get(k) ?? 0} event(s), ${expected.get(k)?.length ?? 0} expected`);
+  const got = new Map(after.events.map((e) => [`${placeOf(e)}:${e.index}`, e]));
+  for (const [k, list] of Object.entries(at)) for (const i of list) {
+    const want = expected.get(k)!;
+    const h = got.get(`${k}:${i}`);
+    if (!h) out.push(`event ${i} of ${k} was not read back`);
+    else if (!sameEvent(want[i - 1], h, i > want.length - (addedPer.get(k) ?? 0))) out.push(`event ${i} on track ${k.split(".")[1]} of group ${k.split(".")[0]} reads ${describe(h)}, not ${describe(want[i - 1])}`);
+  }
+  return out;
+}
+
+/**
+ * The show as the last edit left it, for the next edit in a row. Used only when the show's tracks, targets, time ranges,
+ * settings and number of events per track still read the same; and each event an edit touches is compared with the console
+ * right before it is written, a difference makes the edit start over with a full read. Forgotten after KEEP_MS and by
+ * every other change this server sends (MutationLock.changes).
+ */
+const KEEP_MS = 120_000;
+let kept: { bridge: Gma3Bridge; lock: MutationLock; changes: number; n: number; read: TimecodeRead; at: number } | undefined;
+const outline = (r: TimecodeRead) => JSON.stringify([Object.entries(r.settings).filter(([k]) => !["Cursor"].includes(k)).sort(([x], [y]) => (x < y ? -1 : 1)), r.groups, r.tracks, r.ranges, r.subtracks, r.eventCount]);
+
+async function readForEdit({ bridge, mutations: lock }: ToolContext, n: number, t: number, fresh: boolean): Promise<{ read: TimecodeRead | null; known: boolean }> {
+  const k = kept;
+  if (!fresh && k && k.bridge === bridge && k.lock === lock && k.changes === lock.changes && k.n === n && Date.now() - k.at < KEEP_MS) {
+    const now = await readTimecode(bridge, n, t, "structure");
+    if (now && !now.readErrors && outline(now) === outline(k.read)) return { read: { ...now, events: k.read.events, truncated: false }, known: true };
+  }
+  kept = undefined;
+  return { read: await readTimecode(bridge, n, t, "events"), known: false };
+}
+
+/** The whole show after a verified edit: the plan, with what was read back in its place. */
+function keepRead({ bridge, mutations: lock }: ToolContext, n: number, after: TimecodeRead, expected: Map<string, RawEvent[]>): void {
+  const got = new Map(after.events.map((e) => [`${placeOf(e)}:${e.index}`, e]));
+  const events = [...expected].flatMap(([k, xs]) => xs.map((x, i) => got.get(`${k}:${i + 1}`) ?? { ...x, index: i + 1 }));
+  const { only: _only, ...rest } = after;
+  kept = { bridge, lock, changes: lock.changes, n, at: Date.now(), read: { ...rest, events } };
 }
 
 const describe = (e: RawEvent, fps?: Fps) => `${actionOf(e.token ?? e.name, e.status) ?? e.token ?? "?"}${eventCue(e) !== null ? ` cue ${eventCue(e)}` : ""} at ${e.raw === null ? "?" : formatTime(e.raw, fps)}`;
@@ -238,7 +309,9 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
   const bridge: Gma3Bridge = ctx.bridge;
   const t = ctx.requestTimeoutMs;
 
-  const body = async (): Promise<OperationResult> => {
+  let known = false;
+  let sent = false;
+  const body = async (fresh = false): Promise<OperationResult> => {
     const steps: StepResult[] = [];
     const warnings: string[] = [];
     const refuse = (name: string, error: string, extra?: Record<string, unknown>) => {
@@ -249,7 +322,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     // 1. The show as it is.
     let before: TimecodeRead | null;
     try {
-      before = await readTimecode(bridge, n, t, "events");
+      ({ read: before, known } = await readForEdit(ctx, n, t, fresh));
     } catch (err) {
       return refuse("read_timecode", err instanceof Error ? err.message : String(err));
     }
@@ -373,7 +446,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     // The events of a switched off track do not run, so they do not count for the others.
     const touched = new Set([...slots.filter((x) => x.changed), ...flowBefore.filter((x) => planned.has(x.was as RawEvent))].map((x) => x.lane));
     const quiet = new Set([...offLanes(b)].filter((x) => !touched.has(x)));
-    const judge = (xs: FlowSlot[], was: FlowSlot[]) => decideFlow(bridge, { slots: xs, before: was, shifted: shiftedTracks(b), addresses: sequenceAddresses(b), coming: around.coming, leaving: around.leaving }, t);
+    const judge = (xs: FlowSlot[], was: FlowSlot[], about?: ReadonlySet<string>) => decideFlow(bridge, { slots: xs, before: was, about, shifted: shiftedTracks(b), addresses: sequenceAddresses(b), coming: around.coming, leaving: around.leaving }, t);
     // Edits on switched on and switched off tracks in one call: the ones that run are judged without the others, and those
     // then as if switched on, beside what the first are now.
     const dark = new Set([...offLanes(b)].filter((x) => touched.has(x)));
@@ -385,11 +458,11 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
         if (!loud(x) || !x.changed) return x;
         const p = x.was ? planned.get(x.was as RawEvent) : undefined;
         const a = x.was ? undefined : added.find((y) => `${y.group}.${y.track}` === x.lane && y.raw === x.raw && (y.cue ?? null) === x.cue);
-        const action = p?.newAction ?? a?.action ?? x.action;
+        const action = p?.newAction ?? ((x.action as string) === "auto" ? a?.action : undefined) ?? x.action;
         return { ...x, action, own: false, changed: false, put: undefined };
       });
       const heard = (x: FlowSlot) => !quiet.has(x.lane);
-      const second = await judge(settled.filter(heard), flowBefore.filter(heard));
+      const second = await judge(settled.filter(heard), flowBefore.filter(heard), dark);
       flow.undecided.push(...second.undecided);
       flow.warnings.push(...second.warnings.filter((x) => !flow.warnings.includes(x)));
     }
@@ -438,6 +511,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
       const was = (p: Planned) => ({ index: p.event.index, was: { raw: p.event.raw, token: p.event.token, ...(p.event.status !== undefined ? { status: p.event.status } : {}), cue: p.event.cue ? (p.event.cue.invalid ? "invalid" : String(p.event.cue.addr ?? "")) : "" } });
       return {
         at: { timecode: n, action: "edit_events", group, track, range, subtrack },
+        was,
         count: b.events.filter((x) => placeOf(x) === k).length,
         new: subtrack === expectedSubtrack(b, group, track) && range === 1 ? added.filter((a) => a.group === group && a.track === track).length : 0,
         changes: mine.filter((p) => !p.remove && (p.raw !== undefined || p.newCue !== undefined)).map((p) => ({ ...was(p), ...(p.raw !== undefined ? { raw: p.raw } : {}), ...(p.newCue !== undefined ? { cue: `Sequence ${sequence} Cue ${p.newCue}` } : {}) })),
@@ -450,7 +524,9 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     const chunks = <T>(xs: T[]): T[][] => Array.from({ length: Math.ceil(xs.length / TC_EVENTS_PER_REQUEST) }, (_, i) => xs.slice(i * TC_EVENTS_PER_REQUEST, (i + 1) * TC_EVENTS_PER_REQUEST));
     let bridgeProblem: string | undefined;
     for (const pl of places) {
-      for (const [key, part] of [...chunks(pl.changes).map((c) => ["changes", c] as const), ...chunks(pl.removes).map((c) => ["removes", c] as const)]) {
+      // An event that only gets another action is checked with the time it has.
+      const looks = [...pl.changes, ...pl.tokens.filter(({ p }) => p.raw === undefined && p.newCue === undefined).map(({ p }) => ({ ...pl.was(p), raw: p.event.raw }))];
+      for (const [key, part] of [...chunks(looks).map((c) => ["changes", c] as const), ...chunks(pl.removes).map((c) => ["removes", c] as const)]) {
         if (bridgeProblem) break;
         const s = await edit(bridge, { ...pl.at, count: pl.count, [key]: part, check: true }, t, "check_events");
         // A packed read leaves out an event's own settings: the bridge names them before the event is changed or removed.
@@ -478,11 +554,15 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     const untouched = b.eventCount - work.length;
     const extra: Record<string, unknown> = { edits: report, counts: { ...counts, untouched } };
     if (raw.preview === true) {
+      if (bridgeProblem && known) return body(true);
       if (bridgeProblem) warnings.push(`the real call would be refused: ${bridgeProblem}`);
       return buildResult({ operation: op, target, steps, warnings, summary: `Preview only; nothing was sent. ${ref}: ${said}; ${untouched} event(s) stay as they are.`, extra: { ...extra, preview: true } });
     }
     if (bridgeProblem) return refuse("check_events", bridgeProblem, extra);
     if (!work.length && !added.length) return buildResult({ operation: op, target, steps, verification: { status: "matched", checked: "every named event already reads as asked" }, warnings, summary: `${ref} already is as asked; nothing was sent.`, extra });
+
+    kept = undefined;
+    sent = true;
 
     // 5. Changes, then actions (each event looked at just before), then new events, then removals (positions from the end; new events are stored after all others).
     let ok = true;
@@ -521,18 +601,29 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
         }
       }
       if (raw.verify !== false || !ok) {
-        after = await readTimecode(bridge, n, t, "events");
-        if (after && keep !== undefined) await settledLength(bridge, n, t, after, keep);
-        steps.push(asRead({ name: "read_back", status: "succeeded", op: "timecode.read" }));
         const addedPer = new Map<string, number>();
         for (const a of added) { const k = `${a.group}.${a.track}.1.${expectedSubtrack(b, a.group, a.track)}`; addedPer.set(k, (addedPer.get(k) ?? 0) + 1); }
-        const problems = after ? compareEdited(after, b, expected, addedPer) : [`${ref} does not exist any more`];
+        // Only what the edits touched, and the number of all others; everything after a failed step or a difference.
+        const at = ok ? touchedPositions(b, work, expected, addedPer) : null;
+        let problems: string[] = [];
+        if (at) {
+          after = await readTimecode(bridge, n, t, at);
+          if (after?.only) problems = compareTouched(after, b, expected, addedPer, at);
+        }
+        if (!at || (after && (problems.length || !after.only))) {
+          if (!at || after?.only) after = await readTimecode(bridge, n, t, "events");
+          problems = after ? compareEdited(after, b, expected, addedPer) : [];
+        }
+        if (!after) problems = [`${ref} does not exist any more`];
+        if (after && keep !== undefined) await settledLength(bridge, n, t, after, keep);
+        steps.push(asRead({ name: "read_back", status: "succeeded", op: "timecode.read" }));
         if (after && keep !== undefined) {
           const got = after.settings.RawDuration;
           if (typeof got !== "number" || Math.abs(fromRaw(got) - fromRaw(keep)) > 0.01) problems.unshift(`the show's length reads ${typeof got === "number" ? formatTime(got, fps) : "nothing"}, it was ${formatTime(keep, fps)}`);
         }
-        const checked = `the whole ${ref} against the plan: the edited events, the time, action and cue of every other event, and that the tracks, targets, sounds and the start, offset and speed of the time ranges are unchanged${keep !== undefined ? ", the length too" : ""}`;
+        const checked = `${after?.only ? `${ref} against the plan: the edited events and the ones beside removed ones, the number of events on every track` : `the whole ${ref} against the plan: the edited events, the time, action and cue of every other event`}, and that the tracks, targets, sounds and the start, offset and speed of the time ranges are unchanged${keep !== undefined ? ", the length too" : ""}`;
         verification = problems.length ? { status: "mismatched", checked, detail: `${problems.slice(0, 12).join("; ")}${problems.length > 12 ? `; and ${problems.length - 12} more` : ""}` } : { status: "matched", checked };
+        if (after?.only && ok && !problems.length) keepRead(ctx, n, after, expected);
         if (after) extra.show = { eventCount: after.eventCount, durationSeconds: typeof after.settings.RawDuration === "number" ? fromRaw(after.settings.RawDuration) : null };
       }
     } catch (err) {
@@ -542,7 +633,12 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     if (!ok) warnings.push("a step failed: some of the edits may be stored. Read the show (gma3_timecodes) before sending the rest");
     return buildResult({ operation: op, target, steps, verification, warnings, ...(ok && verification.status !== "mismatched" ? { summary: `${ref}: ${said}; ${untouched} event(s) left as they were${verification.status === "matched" ? ", read back and compared" : ""}.` } : {}), extra });
   };
-  return raw.preview === true ? body() : ctx.mutations.run(body);
+  // Refused, or nothing to do, on the kept read, which can be behind the console: once more from a full read. Nothing was written.
+  const attempt = async () => {
+    const r = await body();
+    return known && !sent && (raw.preview !== true || r.outcome === "failed") ? body(true) : r;
+  };
+  return raw.preview === true ? attempt() : ctx.mutations.run(attempt, { counted: false });
 }
 
 /** One event's action through its Token, after a look that the address still is that event. */
