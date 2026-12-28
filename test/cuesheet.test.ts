@@ -306,6 +306,20 @@ test("cue.sheet: many cues per request, the same answer as cue by cue; an older 
     assert.deepEqual(bad.cues.map((c: Row) => c.unread), [true, true]);
     assert.match(bad.problems.join("\n"), /1 cue\(s\) of Sequence 5 without a readable number[^]*go on with from: 3[^]*recipe lines could not be listed[^]*parts could not be listed/);
     assert.equal(bad.next, "3");
+    // The cues moved between two answers: read afresh once, then said.
+    const cue = (no: number) => ({ no: no * 1000, name: "x", props: {}, parts: [] });
+    let answers: Row[] = [{ cues: [cue(1)], total: 6, next: 2 }, { cues: [cue(3)], total: 5 }, { cues: [cue(2), cue(3)], total: 5 }];
+    s.h.fake.on("cue.sheet", () => answers.shift());
+    const moved = (await s.sheet({ sequence: 5 })).result;
+    assert.deepEqual([moved.cues.map((c: Row) => c.cue), moved.complete], [["2", "3"], true]);
+    answers = [{ cues: [cue(1)], total: 6, next: 2 }, { cues: [], total: 5 }, { cues: [cue(2)], total: 5, next: 2 }, { cues: [cue(3)], total: 6 }];
+    assert.match((await s.sheet({ sequence: 5 })).result.problems.join(), /changed while it was read/);
+    answers = [{ cues: [cue(1)], total: 5, more: 2000, beyond: [2000] }];
+    const over = (await s.sheet({ sequence: 5, cues: [1, 2, 9] })).result;
+    assert.match(over.problems.join("; "), /not in Sequence 5: cue 9; .*go on with from: 2/);
+    // Another data pool is asked for by its own name.
+    s.h.fake.on("cue.sheet", (a) => ({ cues: [], total: 0, ref: assert.match(String(a.ref), /^DataPool 2 Sequence 5$/) }));
+    assert.equal((await s.sheet({ sequence: 5, data_pool: 2 })).isError, false);
     s.h.fake.on("cue.sheet", () => { throw new Error("[bad-args] Sequence 5 is not a sequence"); });
     const none = await s.sheet({ sequence: 5 });
     assert.equal(none.isError, true);

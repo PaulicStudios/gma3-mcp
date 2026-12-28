@@ -250,6 +250,25 @@ do
   registry[seq].children = { kids[3], gone, kids[4] }
   check("cue.sheet: a cue without a readable number is counted", ask({}).result.unnumbered == 1 and nos(ask({})) == "1000,2500")
   registry[seq].children = kids
+  check("cue.sheet: which of the asked cues are there beyond the limit", J(ask({ cues = { 1000, 3000, 4000, 9000 }, limit = 1 }).result.beyond) == "[3000,4000]" and ask({ limit = 1 }).result.beyond == nil)
+  do -- One cue, line column or class that cannot be read does not hide itself or take the others along.
+    local children, class = methods.Children, methods.GetClass
+    methods.Children = function(u) if u == kids[4] then return { setmetatable({}, { __index = function() error("dead") end }) } end; return children(u) end
+    local x = ask({})
+    methods.Children = children
+    check("cue.sheet: a cue that cannot be read is named, the others are read", x.ok and nos(x) == "1000,2500,3000,4000" and x.result.cues[2].unread ~= nil and x.result.cues[3].unread == nil, J(x))
+    methods.GetClass = function(u) if u == kids[4] then return nil end; return class(u) end
+    x = ask({})
+    methods.GetClass = class
+    check("cue.sheet: a cue whose class cannot be read stays", nos(x) == "1000,2500,3000,4000", J(x))
+    registry[registry[p0].children[1]].props.x = function() error("busy") end
+    registry[registry[p0].children[1]].props.selection = function() error("busy") end
+    x = request("cue.sheet", { ref = "Sequence 1", budgetMs = 1000, to = 1000, fields = { "Selection" }, columns = { "X", "XBlock" } })
+    registry[registry[p0].children[1]].props.x = nil
+    registry[registry[p0].children[1]].props.selection = group
+    local e = x.ok and x.result.cues[1].parts[1].lines[1].fieldErrors
+    check("cue.sheet: unread fields and axis columns are named", e and e.X ~= nil and e.Selection ~= nil and x.result.cues[1].parts[1].lines[1].fields.XBlock == "2", J(x))
+  end
   local bad = ask({ ref = "Preset 23.3" })
   check("cue.sheet: only a sequence", bad.ok == false and tostring(bad.error):find("not a sequence") ~= nil, J(bad))
   local sock = require("socket")

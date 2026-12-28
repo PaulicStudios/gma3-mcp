@@ -148,6 +148,7 @@ export function foldState(cues: CueRead[], fixtures: string[], tracking: boolean
 }
 
 interface SheetPart { part?: number | null; timing?: Row; command?: Row; lines?: LineItem[]; recipes?: unknown[]; otherChildren?: unknown[]; unread?: string }
+interface Sheet { cues: SheetCue[]; unnumbered: number; more?: number; beyond: number[]; changed?: boolean }
 interface SheetCue { no: number; name?: string | null; props?: Row; parts?: SheetPart[]; unread?: string }
 const SHEET_FIELDS = ["Enabled", "Selection", "Values", "MAtricks", "Filter", "SelectionMode"];
 
@@ -155,21 +156,31 @@ const SHEET_FIELDS = ["Enabled", "Selection", "Values", "MAtricks", "Filter", "S
  * The chosen cues with their recipe lines, many per request (bridge 0.65.0); null when the bridge cannot. `no` is the
  * cue number times 1000; `more` is the first cue beyond MAX_SHEET_CUES.
  */
-async function readSheet(bridge: Gma3Bridge, sequence: number, which: { from?: string; to?: string; cues?: string[] }, t: number): Promise<{ cues: SheetCue[]; unnumbered: number; more?: number } | null> {
+async function readSheet(bridge: Gma3Bridge, sequence: number, which: { from?: string; to?: string; cues?: string[] }, t: number): Promise<Sheet | null> {
   const k = (x: string | undefined) => (x === undefined ? undefined : Math.round(Number(x) * 1000));
   const args = { ref: `Sequence ${sequence}`, from: k(which.from), to: k(which.to), cues: which.cues?.map((c) => k(c)), limit: MAX_SHEET_CUES, fields: SHEET_FIELDS, columns: LINE_COLUMN_PROPS };
-  const out: { cues: SheetCue[]; unnumbered: number; more?: number } = { cues: [], unnumbered: 0 };
+  const fresh = (): Sheet => ({ cues: [], unnumbered: 0, beyond: [] });
+  let out = fresh();
+  let total: number | undefined;
+  let again = false;
   for (let resume: number | undefined, held = 0; ; ) {
-    let r: { cues?: SheetCue[]; unnumbered?: number; next?: number; more?: number; held?: number };
+    let r: { cues?: SheetCue[]; unnumbered?: number; next?: number; more?: number; held?: number; total?: number; beyond?: number[] };
     try {
       r = (await bridge.request("cue.sheet", { ...args, resume, held }, t)) as typeof r;
     } catch (err) {
       if (isUnknownOp(err)) return null;
       throw new Error(`Sequence ${sequence} could not be read: ${errText(err)}`);
     }
+    // Places are counted: a cue stored or deleted in between moves the rest. Read afresh, once.
+    if (total !== undefined && r.total !== total) {
+      if (!again) { again = true; out = fresh(); total = resume = undefined; held = 0; continue; }
+      out.changed = true;
+    }
+    total = r.total;
     out.cues.push(...(r.cues ?? []));
+    out.beyond.push(...(r.beyond ?? []));
     out.unnumbered += r.unnumbered ?? 0;
-    if (r.more !== undefined) out.more = r.more;
+    out.more ??= r.more;
     if (r.next === undefined) break;
     if (r.next <= (resume ?? 0)) throw new Error(`Sequence ${sequence} could not be read: the bridge does not go on after cue ${out.cues.length}`);
     resume = r.next;
@@ -212,7 +223,9 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
   let pick = sheet
     ? sheet.cues.map((c) => ({ no: c.no / 1000, cue: cueText(c.no / 1000), name: c.name ?? null }))
     : list.cues.filter((c) => (only ? only.includes(c.cue) : (from === undefined || c.no >= Number(from) - 1e-9) && (to === undefined || c.no <= Number(to) + 1e-9)));
-  const gone = sheet?.more !== undefined ? [] : only?.filter((c) => !pick.some((p) => p.cue === c)) ?? [];
+  if (sheet?.changed) problems.push(`Sequence ${sequence} changed while it was read: cues may be missing or listed twice`);
+  const there = new Set([...pick.map((p) => p.cue), ...(sheet?.beyond ?? []).map((n) => cueText(n / 1000))]);
+  const gone = only?.filter((c) => !there.has(c)) ?? [];
   if (gone.length) problems.push(`not in Sequence ${sequence}: cue ${gone.join(", ")}`);
   let next = sheet?.more !== undefined ? cueText(sheet.more / 1000) : undefined;
   if (pick.length > MAX_SHEET_CUES) { next = pick[MAX_SHEET_CUES].cue; pick = pick.slice(0, MAX_SHEET_CUES); }

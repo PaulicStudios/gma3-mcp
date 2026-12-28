@@ -8348,7 +8348,7 @@ end
 --   fields? = names read from every recipe line as stored, columns? = names read as displayed }
 -- -> { cues = [{ no, name, props, parts = [{ part, timing, command, lines, unread }], unread }], unnumbered, next?, more? }
 -- A line is { class, index, name, fields, fieldErrors }; a column that is empty, None or that the line does not have is left out. `next`: go on there
--- after budgetMs; `more`: the first cue beyond limit.
+-- after budgetMs; `more`: the first cue beyond limit; `beyond`: which of `cues` are there beyond it. A cue that cannot be read is named with `unread`.
 ops["cue.sheet"] = function(args)
   local seq = resolve(args.ref)
   if safeCall(seq, "GetClass") ~= "Sequence" then raise("[bad-args] " .. tostring(args.ref) .. " is not a sequence") end
@@ -8387,11 +8387,35 @@ ops["cue.sheet"] = function(args)
     end
     for _, name in ipairs(type(args.fields) == "table" and args.fields or {}) do put(name, field(r, get, name)) end
     for _, name in ipairs(type(args.columns) == "table" and args.columns or {}) do
-      local v = column(r, get, name)
-      if v ~= nil and v ~= "" and v ~= "None" then line.fields[name] = v end
+      local v, err = column(r, get, name)
+      if v ~= nil and v ~= "" and v ~= "None" then line.fields[name] = v
+      -- These choose a part of the group: without them the line would read as the whole of it.
+      elseif err ~= nil and (name == "X" or name == "Y" or name == "Z") then put(name, nil, err) end
     end
     -- Converted here: this deep in the answer it would be cut at the depth limit.
     return setmetatable(toJsonSafe(line), { __jsonsafe = true })
+  end
+  local function cueOf(c, no)
+    local cue = { no = no, name = safeProp(c, "name"), parts = {}, props = {
+      trigType = textProp(c, "TrigType"), trigTime = textProp(c, "TrigTime"), release = textProp(c, "Release"), ["break"] = textProp(c, "Break"), note = textProp(c, "Note") } }
+    local okP, parts = pcall(c.Children, c)
+    if not okP or type(parts) ~= "table" then cue.unread = "its parts could not be listed"; parts = {} end
+    for _, p in ipairs(parts) do
+      local part = { part = numProp(p, "Part"), lines = {},
+        timing = { cueInFade = textProp(p, "CueInFade"), cueInDelay = textProp(p, "CueInDelay"), cueOutFade = textProp(p, "CueOutFade"), cueOutDelay = textProp(p, "CueOutDelay"),
+          snapDelay = textProp(p, "SnapDelay"), transition = textProp(p, "Transition"), trackingDistance = textProp(p, "TrackingDistance") },
+        command = { text = textProp(p, "Command"), delay = textProp(p, "CommandDelay"), enabled = yesNo(textProp(p, "CommandEnabled")) } }
+      local okL, lines = pcall(p.Children, p)
+      if not okL or type(lines) ~= "table" then part.unread = "its recipe lines could not be listed"; lines = {} end
+      for _, r in ipairs(lines) do
+        local class = safeCall(r, "GetClass")
+        if class == "StandardRecipe" or class == "PhaserRecipe" then part.lines[#part.lines + 1] = lineOf(r, class) end
+      end
+      emptyArray(part.lines)
+      cue.parts[#cue.parts + 1] = part
+    end
+    emptyArray(cue.parts)
+    return cue
   end
   local out = { cues = {}, unnumbered = 0, total = #kids }
   local started, held = now(), tonumber(args.held) or 0
@@ -8400,35 +8424,23 @@ ops["cue.sheet"] = function(args)
     local c = kids[i]
     local okV, valid = pcall(IsObjectValid, c)
     local no, noError
-    if okV and valid == false then noError = "invalid" elseif safeCall(c, "GetClass") == "Cue" then
+    if okV and valid == false then noError = "invalid" elseif (safeCall(c, "GetClass") or "Cue") == "Cue" then
       no, noError = getProp(c, "No")
       no = tonumber(no)
     end
     if not no and noError and not tostring(safeProp(c, "name")):lower():match("^offcue$") and not tostring(safeProp(c, "name")):lower():match("^cuezero$") then out.unnumbered = out.unnumbered + 1 end
     if no and no > 0 and (not from or no >= from) and (not to or no <= to) and (not want or want[math.floor(no + 0.5)]) then
-      if held >= limit then out.more = no; break end
-      held = held + 1
-      local cue = { no = no, name = safeProp(c, "name"), parts = {}, props = {
-        trigType = textProp(c, "TrigType"), trigTime = textProp(c, "TrigTime"), release = textProp(c, "Release"), ["break"] = textProp(c, "Break"), note = textProp(c, "Note") } }
-      local okP, parts = pcall(c.Children, c)
-      if not okP or type(parts) ~= "table" then cue.unread = "its parts could not be listed"; parts = {} end
-      for _, p in ipairs(parts) do
-        local part = { part = numProp(p, "Part"), lines = {},
-          timing = { cueInFade = textProp(p, "CueInFade"), cueInDelay = textProp(p, "CueInDelay"), cueOutFade = textProp(p, "CueOutFade"), cueOutDelay = textProp(p, "CueOutDelay"),
-            snapDelay = textProp(p, "SnapDelay"), transition = textProp(p, "Transition"), trackingDistance = textProp(p, "TrackingDistance") },
-          command = { text = textProp(p, "Command"), delay = textProp(p, "CommandDelay"), enabled = yesNo(textProp(p, "CommandEnabled")) } }
-        local okL, lines = pcall(p.Children, p)
-        if not okL or type(lines) ~= "table" then part.unread = "its recipe lines could not be listed"; lines = {} end
-        for _, r in ipairs(lines) do
-          local class = safeCall(r, "GetClass")
-          if class == "StandardRecipe" or class == "PhaserRecipe" then part.lines[#part.lines + 1] = lineOf(r, class) end
-        end
-        emptyArray(part.lines)
-        cue.parts[#cue.parts + 1] = part
+      if held >= limit then
+        out.more = out.more or no
+        if want then out.beyond = out.beyond or emptyArray({}); out.beyond[#out.beyond + 1] = no end
+        goto continue
       end
-      emptyArray(cue.parts)
+      held = held + 1
+      local okC, cue = pcall(cueOf, c, no)
+      if not okC then cue = { no = no, name = safeProp(c, "name"), unread = tostring(cue), parts = emptyArray({}) } end
       out.cues[#out.cues + 1] = cue
     end
+    ::continue::
     i = i + 1
     if i <= #kids and now() - started >= budget then out.next = i; break end
   end

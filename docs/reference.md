@@ -586,7 +586,7 @@ Read-only ops (not guarded, usable with Lua disabled):
 * `cue.sheet {ref: "Sequence N", from?, to?, cues?, limit?, held?, fields?, columns?, resume?, budgetMs?}` (0.65.0, read-only): what cues are made of, without
   the stored values: `{total, held, unnumbered, cues: [{no, name, props, parts: [{part, timing, command, lines, unread}], unread}], next?, more?}`.
   Cue numbers are times 1000, `cues` lists them. A line has the `fields` as stored and those `columns`, as displayed, that are not empty or None.
-  `next` is the `resume` of the next request (send `held` along), `more` the first cue beyond `limit` (200).
+  `next` is the `resume` of the next request (send `held` along), `more` the first cue beyond `limit` (200), `beyond` which of `cues` are there beyond it. `total` counts all children: another one in a later answer means that the places moved.
 * `preset.read {ref, typesFor?}` (a preset, e.g. `"Preset 4.12"`, or its numeric address): `{ref, addr, addrNative,
   no, name, pool: {no, name}, presetMode, storedData, featureGroup, lock, maxDepth, hasMAtricks, magic, inputFilter,
   referencedBy, dependencies, dependenciesReadable, rows, count, truncated, types?}`. Each row comes from
