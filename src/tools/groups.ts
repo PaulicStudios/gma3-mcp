@@ -51,7 +51,7 @@ import { resolveCellLists } from "./cellorder.js";
 import { aheadTimeout, mapAhead } from "../ahead.js";
 import { HeldLock } from "../mutations.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import {
   asRead,
   buildResult,
@@ -1213,15 +1213,12 @@ export const registerGroupTools: RegisterTools = (server, ctx) => {
         "Grid cells are the selection grid MAtricks and phasers use, not physical stage positions. Needs bridge 0.21.0.",
       inputSchema: { ...dataPoolShape, group: z.number().optional().describe("Group number; omit to read the current selection."), groups: z.array(z.number()).optional().describe("Several groups: only their names and members.") },
     },
-    async (args) => {
-      try {
+    async (args) =>
+      readOnly(async () => {
         const a = args as { group?: number; groups?: unknown };
         if (a.groups !== undefined && a.group !== undefined) throw new Error("give group or groups, not both");
-        return json(a.groups !== undefined ? await groupMembers(inDataPool(ctx, args), a.groups) : await selectionGrid(inDataPool(ctx, args), a));
-      } catch (err) {
-        return { content: [{ type: "text", text: errText(err) }], isError: true };
-      }
-    },
+        return a.groups !== undefined ? await groupMembers(inDataPool(ctx, args), a.groups) : await selectionGrid(inDataPool(ctx, args), a);
+      }),
   );
 
   server.registerTool(
@@ -1283,13 +1280,7 @@ export const registerGroupTools: RegisterTools = (server, ctx) => {
         "Read-only. The per-axis settings of MAtricks <n>: wings, blocks, groups, width, shift, shuffle, and the fade/delay (seconds), phase (degrees) and speed (BPM) distributions as {from, to}; null means None. Also lists other settings that differ from a fresh MAtricks. Sends no command.",
       inputSchema: { matricks: z.number().describe("MAtricks pool number.") },
     },
-    async (args) => {
-      try {
-        return json(await readMatricks(ctx, args as { matricks: number }));
-      } catch (err) {
-        return { content: [{ type: "text", text: errText(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => readMatricks(ctx, args as { matricks: number })),
   );
 
   server.registerTool(

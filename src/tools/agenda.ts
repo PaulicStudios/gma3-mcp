@@ -40,7 +40,7 @@ import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch
 import { asRead, buildResult, commandStep, requestStep, stepFromError, timeToSeconds, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { ValidationError, describe, objectName, quoteName } from "../validate.js";
 import { isNotFoundError, readObjects } from "./common.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { errText } from "../util.js";
 
 export const AGENDA_MODES = ["absolute", "dawn", "sunrise", "sunset", "dusk"] as const;
@@ -931,13 +931,7 @@ export const registerAgendaTools: RegisterTools = (server, ctx) => {
         detail: z.boolean().optional().describe("Every property of each entry and its property names."),
       },
     },
-    async (args) => {
-      try {
-        return json(await readAgendaTool(ctx, args as ReadAgendaArgs));
-      } catch (err) {
-        return { content: [{ type: "text", text: errText(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => readAgendaTool(ctx, args as ReadAgendaArgs)),
   );
 
   server.registerTool(

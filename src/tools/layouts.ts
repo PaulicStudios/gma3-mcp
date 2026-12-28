@@ -26,9 +26,8 @@
 import { z } from "zod";
 import { asRead, buildResult, commandStep, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { readObjects } from "./common.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { checkPoolName, ON_NAME_TAKEN, type OnNameTaken, type PoolNameCache, nameOrSuffixed } from "./poolnames.js";
-import { errText } from "../util.js";
 
 /** Pool keywords an element may show (one object per element). */
 const KEYWORDS: Record<string, string> = {
@@ -651,13 +650,7 @@ export const registerLayoutTools: RegisterTools = (server, ctx) => {
         offset: z.number().int().min(0).optional().describe("Start at this element (0-based)."),
       },
     },
-    async (args) => {
-      try {
-        return json(await readLayouts(ctx, args as { layout?: number; offset?: number }));
-      } catch (err) {
-        return { content: [{ type: "text", text: errText(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => readLayouts(ctx, args as { layout?: number; offset?: number })),
   );
 
   server.registerTool(

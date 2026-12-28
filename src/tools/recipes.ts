@@ -38,9 +38,9 @@
 import { z } from "zod";
 import { aheadTimeout, mapAhead, readAhead } from "../ahead.js";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { presetId, storeTakesMore, type PresetRead, type PresetRow, readPreset } from "./presets.js";
-import { cueRef, readObjects } from "./common.js";
+import { cueRef, readObjects, isNotFoundError } from "./common.js";
 import { CUE_TIME_KEYS, editCues, environmentOf } from "./cuelists.js";
 import { transitionName } from "./cues.js";
 import { fpsOf, parseTime, timeSchema, type Fps } from "./timecode.js";
@@ -175,14 +175,13 @@ export const listComplete = (r: { total?: number; offset?: number; count?: numbe
   !r || typeof r.total !== "number" || (r.offset ?? 0) + (r.count ?? r.items?.length ?? 0) >= r.total;
 
 const NEEDS_BRIDGE = "the console runs an older bridge plugin (bridge 0.24.0 reads the cooked state of a cue part); update the plugin";
-const notFound = (err: unknown) => err instanceof BridgeError && /no objects? found|no object at address|path not found/i.test(err.message);
 
 export async function readLines(bridge: Gma3Bridge, t: Target, timeout: number): Promise<Line[] | null> {
   let res: { total?: number; offset?: number; count?: number; items?: Array<{ class?: string; index?: number; name?: string; fields?: Record<string, unknown>; fieldErrors?: Record<string, unknown> }> };
   try {
     res = (await bridge.request("children", { ref: targetRef(t), fields: LINE_FIELDS, asText: false, limit: 1000 }, timeout)) as typeof res;
   } catch (err) {
-    if (notFound(err)) return null;
+    if (isNotFoundError(err)) return null;
     throw err;
   }
   if (!listComplete(res)) throw new IncompleteRead(`${label(t)} has ${res.total} children; only ${res.count ?? res.items?.length ?? 0} were read`);
@@ -230,7 +229,7 @@ export async function readGroup(bridge: Gma3Bridge, n: number, t: number, cache:
     const known = g.items.filter((x) => !x.unreadable && typeof x.sfIndex === "number");
     info = { exists: true, members: known.map((x) => ({ fixture: x.fixture ?? `#${x.sfIndex}`, sfIndex: x.sfIndex! })), unreadable: g.items.length - known.length, truncated: g.truncated === true };
   } catch (err) {
-    if (!notFound(err)) throw err;
+    if (!isNotFoundError(err)) throw err;
     info = { exists: false, members: [], unreadable: 0 };
   }
   cache.set(n, info);
@@ -541,7 +540,7 @@ export async function editRecipe(ctx: ToolContext, raw: EditArgs): Promise<Opera
               if (!p) missing.push(`Preset ${values.pool}.${values.number}`);
             }
             if (matricks !== undefined) {
-              const m = (await bridge.request("objects", { ref: `MAtricks ${matricks}`, fields: [], limit: 1 }, tm).catch((err: unknown) => (notFound(err) ? null : Promise.reject(err)))) as { items?: unknown[] } | null;
+              const m = (await bridge.request("objects", { ref: `MAtricks ${matricks}`, fields: [], limit: 1 }, tm).catch((err: unknown) => (isNotFoundError(err) ? null : Promise.reject(err)))) as { items?: unknown[] } | null;
               if (!m?.items?.length) missing.push(`MAtricks ${matricks}`);
             }
           } catch (err) {
@@ -1263,7 +1262,7 @@ export async function storeRecipeCues(ctx: ToolContext, raw: Record<string, unkn
           try {
             // Only whether a preset is there and its address: its values are not needed to write a line.
             const object = async (ref: string) => {
-              const m = (await bridge.request("objects", { ref, fields: [], limit: 1 }, aheadTimeout(t)).catch((err: unknown) => (notFound(err) ? null : Promise.reject(err)))) as { items?: Array<{ addr?: string; invalid?: boolean }> } | null;
+              const m = (await bridge.request("objects", { ref, fields: [], limit: 1 }, aheadTimeout(t)).catch((err: unknown) => (isNotFoundError(err) ? null : Promise.reject(err)))) as { items?: Array<{ addr?: string; invalid?: boolean }> } | null;
               return m?.items?.[0]?.invalid ? undefined : m?.items?.[0];
             };
             const found = await mapAhead(refs, async (ref): Promise<{ group?: GroupInfo; object?: { addr?: string } }> => (ref.startsWith("Group ") ? { group: await readGroup(bridge, Number(ref.slice(6)), aheadTimeout(t), groups) } : { object: await object(ref) }));
@@ -1734,13 +1733,7 @@ export const registerRecipeTools: RegisterTools = (server, ctx) => {
         "plus the target's coverage: per fixture which attributes are cooked (from recipes) and which are stored directly. Lines whose coverage is not predicted (phaser recipes, filters) are flagged; presets that embed others are noted. Needs bridge 0.24.0.",
       inputSchema: { target: targetSchema.describe("Preset or cue part.") },
     },
-    async (args) => {
-      try {
-        return json(await readRecipes(ctx, args as { target: unknown }));
-      } catch (err) {
-        return { content: [{ type: "text", text: errText(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => readRecipes(ctx, args as { target: unknown })),
   );
 
   server.registerTool(

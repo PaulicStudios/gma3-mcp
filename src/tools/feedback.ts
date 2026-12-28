@@ -25,7 +25,7 @@
 import { z } from "zod";
 import { BridgeError } from "../bridge.js";
 import { json, type RegisterTools, type ToolContext } from "./context.js";
-import type { ToolResult } from "../results.js";
+import { type ToolResult, validationError } from "../results.js";
 import { errText } from "../util.js";
 
 /** Reader names the module offers (documented; the bridge's `feedback.describe` is authoritative). */
@@ -131,10 +131,6 @@ export function normaliseResult(raw: unknown): FeedbackResult {
   };
 }
 
-function validationError(errors: string[]): ToolResult {
-  return { content: [{ type: "text", text: JSON.stringify({ tool: "gma3_feedback", error: "validation failed", validationErrors: errors }) }], isError: true };
-}
-
 function bridgeFailure(err: unknown): ToolResult {
   const message = errText(err);
   let text = message;
@@ -178,7 +174,7 @@ export const registerFeedbackTools: RegisterTools = (server, ctx: ToolContext) =
       dup("displays", displays);
       dup("executors", executors);
       dup("sequences", sequences);
-      if (errors.length) return validationError(errors);
+      if (errors.length) return validationError("gma3_feedback", errors);
       const nothingNamed = !readers?.length && !executors?.length && !sequences?.length;
       const args: Record<string, unknown> = {};
       if (nothingNamed) args.all = true;

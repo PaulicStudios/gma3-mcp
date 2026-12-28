@@ -23,8 +23,7 @@ import { BridgeError } from "../bridge.js";
 import { requestWhenFree, sameRows, type Row } from "../busy.js";
 import { asRead, buildResult, notRequested, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, finiteNumber } from "../validate.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
-import { errText } from "../util.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 
 type Protocol = "artnet" | "sacn";
 interface Entry {
@@ -528,13 +527,7 @@ export const registerDmxOutputTools: RegisterTools = (server, ctx) => {
         "Also both protocols (output and input switches, interface, every data entry: local universes, amount, protocol universe, mode, enabled, priority) and the output stations. Use it when gma3_fixture_output or gma3_dmx return no values. Needs bridge 0.30.0.",
       inputSchema: { universes: z.array(z.number()).optional().describe("Universes to include besides the ones in use (1..1024).") },
     },
-    async (args) => {
-      try {
-        return json(await readOutput(ctx, args as Record<string, unknown>));
-      } catch (err) {
-        return { content: [{ type: "text" as const, text: errText(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => readOutput(ctx, args as Record<string, unknown>)),
   );
 
   server.registerTool(

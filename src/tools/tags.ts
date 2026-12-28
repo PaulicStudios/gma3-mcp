@@ -30,7 +30,7 @@
  */
 import { z } from "zod";
 import { type Gma3Bridge, isUnknownOp } from "../bridge.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
 import { asRead, buildResult, commandStep, requestStep, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, ValidationError, describe, objectName, safeRef } from "../validate.js";
@@ -830,13 +830,7 @@ export const registerTagTools: RegisterTools = (server, ctx) => {
         ...dataPoolShape,
       },
     },
-    async (args) => {
-      try {
-        return json(await readTagsTool(ctx, args as ReadToolArgs));
-      } catch (err) {
-        return { content: [{ type: "text", text: errText(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => readTagsTool(ctx, args as ReadToolArgs)),
   );
 
   server.registerTool(

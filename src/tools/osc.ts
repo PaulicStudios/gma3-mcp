@@ -27,7 +27,7 @@ import { requestWhenFree, sameRows, type Row } from "../busy.js";
 import { OscSender } from "../osc.js";
 import { asRead, buildResult, notRequested, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, finiteNumber } from "../validate.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { errText, sleep } from "../util.js";
 
 export interface OscLine {
@@ -638,14 +638,11 @@ export const registerOscTools: RegisterTools = (server, ctx) => {
         "Read-only. The console's OSC input and output: EnableInput / EnableOutput, Interface and PreferredIP, every OSC line (port, prefix, Receive, Receive Command, Send, Send Command, destination IP), the network interfaces, and what it means: whether commands are accepted and from where (the console listens on every interface whatever Interface and PreferredIP say), where output goes, and whether this server's own OSC sender (gma3_command via osc, gma3_start_bridge) reaches a line. Needs bridge 0.33.0.",
       inputSchema: {},
     },
-    async () => {
-      try {
+    async () =>
+      readOnly(async () => {
         const s = await readOsc(ctx.bridge, ctx.requestTimeoutMs);
-        return json({ tool: "gma3_osc", meaning: explainOsc(s, ctx.osc), ...s, notes: ["a line's port change takes effect only when input goes off and on (gma3_configure_osc does this)", "gma3_test_osc_input proves that input works"] });
-      } catch (err) {
-        return { content: [{ type: "text" as const, text: errText(err) }], isError: true };
-      }
-    },
+        return { tool: "gma3_osc", meaning: explainOsc(s, ctx.osc), ...s, notes: ["a line's port change takes effect only when input goes off and on (gma3_configure_osc does this)", "gma3_test_osc_input proves that input works"] };
+      }),
   );
 
   server.registerTool(

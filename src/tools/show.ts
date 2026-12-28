@@ -19,7 +19,7 @@
 import { z } from "zod";
 import { BridgeError, BridgeUnreachableError, type Gma3Bridge } from "../bridge.js";
 import { asRead, buildResult, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { runAfterSaveHook } from "../afterSave.js";
 import { backupLabel, backupShow } from "../showBackup.js";
 import { BUSY_RETRY, isBusyRefusal } from "../busy.js";
@@ -656,15 +656,12 @@ export const registerShowTools: RegisterTools = (server, ctx) => {
         "Read-only. The console's current show, the shows folder and every .show file in it (name, size, time as ISO and as the console's local wall-clock time), newest first, and a dialog when one is open. Use it before gma3_save_show to choose a name that does not replace another show. Needs bridge 0.35.0.",
       inputSchema: {},
     },
-    async () => {
-      try {
+    async () =>
+      readOnly(async () => {
         const s = await readShowFiles(ctx.bridge, ctx.requestTimeoutMs);
         const files = [...s.files].sort((a, b) => (b.time ?? 0) - (a.time ?? 0)).map(fileView);
-        return json({ tool: "gma3_show_files", current: s.current ?? null, currentFile: fileView(s.files.find((f) => same(f.name, s.current))), path: s.path, listed: s.listed ?? null, count: files.length, files, consoleTime: s.localNow ?? null, ...(s.modal ? { modal: s.modal } : {}) });
-      } catch (err) {
-        return { content: [{ type: "text" as const, text: errText(err) }], isError: true };
-      }
-    },
+        return { tool: "gma3_show_files", current: s.current ?? null, currentFile: fileView(s.files.find((f) => same(f.name, s.current))), path: s.path, listed: s.listed ?? null, count: files.length, files, consoleTime: s.localNow ?? null, ...(s.modal ? { modal: s.modal } : {}) };
+      }),
   );
 
   server.registerTool(

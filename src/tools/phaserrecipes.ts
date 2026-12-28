@@ -35,7 +35,7 @@
  * The cue calls the preset with a standard line.
  */
 import { z } from "zod";
-import { BridgeError, type Gma3Bridge } from "../bridge.js";
+import { type Gma3Bridge } from "../bridge.js";
 import { requestWhenFree } from "../busy.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { presetId, STEP_DEFAULTS, storeTakesMore, type PresetRead, readPreset } from "./presets.js";
@@ -43,12 +43,12 @@ import { listComplete, readLines } from "./recipes.js";
 import { asRead, buildResult, commandStep, notRequested, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, finiteNumber, objectName, objectNumber } from "../validate.js";
 import { errText, sleep } from "../util.js";
+import { isNotFoundError } from "./common.js";
 
 const POLL_MS = 150;
 const MODE_WAIT_MS = 3000;
 const MAX_LINES = 8;
 const UPDATE_DIALOG = "Update last object?";
-const notFound = (err: unknown) => err instanceof BridgeError && /no objects? found|no object at address|path not found/i.test(err.message);
 
 /** The predefined step curves and what each writes, with Link Steps: [own DECEL, next step's ACCEL, own TRANS or undefined]. */
 export const CURVES = {
@@ -91,7 +91,7 @@ async function exists(bridge: Gma3Bridge, ref: string, t: number): Promise<boole
     const r = (await bridge.request("objects", { ref, fields: [], limit: 1 }, t)) as { items?: unknown[] };
     return (r.items?.length ?? 0) > 0;
   } catch (err) {
-    if (notFound(err)) return false;
+    if (isNotFoundError(err)) return false;
     throw err;
   }
 }
@@ -597,7 +597,7 @@ export async function readLineDetails(bridge: Gma3Bridge, ref: string, t: number
   try {
     top = await childList(bridge, ref, ["SPEEDX", "PHASEFROMX", "PHASETOX", "SHAPE", "MAtricks", "Selection"], t);
   } catch (err) {
-    if (notFound(err)) return null;
+    if (isNotFoundError(err)) return null;
     throw err;
   }
   const out: LineDetail[] = [];

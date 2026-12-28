@@ -36,7 +36,7 @@
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { readObjects, type ObjectSummary } from "./common.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { MAX_BATCH_ITEMS, batchOptionShape, batchRefused, duplicates, runBatchCall } from "../batch.js";
 import { executorNumber, executorRef, pageNumber } from "./executors.js";
 import {
@@ -187,7 +187,6 @@ export function lockState(value: unknown): boolean | null {
   const s = String(value).trim().toLowerCase();
   return !(s === "" || s === "no" || s === "off" || s === "false");
 }
-/** Yes/No display value as a boolean, or null when missing or not a Yes/No word. */
 const isYes = (v: unknown) => yesNo(v) === true;
 const displayOf = (v: unknown): string => (v === null || v === undefined ? "" : String(v).trim());
 const isMissing = (v: unknown) => v === null || v === undefined;
@@ -957,13 +956,7 @@ export const registerPlaybackTools: RegisterTools = (server, ctx) => {
         references: z.boolean().optional().describe("Scan every page for executors sharing the sequence (default true)."),
       },
     },
-    async (args) => {
-      try {
-        return json(await executorSettings(ctx, args as { page: number; executor: number; references?: boolean }));
-      } catch (err) {
-        return { content: [{ type: "text", text: errText(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => executorSettings(ctx, args as { page: number; executor: number; references?: boolean })),
   );
 
   const settings = {

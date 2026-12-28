@@ -14,7 +14,7 @@
  */
 import { z } from "zod";
 import { type Gma3Bridge, isUnknownOp } from "../bridge.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
 import { asRead, buildResult, requestStep, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, ValidationError, describe } from "../validate.js";
@@ -350,13 +350,7 @@ export const registerVariableTools: RegisterTools = (server, ctx) => {
         referenced: z.boolean().optional().describe("Also read every $variable the macros reference (default: true when no names are given)."),
       },
     },
-    async (args) => {
-      try {
-        return json(await readVariablesTool(ctx, args as { names?: unknown; scope?: unknown; referenced?: unknown }));
-      } catch (err) {
-        return { content: [{ type: "text", text: errText(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => readVariablesTool(ctx, args as { names?: unknown; scope?: unknown; referenced?: unknown })),
   );
 
   server.registerTool(

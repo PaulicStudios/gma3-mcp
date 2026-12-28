@@ -37,9 +37,9 @@
  */
 import { z } from "zod";
 import { aheadTimeout, mapAhead } from "../ahead.js";
-import { BridgeError, type Gma3Bridge, isUnknownOp } from "../bridge.js";
+import { type Gma3Bridge, isUnknownOp } from "../bridge.js";
 import { ON_NAME_TAKEN, nameHolder, nameOrSuffixed, readPoolNames as readNames, recordLeftName, type OnNameTaken, type PoolName, type PoolNameCache } from "./poolnames.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { BATCH_NOTE, batchItems, batchOptionShape, batchRefused } from "../batch.js";
 import { storePresetsFromContent } from "./presetbatch.js";
 import { expandFixtures } from "./groups.js";
@@ -61,6 +61,7 @@ import {
 import { ValidationError, Validator, attributeName, describe, finiteNumber, objectName } from "../validate.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
 import { errText } from "../util.js";
+import { isNotFoundError } from "./common.js";
 
 // ---------------------------------------------------------------------------
 // Shapes the bridge returns
@@ -453,7 +454,6 @@ function compareRow(r: ProgrammerRow, s: PresetRow, embed: boolean): string[] {
 // ---------------------------------------------------------------------------
 
 const NEEDS_BRIDGE = "the console runs an older bridge plugin without the preset reads (bridge 0.22.0); update the plugin";
-const notFound = (err: unknown) => err instanceof BridgeError && /no objects? found|no object at address|path not found/i.test(err.message);
 
 function readFailure(name: string, op: string, err: unknown): StepResult {
   const s = asRead(stepFromError(name, err, { op }));
@@ -465,7 +465,7 @@ export async function readPreset(bridge: Gma3Bridge, ref: string, t: number, typ
   try {
     return (await bridge.request("preset.read", { ref, ...(typesFor ? { typesFor } : {}) }, t)) as PresetRead;
   } catch (err) {
-    if (notFound(err)) return null;
+    if (isNotFoundError(err)) return null;
     throw err;
   }
 }
@@ -835,7 +835,7 @@ export function prepareStorePreset(ctx: ToolContext, raw: StorePresetArgs, share
               try {
                 fa = (await bridge.request("fixtureAttributes", { ref: `Fixture ${fid}`, limit: 500 }, t)) as FixtureAttributes;
               } catch (err) {
-                if (notFound(err)) { missing.push(fid); continue; }
+                if (isNotFoundError(err)) { missing.push(fid); continue; }
                 throw err;
               }
               const sfs: number[] = [];
@@ -1034,13 +1034,7 @@ export const registerPresetTools: RegisterTools = (server, ctx) => {
         pool: z.number().optional().describe("Preset pool number (1-9 feature groups, 21-25 All pools)."),
       },
     },
-    async (args) => {
-      try {
-        return json(await presetInfo(inDataPool(ctx, args), args as PresetInfoArgs));
-      } catch (err) {
-        return { content: [{ type: "text", text: errText(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => presetInfo(inDataPool(ctx, args), args as PresetInfoArgs)),
   );
 
   server.registerTool(

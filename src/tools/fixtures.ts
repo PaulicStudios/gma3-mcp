@@ -33,7 +33,7 @@
  * FR-07). Selection read-back uses Selection.CountTotalSelected via `objects`.
  */
 import { z } from "zod";
-import type { Gma3Bridge } from "../bridge.js";
+import { type Gma3Bridge, isUnknownOp } from "../bridge.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import {
   buildResult,
@@ -406,9 +406,6 @@ async function readProgrammerPages(bridge: Gma3Bridge, args: Record<string, unkn
   }
   return { result: merged() };
 }
-
-/** Is this the bridge's "unknown op" error, i.e. the plugin predates the inspection ops? */
-const isUnknownOp = (err: unknown): boolean => err instanceof Error && /unknown op/i.test(err.message);
 
 /**
  * Translate an expected value into percent of the attribute range, using the row's channel

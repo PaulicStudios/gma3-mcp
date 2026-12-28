@@ -13,7 +13,7 @@
  */
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
-import { json, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, type RegisterTools, type ToolContext } from "./context.js";
 import { Validator, ValidationError, finiteNumber, oneOf } from "../validate.js";
 import { explainUniverses } from "./dmxoutput.js";
 import { fixtureRange, fixtureRef } from "./inspection.js";
@@ -363,12 +363,6 @@ export const registerLiveStateTools: RegisterTools = (server, ctx) => {
         interval_ms: z.number().optional(),
       },
     },
-    async (args) => {
-      try {
-        return json(await observeValues(ctx, args));
-      } catch (err) {
-        return { content: [{ type: "text" as const, text: errText(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => observeValues(ctx, args)),
   );
 };

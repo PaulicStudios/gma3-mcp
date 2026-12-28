@@ -11,11 +11,10 @@
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { aheadTimeout, mapAhead } from "../ahead.js";
-import type { ToolResult } from "../results.js";
 import { fixtureRanges } from "../shorten.js";
 import { ValidationError, Validator, attributeName, cueNumber, finiteNumber, objectNumber } from "../validate.js";
 import { cueText, cueUnread, listCues, readCue } from "./analysis.js";
-import { json, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, type RegisterTools, type ToolContext } from "./context.js";
 import { dataPoolShape, scopedBridge } from "./datapool.js";
 import { fixtureRange } from "./inspection.js";
 import { presetId, readPreset, type PresetRow } from "./presets.js";
@@ -225,12 +224,6 @@ export const registerStoredValueTools: RegisterTools = (server, ctx) => {
         max_rows: z.number().optional().describe("Most rows over all presets or cues (default 400)."),
       },
     },
-    async (args): Promise<ToolResult> => {
-      try {
-        return json(await storedValues(ctx, args));
-      } catch (err) {
-        return { content: [{ type: "text", text: errText(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => storedValues(ctx, args)),
   );
 };
