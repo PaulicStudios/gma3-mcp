@@ -29,6 +29,7 @@ import type { Gma3Bridge } from "../bridge.js";
 import type { ToolResult } from "../results.js";
 import type { RegisterTools, ToolContext } from "./context.js";
 import { dataPoolShape, scopedBridge } from "./datapool.js";
+import { errText } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Listings: truncated flag and compact form (gma3_objects, gma3_list_children)
@@ -151,7 +152,7 @@ export const PAGE_SIZE = 500;
 /** Requests per listing at most (500 000 objects): a guard against a total that never ends. */
 const MAX_PAGES = 1000;
 
-interface ReadAll {
+export interface ReadAll {
   items: Item[];
   complete: boolean;
   reason?: string;
@@ -172,7 +173,7 @@ export async function readAllChildren(bridge: Gma3Bridge, ref: string, args: Rec
       requests++;
       res = ((await bridge.request("children", { ref, ...args, limit: PAGE_SIZE, offset }, timeoutMs)) ?? {}) as Listing;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errText(err);
       return { items, complete: false, reason: offset === 0 ? msg : `the read at offset ${offset} failed after ${items.length} objects: ${msg}`, requests, answered: requests > 1 };
     }
     if (res.enumerationError !== undefined && res.enumerationError !== null) {
@@ -466,7 +467,7 @@ async function unconfirmedReads(bridge: Gma3Bridge, t: number): Promise<string |
   try {
     version = ((await bridge.request("ping", {}, t)) as { bridgeVersion?: unknown } | null)?.bridgeVersion;
   } catch (err) {
-    return `the bridge version could not be read (${err instanceof Error ? err.message : String(err)}); confirmed reads and free blocks need bridge ${FIELD_ERRORS_BRIDGE}`;
+    return `the bridge version could not be read (${errText(err)}); confirmed reads and free blocks need bridge ${FIELD_ERRORS_BRIDGE}`;
   }
   if (versionAtLeast(version, FIELD_ERRORS_BRIDGE)) return undefined;
   return `bridge ${typeof version === "string" ? version : "(unknown version)"} reports neither a failed child enumeration nor a failed field read (an empty listing and an empty executor look the same), so completeness cannot be confirmed; free blocks need bridge ${FIELD_ERRORS_BRIDGE}`;
@@ -547,7 +548,7 @@ export const registerPoolUsageTools: RegisterTools = (server, ctx) => {
         const { result, anyRead } = await poolUsage(ctx, args as PoolUsageArgs);
         return { content: [{ type: "text", text: renderUsage(result) }], ...(anyRead ? {} : { isError: true }) };
       } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text", text: errText(err) }], isError: true };
       }
     },
   );

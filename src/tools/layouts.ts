@@ -26,7 +26,7 @@
 import { z } from "zod";
 import { asRead, buildResult, commandStep, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { readObjects } from "./common.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { checkPoolName, ON_NAME_TAKEN, type OnNameTaken, type PoolNameCache, nameOrSuffixed } from "./poolnames.js";
 
 /** Pool keywords an element may show (one object per element). */
@@ -208,6 +208,15 @@ export function visibility(v: unknown): boolean | null {
   return null;
 }
 
+/**
+ * A layout position as read. PosX and PosY are signed 16-bit numbers, but a raw read (onPC 2.5.1.1, 2026-12-25) returns a
+ * negative one unsigned: -530 as 65006, -40 as 65496. The tools write -32000 to 32000, so 32768 and above is negative.
+ */
+export function signedPosition(v: unknown): unknown {
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v) : NaN;
+  return n >= 0x8000 && n <= 0xffff ? n - 0x10000 : v;
+}
+
 /** Whether a read-back value is the one asked for. */
 export function propMatches(spec: PropSpec, want: unknown, got: unknown): boolean {
   if (got === undefined || got === null) return false;
@@ -259,7 +268,7 @@ export async function readElements(ctx: ToolContext, layout: number, from = 0, t
       const t2 = ti[i];
       const obj = item.fields?.Object as { class?: string; name?: string; addr?: string } | undefined;
       const props: Record<string, unknown> = {};
-      for (const k of RAW_FIELDS.slice(1)) if (item.fields?.[k] !== undefined) props[k] = item.fields[k];
+      for (const k of RAW_FIELDS.slice(1)) if (item.fields?.[k] !== undefined) props[k] = k === "PosX" || k === "PosY" ? signedPosition(item.fields[k]) : item.fields[k];
       for (const k of TEXT_FIELDS) if (t2?.fields?.[k] !== undefined) props[k] = t2.fields[k];
       const errs = { ...(item.fieldErrors ?? {}), ...(t2?.fieldErrors ?? {}) };
       elements.push({
@@ -441,6 +450,7 @@ export async function storeLayout(ctx: ToolContext, a: StoreLayoutArgs): Promise
       const del = await commandStep(ctx.bridge, "delete_old", `Delete Layout ${a.layout} /NoConfirmation`, t);
       steps.push(del);
       if (del.status !== "succeeded") return buildResult({ operation: op, target, steps, verification: unavailable("the old layout could not be deleted; no element was added"), warnings });
+      warnings.push(`Layout ${a.layout}${existing.name ? ` ${JSON.stringify(existing.name)}` : ""} was replaced: the old one is deleted`);
       try {
         const r = await readObjects(ctx.bridge, `Layout ${a.layout}`, ["Name"], 1);
         const item = r?.items?.[0];
@@ -640,13 +650,7 @@ export const registerLayoutTools: RegisterTools = (server, ctx) => {
         offset: z.number().int().min(0).optional().describe("Start at this element (0-based)."),
       },
     },
-    async (args) => {
-      try {
-        return json(await readLayouts(ctx, args as { layout?: number; offset?: number }));
-      } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => readLayouts(ctx, args as { layout?: number; offset?: number })),
   );
 
   server.registerTool(

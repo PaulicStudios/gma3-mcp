@@ -55,6 +55,12 @@ A crossfade keeps running after the read. Its completion is not verified.
 
 The fold covers one page, and `by_fixture` makes the page a whole scan (limit 5000) unless `limit` is given.
 
+## gma3_set_property on many objects
+
+`refs: ["Fixture 107 Thru 112", "Page 1.113"]` with `property` and `value`, or `properties: {name: value}`: every object is read
+first (one that is missing refuses the call), then each write is checked as in the single form. The answer counts them, says what
+was there before and lists only what was refused or could not be judged; a write without an answer stops the rest.
+
 ## gma3_observe_values
 
 Watches values over time on the server side. It is read-only and starts nothing.

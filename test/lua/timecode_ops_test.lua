@@ -42,6 +42,8 @@ handleMeta.__index = function(u, key)
 end
 function methods.Get(u, name, role)
   local v = registry[u].props[tostring(name):lower()]
+  -- As text (with a role) the console reads a Token by its name.
+  if role ~= nil and tostring(name):lower() == "token" and registry[u].class == "CmdEvent" then return registry[u].tokenName end
   if type(v) == "function" then return v(role) end
   return v
 end
@@ -77,6 +79,8 @@ local function handle(def)
 end
 function methods.Count(u) return #registry[u].kids end
 function methods.Ptr(u, i) return registry[u].kids[i] end
+-- As the console's Delete. `stuck`: it keeps the child.
+function methods.Delete(u, i) if not registry[u].stuck then table.remove(registry[u].kids, i) end end
 function methods.HasActivePlayback(u) return registry[u].playing == true end
 function methods.Set(u, name, v)
   local def = registry[u]
@@ -160,12 +164,29 @@ end
 
 
 local r = request("ping")
-check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.59.0", J(r))
+check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.65.0", J(r))
 
 r = request("timecode.read", { timecode = 902 })
 check("a missing show is not found", not r.ok and r.code == "not-found", J(r))
 r = request("timecode.read", { timecode = 901 })
 check("an empty show reads with no groups", r.ok and #r.result.groups == 0 and #r.result.events == 0 and r.result.settings.TCSlot == "-1" and r.result.truncated == false, J(r))
+
+do -- executor.references (0.64.0)
+  local function ex(no, obj, extra) return handle(node("Executor", "x", { props = { no = no, object = obj }, parent = nil })) end
+  local pool = handle(node("Pages", "Pages"))
+  for p = 1, 3 do
+    local pg = add(pool, "Page", "Page " .. p, { props = { no = p } })
+    registry[pg].children = { ex(101, p ~= 2 and seq or nil), ex(p ~= 3 and 102 or nil, preset) }
+  end
+  registry[pool].children = registry[pool].kids
+  local before = DataPool
+  DataPool = function() return { Pages = pool } end
+  r = request("executor.references", {})
+  check("every executor with an object, on every page, and what has no number", r.ok and #r.result.refs == 4 and r.result.refs[1][1] == 1 and r.result.refs[1][2] == 101 and r.result.refs[1][3] == "14.14.1.7.908" and r.result.pages == 3 and #r.result.problems == 1 and r.result.problems[1]:find("page 3", 1, true) and r.result.next == nil, J(r))
+  r = request("executor.references", { resume = 3 })
+  check("resume goes on at that page", r.ok and #r.result.refs == 1 and r.result.refs[1][1] == 3 and r.result.pages == 1, J(r))
+  DataPool = before
+end
 
 r = request("timecode.edit", { timecode = 901, action = "add_group" })
 check("add_group appends a track group", r.ok and r.result.groups == 1, J(r))
@@ -208,8 +229,60 @@ check("read: the target, one subtrack and six events in storage order with their
 check("read: the Goto's cue with its sequence", ev[3] and ev[3].cue.sequence == 908 and ev[3].cue.no == 2000, J(ev[3]))
 check("read: Flash press and release", ev[4] and ev[4].status == "On" and ev[5].status == "Off" and ev[5].name == "Flash(Release)", J(ev[5]))
 check("read: the empty second track", res and res.tracks[2].target == nil and res.ranges[2].track == 2, J(res and res.tracks[2]))
+do -- packed (0.64.0): the same events as one text; structure only counts them
+  local full = request("timecode.read", { timecode = 901 }).result
+  local got = request("timecode.read", { timecode = 901, packed = true }).result
+  local seen, k = {}, 0
+  for line in got.packed.text:gmatch("[^\n]+") do
+    local g, t, r2, s2, rest = line:match("^(%d+),(%d+),(%d+),(%d+):(.*)$")
+    for one in rest:gmatch("[^;]+") do
+      local ei, raw, code, status, cue = one:match("^(%d+),(%d+),(%-?%d+),([^,]*),(%d+)$")
+      k = k + 1
+      seen[k] = { g, t, r2, s2, ei, raw, got.packed.tokens[code], status == "~" and "nil" or status, cue ~= "0" and got.packed.cues[tonumber(cue)].addr or "nil" }
+    end
+  end
+  local same = k == #full.events and #got.events == 0 and got.eventCount == full.eventCount and got.truncated == false
+  for i, e in ipairs(full.events) do
+    local w = { e.group, e.track, e.range, e.subtrack, e.index, e.raw, e.token, tostring(e.status), tostring(e.cue and e.cue.addr) }
+    for j = 1, 9 do
+      local a, b = seen[i] and seen[i][j], w[j]
+      if tostring(a) ~= tostring(b) and tonumber(a) ~= tonumber(b) or a == nil then same = false end
+    end
+  end
+  check("packed names every event as the full read does", same, J({ got.packed, full.events }))
+  do -- execute (0.65.0): the events that do not run their command
+    local first = tc
+    local function kid(h, class) for _, k in ipairs(registry[h].kids or {}) do if registry[k].class == class then return k end end end
+    local st = kid(kid(kid(kid(first, "TrackGroup"), "Track"), "TimeRange"), "CmdSubTrack")
+    local e = registry[st].kids[2]
+    local was = registry[e].props.executecommand
+    registry[e].props.executecommand = "No"
+    local ex = request("timecode.read", { timecode = 901, packed = true, execute = true }).result.packed
+    local slow = request("timecode.read", { timecode = 901 }).result.events[2].executeCommand
+    registry[e].props.executecommand = was
+    check("execute names the events that do not run their command", #ex.noExecute == 1 and ex.noExecute[1] == "1,1,1,1,2" and slow == "No" and ex.text == got.packed.text and got.packed.noExecute == nil, J(ex))
+  end
+  local some = request("timecode.read", { timecode = 901, packed = true, only = { ["1.1.1.1"] = { 2, 99 } } }).result
+  local idx = {}
+  for ei in some.packed.text:gsub("^[%d,]+:", ""):gmatch("(%d+),%d+,%-?%d+,[^,]*,%d+") do idx[#idx + 1] = ei end
+  check("only reads the named positions and counts the rest", some.only == true and some.eventCount == full.eventCount and #idx == 1 and idx[1] == "2" and some.truncated == false, J(some))
+  local none = request("timecode.read", { timecode = 901, maxEvents = 0 }).result
+  check("maxEvents 0 counts the events and says that they are missing", none.eventCount == full.eventCount and none.truncated and #none.events == 0, J(none))
+  local part = request("timecode.read", { timecode = 901, maxEvents = 2, packed = true }).result
+  check("packed keeps to maxEvents", part.truncated and part.eventCount == full.eventCount and select(2, part.packed.text:gsub(",~?[^;]*", "%0")) >= 1, J(part.packed))
+end
 r = request("timecode.read", { timecode = 901, maxEvents = 4 })
 check("the event read is bounded and says so", r.ok and r.result.truncated == true and #r.result.events == 4 and r.result.eventCount == 6, J(r))
+
+check("read: nothing failed, so no readErrors", r.ok and r.result.readErrors == nil, J(r))
+do
+  local t1 = registry[registry[registry[tc].kids[1]].kids[2]]
+  local target = t1.props.target
+  t1.props.target = function() error("raised") end
+  r = request("timecode.read", { timecode = 901 })
+  check("read: a target that could not be read is counted, not shown as absent", r.ok and r.result.readErrors == 1 and r.result.tracks[1].target == nil, J(r.ok and r.result.readErrors))
+  t1.props.target = target
+end
 
 -- A target set in the same request as the subtrack: the console's frame rule.
 r = request("timecode.edit", { timecode = 901, action = "set_target", group = 1, track = 2, target = "Sequence 908" })
@@ -232,6 +305,49 @@ check("an executor-range cue never reaches ObjectList", not r.ok and not rangeCa
 nativeCalls = {}
 r = request("timecode.edit", { timecode = 901, action = "set_target", group = 1, track = 1, target = "Page 1.* " })
 check("a wildcard executor target is refused unsafe-range", not r.ok and r.code == "unsafe-range" and #nativeCalls <= 1, J({ r = r, calls = nativeCalls }))
+
+-- edit_events: single events moved, given another cue or removed; the rest untouched (0.62.0).
+do
+  local st = registry[registry[registry[registry[tc].kids[1]].kids[2]].kids[1]].kids[1]
+  local function edit(args)
+    args.timecode, args.action, args.group, args.track, args.subtrack = 901, "edit_events", 1, 1, 1
+    args.count = args.count or registry[st].kids and #registry[st].kids
+    return request("timecode.edit", args)
+  end
+  local function raws()
+    local out = {}
+    for _, e in ipairs(registry[st].kids) do out[#out + 1] = registry[e].props.rawtime end
+    return table.concat(out, ",")
+  end
+  local function was(i) local e = request("timecode.read", { timecode = 901 }).result.events[i]; return { raw = e.raw, token = e.token, status = e.status, cue = e.cue and e.cue.addr or "" } end
+  local start = raws()
+  local w1, w2, w6 = was(1), was(2), was(6)
+  for _, b in ipairs({
+    { { changes = { { index = 1, was = w1, raw = 5 }, { index = 9, was = w1, raw = 5 } } }, "index must be 1 to 6" },
+    { { changes = { { index = 1, was = w2, raw = 5 } } }, "not what was read before" },
+    { { removes = { { index = 3, was = { raw = was(3).raw, token = was(3).token, cue = "14.14.1.7.908.9000" } } } }, "not what was read before" },
+    { { removes = { { index = 4, was = { raw = was(4).raw, token = was(4).token, status = "Off", cue = "" } } } }, "not what was read before" },
+    { { changes = { { index = 1, was = w1, raw = 5 } }, removes = { { index = 1, was = w1 } } }, "named twice" },
+    { { changes = { { index = 1, was = w1, raw = 5 }, { index = 2, was = w2, raw = -1 } } }, "raw must be a non-negative integer" },
+    { { changes = { { index = 1, was = w1, raw = 5 }, { index = 2, was = w2, cue = "Sequence 908 Cue 9" } } }, "is not a cue" },
+    { { changes = { { index = 1, was = w1 } } }, "needs raw or cue" },
+    { { changes = { { index = 1, was = w1, raw = 5 } }, count = 5 }, "6 events, 5 expected" },
+    { {}, "non-empty list" },
+  }) do
+    r = edit(b[1])
+    check("edit_events refused before anything is written: " .. b[2], not r.ok and r.error:find(b[2], 1, true) and raws() == start, J(r))
+  end
+  r = edit({ changes = { { index = 1, was = w1, raw = 5 } }, removes = { { index = 6, was = w6 } }, check = true })
+  check("edit_events check writes nothing", r.ok and r.result.checked == 2 and raws() == start, J(r))
+  r = edit({ changes = { { index = 1, was = w1, raw = 41943040 } }, removes = { { index = 2, was = w2 }, { index = 6, was = w6 } } })
+  check("edit_events moves one event and removes two, last first", r.ok and r.result.changed == 1 and r.result.removed == 2 and r.result.count == 4 and raws() == "41943040,50331648,8388608,25165824", J({ r, raws() }))
+  r = edit({ changes = { { index = 2, was = was(2), cue = "Sequence 908 Cue 2" } } })
+  check("edit_events gives an event another cue and keeps its time", r.ok and raws() == "41943040,50331648,8388608,25165824", J(r))
+  registry[st].stuck = true
+  r = edit({ removes = { { index = 1, was = was(1) } } })
+  check("an event the console keeps is reported", not r.ok and r.code == "partial" and r.error:find("was not removed", 1, true), J(r))
+  registry[st].stuck = nil
+end
 
 r = request("timecode.edit", { timecode = 901, action = "play" })
 check("there is no play action", not r.ok and r.code == "bad-args", J(r))

@@ -2,6 +2,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
 import { batchCheck, parseDestination, parsePoolObject, referenceCount, registerPoolObjectTools } from "../src/tools/poolobjects.ts";
+import { namesObject } from "../src/tools/usagescan.ts";
 import { SILENT } from "./helpers/fake-bridge.ts";
 
 interface Obj {
@@ -27,6 +28,22 @@ class Console {
   /** Extra raw executor items on page 1 (field errors, invalid handles). */
   rawExecs: Array<Record<string, unknown>> = [];
   pagesEnumerationError?: string;
+  /** Cue number -> its part's command and recipe lines, per sequence. */
+  cues: Record<string, Array<{ no: number; command?: string; group?: number }>> = {};
+  /** Macro number -> its line commands. */
+  macroLines: Record<string, string[]> = {};
+  /** Timecode number -> the sequence its track targets and the one its Goto events name. */
+  timecodes: Record<string, { target: string; goto?: number }> = {};
+  /** Layout number -> the objects its elements show. */
+  layouts: Record<string, string[]> = {};
+  agenda = 0;
+  /** "<sequence> OffCue" or "<sequence> CueZero" -> its part. Every sequence lists both, like onPC 2.5.1.1. */
+  special: Record<string, { command?: string; group?: number }> = {};
+  /** Cue parts ("<sequence> <cue>") whose line is a phaser recipe: not in cueContents' recipes. */
+  phaserLines = new Set<string>();
+  /** The console answers OK to these commands and does nothing. */
+  ignored = new Set<string>();
+  failMacro?: string;
 
   constructor() {
     this.objects.set("Group 1", { class: "Group", name: "Front", children: 0, references: "" });
@@ -76,6 +93,21 @@ class Console {
       const items = [...this.executors.map((e) => ({ fields: { No: e.no, Object: { class: "x", addr: this.addr(e.object) } } })), ...this.rawExecs];
       return { total: items.length, items };
     }
+    const listing = (items: Array<Record<string, unknown>>) => ({ total: items.length, items });
+    const numbered = (o: Record<string, unknown[] | object>) => listing(Object.entries(o).map(([k, v]) => ({ index: Number(k), childCount: Array.isArray(v) ? v.length : 1 })));
+    if (ref === "DataPool.Timecodes") return numbered(this.timecodes);
+    if (ref === "DataPool.Layouts") return numbered(this.layouts);
+    if (ref === "DataPool.PresetPools") return listing([{ index: 4, childCount: 2 }]);
+    let u: RegExpMatchArray | null;
+    if ((u = ref.match(/^Sequence (\d+)$/))) return listing([{ class: "Cue", name: "OffCue", fields: {} }, { class: "Cue", name: "CueZero", fields: { No: "0" } }, ...(this.cues[u[1]] ?? []).map((q) => ({ class: "Cue", name: `Cue ${q.no}`, fields: { No: String(q.no) } }))]);
+    if ((u = ref.match(/^Sequence (\d+) Cue (OffCue|CueZero) Part 0$/))) return listing([{ class: "StandardRecipe", index: 1, fields: { Selection: { class: "Group", index: this.special[`${u[1]} ${u[2]}`].group } } }]);
+    if ((u = ref.match(/^Sequence (\d+) Cue (\d+) Part 0$/))) return listing([{ class: "StandardRecipe", index: 1, fields: { Selection: { class: "Group", index: this.cues[u[1]].find((q) => q.no === Number(u![2]))!.group } } }]);
+    if ((u = ref.match(/^Macro (\d+)$/))) {
+      if (this.failMacro === u[1]) throw new Error("Children() failed");
+      return listing((this.macroLines[u[1]] ?? []).map((x, i) => ({ index: i + 1, fields: { Command: x } })));
+    }
+    if ((u = ref.match(/^Layout (\d+)$/))) return listing(this.layouts[u[1]].map((x, i) => ({ index: i + 1, fields: { Object: { class: "x", addr: this.addr(x) } } })));
+    if (/^Preset 4\.\d+$/.test(ref)) return listing([]);
     const prefix = this.poolPrefix(ref);
     if (prefix === null) throw new Error(`path not found: ${ref}`);
     const items = [...this.objects.keys()]
@@ -132,8 +164,26 @@ function install() {
     return { total: 1, offset: 0, count: 1, items: [c.row(ref, (a.fields as string[]) ?? [])] };
   });
   h.fake.on("children", (a) => c.children(String(a.ref), (a.fields as string[]) ?? []));
-  h.fake.on("object", (a) => ({ hasActivePlayback: c.objects.get(String(a.ref))?.running ?? false }));
+  h.fake.on("ping", () => ({ bridgeVersion: "0.61.0" }));
+  h.fake.on("cueContents", (a) => {
+    const sp = String(a.ref).match(/^Sequence (\d+) Cue (OffCue|CueZero)$/);
+    if (sp) {
+      const x = c.special[`${sp[1]} ${sp[2]}`];
+      return { cue: {}, parts: [{ name: "Part 0", command: { ...(x?.command ? { text: x.command } : {}) }, recipes: x?.group ? [{ index: 1 }] : [], otherChildren: [] }] };
+    }
+    const m = String(a.ref).match(/^Sequence (\d+) Cue (\d+)$/)!;
+    const phaser = c.phaserLines.has(`${m[1]} ${m[2]}`);
+    const q = c.cues[m[1]].find((x) => x.no === Number(m[2]))!;
+    return { cue: {}, parts: [{ part: 0, command: { text: q.command ?? "" }, recipes: q.group && !phaser ? [{ index: 1 }] : [], otherChildren: phaser ? [{ class: "PhaserRecipe" }] : [] }] };
+  });
+  h.fake.on("timecode.read", (a) => {
+    const tc = c.timecodes[String(a.timecode)];
+    const no = Number(tc.target.split(" ")[1]);
+    return { no: a.timecode, settings: {}, groups: [], ranges: [], subtracks: [], truncated: false, eventCount: 1, tracks: [{ group: 1, track: 1, target: { class: "Sequence", no, addr: c.addr(tc.target) } }], events: tc.goto ? [{ cue: { sequence: tc.goto, no: 1000 } }] : [] };
+  });
+  h.fake.on("object", (a) => a.ref === "ShowData.Agendas" ? { properties: {}, children: { total: c.agenda, items: Array.from({ length: c.agenda }, (_, i) => ({ fields: { No: i + 1 } })) } } : ({ hasActivePlayback: c.objects.get(String(a.ref))?.running ?? false }));
   h.fake.on("cmd", (a) => {
+    if (c.ignored.has(String(a.command))) return { command: a.command, feedback: "OK" };
     const fb = c.command(String(a.command).replace(/DataPool 2 /g, ""));
     return fb === SILENT ? SILENT : { command: a.command, feedback: fb };
   });
@@ -233,10 +283,12 @@ test("delete is refused while in use (references, executors, running, unreadable
   assert.match(r.text, /executor\(s\) Page 1\.201/);
   assert.match(r.text, /it is running/);
   assert.deepEqual(h.fake.commands, []);
-  // A reference list that cannot be read: may be in use.
+  // A reference list that cannot be read, and a place that could not be searched: may be in use.
+  c.objects.set("Macro 8", { class: "Macro", name: "Broken", children: 1, references: "" });
+  c.failMacro = "8";
   r = await h.callJson("gma3_pool_objects", { action: "delete", object: "Macro 7" });
   assert.equal(r.result.outcome, "failed");
-  assert.match(r.text, /may be in use: the console's reference list/);
+  assert.match(r.text, /may be in use: the console's reference list .* the search for uses was incomplete: Macro 8 could not be read/);
   assert.deepEqual(h.fake.commands, []);
   // force deletes and lists the uses.
   r = await h.callJson("gma3_pool_objects", { action: "delete", object: "Sequence 5", force: true });
@@ -387,4 +439,113 @@ test("#155 review 2: a failed copy also blocks later items on its destination", 
   assert.match(r.text, /item 1 on group 2 did not succeed/);
   assert.deepEqual(h.fake.commands, []);
   assert.ok(c.objects.has("Group 2"));
+});
+
+test("delete without a reference list: the uses are searched and named; none found deletes", async () => {
+  const place: Array<[() => void, RegExp]> = [
+    [() => (c.cues["6"] = [{ no: 1, command: "Go+ Seq 5" }]), /used by the command of Sequence 6 Cue 1 \(.*Go\+ Seq 5/],
+    [() => (c.macroLines["7"] = ["Off Page 1", "Off Sequence 3 Thru 8"]), /used by line 2 of Macro 7/],
+    [() => (c.special["6 OffCue"] = { command: "Off Sequence 5" }), /used by the command of Sequence 6 Cue OffCue/],
+    [() => (c.special["6 CueZero"] = { command: "Off Sequence 5" }), /used by the command of Sequence 6 Cue CueZero/],
+    [() => (c.macroLines["7"] = ['Go "Main"']), /used by line 1 of Macro 7/],
+    [() => (c.timecodes["1"] = { target: "Sequence 5" }), /used by track 1 \(group 1\) of Timecode 1/],
+    [() => (c.timecodes["1"] = { target: "Sequence 6", goto: 5 }), /used by Goto events of Timecode 1/],
+    [() => (c.layouts["2"] = ["Group 1", "Sequence 5"]), /used by element 2 of Layout 2/],
+  ];
+  for (const [set, why] of place) {
+    install();
+    delete c.objects.get("Sequence 5")!.references;
+    set();
+    const r = await h.callJson("gma3_pool_objects", { action: "delete", object: "Sequence 5" });
+    assert.equal(r.result.outcome, "failed", r.text);
+    assert.match(r.result.summary.replace(/\\"/g, '"'), /is in use/);
+    assert.match(r.text.replace(/\\+"/g, '"'), why);
+    assert.deepEqual(h.fake.commands, []);
+  }
+  for (const [set, why] of [
+    [() => (c.macroLines["7"] = ["Go Sequence $next"]), /may be meant by line 1 of Macro 7/],
+    [() => (c.agenda = 2), /the agenda has 2 entries/],
+  ] as Array<[() => void, RegExp]>) {
+    install();
+    delete c.objects.get("Sequence 5")!.references;
+    set();
+    const r = await h.callJson("gma3_pool_objects", { action: "delete", object: "Sequence 5" });
+    assert.equal(r.result.outcome, "failed", r.text);
+    assert.match(r.text, why);
+  }
+  install();
+  delete c.objects.get("Sequence 5")!.references;
+  c.cues["5"] = [{ no: 1, command: "Goto Sequence 5 Cue 1" }];
+  c.cues["6"] = [{ no: 1, command: "Go Sequence 50" }];
+  c.macroLines["7"] = ["Off Sequence 6", "Go+ $target"];
+  const r = await h.callJson("gma3_pool_objects", { action: "delete", object: "Sequence 5" });
+  assert.equal(r.result.outcome, "succeeded", r.text);
+  assert.equal(r.result.usage.search.complete, true);
+  assert.match(r.result.warnings.join(" "), /not searched: remotes/);
+  assert.match(r.result.warnings.join(" "), /1 command\(s\) name their object only by a variable.*line 2 of Macro 7/);
+  assert.deepEqual(h.fake.commands, ["Delete Sequence 5 /NoConfirmation"]);
+});
+
+test("delete without a reference list: one search per call; what a deleted item used is free for the next; force searches nothing", async () => {
+  for (const o of ["Sequence 5", "Sequence 6"]) delete c.objects.get(o)!.references;
+  c.cues["5"] = [{ no: 1, command: "Go Sequence 6" }];
+  const r = await h.callJson("gma3_pool_objects", { action: "delete", objects: [{ object: "Sequence 5" }, { object: "Sequence 6" }] });
+  assert.equal(r.isError, false, r.text);
+  assert.deepEqual(h.fake.commands, ["Delete Sequence 5 /NoConfirmation", "Delete Sequence 6 /NoConfirmation"]);
+  assert.equal(h.fake.requests.filter((q) => q.op === "cueContents" && q.args.ref === "Sequence 5 Cue 1").length, 1);
+  install();
+  delete c.objects.get("Sequence 6")!.references;
+  c.cues["5"] = [{ no: 1, command: "Go Sequence 6" }];
+  const f = await h.callJson("gma3_pool_objects", { action: "delete", object: "Sequence 6", force: true });
+  assert.equal(f.result.outcome, "succeeded", f.text);
+  assert.match(f.result.warnings.join(" "), /with force nothing else was searched/);
+  assert.equal(h.fake.requests.filter((q) => q.op === "cueContents").length, 0);
+});
+
+test("delete without a reference list: a group's recipe lines are searched", async () => {
+  delete c.objects.get("Group 1")!.references;
+  c.cues["6"] = [{ no: 2, group: 1 }];
+  const r = await h.callJson("gma3_pool_objects", { action: "delete", object: "Group 1" });
+  assert.equal(r.result.outcome, "failed", r.text);
+  assert.match(r.text, /used by recipe line 1 of Sequence 6 Cue 2/);
+  // Phaser recipe lines, and the lines of CueZero.
+  c.phaserLines.add("6 2");
+  assert.match((await h.callJson("gma3_pool_objects", { action: "delete", object: "Group 1" })).text, /used by recipe line 1 of Sequence 6 Cue 2/);
+  c.cues = {};
+  c.special["6 CueZero"] = { group: 1 };
+  assert.match((await h.callJson("gma3_pool_objects", { action: "delete", object: "Group 1" })).text, /used by recipe line 1 of Sequence 6 Cue CueZero/);
+  assert.deepEqual(h.fake.commands, []);
+});
+
+test("namesObject: numbers, lists, ranges, names, abbreviations; variables and wildcards are possible uses", () => {
+  const seq = { keyword: "Sequence", no: 28, name: "Main Show" };
+  for (const t of ["Go+ Sequence 28", "go seq 28 cue 3", "Off Sequ 1 + 28", "Off Sequence 20 Thru 30", "Off Sequence 20 Thru", "Off Sequence Thru", "Off Sequences Thru 40", 'Go Sequence "Main Show"', "Lua \"Cmd('Go Sequence 28')\"", "Off Page 1; Go Sequence 28", "Off Sequence 1 Thru 3 + 27 Thru 29", "Go Seq28", "Off Sequence \"Intro\" + 28", "Off Sequence 30 Thru 20", "Off Sequence \"Intro\" + \"Main Show\"", "Go DataPool 1 Sequence 28"]) assert.equal(namesObject(t, seq), "yes", t);
+  for (const t of ["Go Sequence $s", "Off Sequence *", "Go DataPool 1.Sequences.28", 'Lua "DataPool().Sequences[28]:Get(1)"', "Lua \"local s = DataPool().Sequences\"", 'Go Sequence "Mai*"', "Go Sequence Mai*", "Go Sequence Selected", "Off Sequence \"Intro\" Thru \"Outro\"", "Off Sequence 3 Thru \"Outro\"", "Off Sequence \"Intro\" Thru 10", "Lua \"DataPool()['Sequences'][28]:Get(1)\"", "Go Sequence"]) assert.equal(namesObject(t, seq), "maybe", t);
+  for (const t of ["Go+ $target", "Set $x Property \"a\" 1", 'Lua "Cmd(\'Go $target\')"']) assert.equal(namesObject(t, seq), "variable", t);
+  for (const n of ["Song1", "Main_A", "Main-A"]) assert.equal(namesObject(`Go Sequence ${n}`, { ...seq, name: n }), "yes", n);
+  assert.equal(namesObject("Set 14.14.1.7.28 Name x", { ...seq, addr: "14.14.1.7.28" }), "maybe");
+  for (const t of ["", "Go Sequence 2", "Go Sequence 280", "Go Macro 28", "Off Sequence 1 Thru 27", "Set 28", "Go Sequence 3 Cue 28", "Fixture 28 At 100", 'Label Cue 1 "Main"', "Fixture 1 At $level", 'Go Sequence "Other"', 'Go Sequence "Oth*"', 'Off Sequence "Intro" + 6', 'Label Sequence 3 "Intro 28"', "SetUserVariable \"a\" 5"]) assert.equal(namesObject(t, seq), false, t);
+  assert.equal(namesObject("Go Sequence Main", { keyword: "Sequence", no: 9, name: "Main" }), "yes");
+  const preset = { keyword: "Preset", pool: 4, no: 12, name: "Red" };
+  for (const t of ["At Preset 4.12", "At Preset 4.10 Thru 4.14", "At Preset 4.10 Thru 14"]) assert.equal(namesObject(t, preset), "yes", t);
+  for (const t of ["At Preset 5.12", "At Preset 4.1", "At Preset 4.1 Thru 4.5"]) assert.equal(namesObject(t, preset), false, t);
+  for (const t of ["Delete Preset 4", "At Preset Color.12"]) assert.equal(namesObject(t, preset), "maybe", t);
+  assert.equal(namesObject("Call Macro 3", { keyword: "MAtricks", no: 3 }), false);
+});
+
+test("delete batch: the search is repeated unless a verified delete is all that happened since", async () => {
+  // The console says OK to deleting Sequence 5 but keeps it: its cue still calls Sequence 6.
+  for (const o of ["Sequence 5", "Sequence 6"]) delete c.objects.get(o)!.references;
+  c.cues["5"] = [{ no: 1, command: "Go Sequence 6" }];
+  c.ignored.add("Delete Sequence 5 /NoConfirmation");
+  let r = await h.callJson("gma3_pool_objects", { action: "delete", objects: [{ object: "Sequence 5" }, { object: "Sequence 6" }] });
+  assert.equal(r.isError, true);
+  assert.deepEqual(h.fake.commands, ["Delete Sequence 5 /NoConfirmation"]);
+  // A copy in between adds a use the first search did not see.
+  install();
+  for (const o of ["Sequence 5", "Sequence 6", "Macro 7"]) delete c.objects.get(o)!.references;
+  r = await h.callJson("gma3_pool_objects", { objects: [{ action: "delete", object: "Sequence 5" }, { action: "copy", object: "Macro 7", to: 9 }, { action: "delete", object: "Sequence 6" }] });
+  assert.equal(r.isError, false, r.text);
+  const reads = h.fake.requests.map((q, i) => (q.op === "cueContents" && q.args.ref === "Sequence 6 Cue OffCue" ? i : -1)).filter((i) => i >= 0);
+  assert.equal(reads.length, 2, "searched again after the copy");
 });

@@ -234,7 +234,7 @@ class Console {
 
       if ((m = c.match(/^Fixture (\S+)$/))) { this.selection.push(this.fixtures[m[1]].sf); return { feedback: "OK" }; }
       if ((m = c.match(/^Step (\d+)$/))) { this.step = Number(m[1]); return { feedback: "OK" }; }
-      if ((m = c.match(/^Attribute "(\w+)" At Absolute (-?[\d.]+)$/))) {
+      if ((m = c.match(/^Attribute "(\w+)" At Absolute(?: Percent)? (-?[\d.]+)$/))) {
         for (const sf of this.selection) { const r = this.row(sf, m[1]); r.steps![this.step - 1] = { ...(r.steps![this.step - 1] ?? {}), absolute: Number(m[2]) }; r.stepCount = r.steps!.length; }
         return { feedback: "OK" };
       }
@@ -460,8 +460,8 @@ test("SU-13 commands: overrides after every step exists, on the fixtures they be
   const planned = planEffect(e, 4);
   const cmds = effectCommands(planned.effect, planned.overrides, { all: ["ClearSelection", "Fixture 1 Thru 4"], some: (ms) => ["ClearSelection", ...ms.map((m) => `Fixture ${m + 1}`)] });
   assert.deepEqual(cmds, [
-    "Step 1", 'Attribute "Dimmer" At Absolute 100', "Step 2", 'Attribute "Dimmer" At Absolute 0',
-    "ClearSelection", "Fixture 3", "Fixture 4", "Step 1", 'Attribute "Dimmer" At Absolute 0', "Step 2", 'Attribute "Dimmer" At Absolute 100',
+    "Step 1", 'Attribute "Dimmer" At Absolute Percent 100', "Step 2", 'Attribute "Dimmer" At Absolute Percent 0',
+    "ClearSelection", "Fixture 3", "Fixture 4", "Step 1", 'Attribute "Dimmer" At Absolute Percent 0', "Step 2", 'Attribute "Dimmer" At Absolute Percent 100',
     "ClearSelection", "Fixture 1 Thru 4",
     'Set Selection MAtricks "XShuffle" 5', "At Phase 0 Thru 270", "Reset Selection MAtricks", "Step 1",
   ]);

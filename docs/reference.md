@@ -17,7 +17,12 @@
 | `GMA3_NET_OUTPUT_SACN_PORT` / `GMA3_NET_OUTPUT_ARTNET_PORT` | `5568` / `6454` | Ports the listener binds (`0`: ephemeral) |
 | `GMA3_NET_OUTPUT_MULTICAST` | `1` | `0`: the listener joins no sACN multicast groups |
 | `GMA3_NET_OUTPUT_IDLE_MS` | `60000` | The listener closes after this long with no call |
+| `GMA3_CHANGE_LOG` | `~/.gma3-mcp/changes.jsonl` | Where `gma3_change_log` keeps the writes of this server; `0`: nowhere |
+| `GMA3_FULL_ANSWERS` | off | `1`: every answer and every tool description in full, as before the short forms ([below](#short-answers-and-descriptions)) |
+| `GMA3_BATCH` | on | `off`: every small request is sent on its own, never several in one `batch` (bridge 0.63.0) |
+| `GMA3_SAVE_BACKGROUND` | on | `off`: a write tool called with `save` answers only when the show file is written (and copied) |
 | `GMA3_AFTER_SAVE_HOOK` | *(none)* | Program started after every verified `gma3_save_show`, with the saved show's name (for example to commit show files to git); see [show.md](tools/show.md) |
+| `GMA3_BACKUP_DIR` | `backups` in the console's shows folder | Folder for the copies `gma3_save_show` makes with `backup`; see [show.md](tools/show.md#backup-copy) |
 | `GMA3_UNDO_GROUPS` / `GMA3_UNDO_EXCLUDE` | off / *(none)* | `1` makes each tool call's commands one console undo group, so one Oops reverts them (bridge 0.55.0). Only commands sent through the bridge's `cmd` op join; property writes, CmdIndirect sends and Lua do not, and `gma3_load_show`, `gma3_save_show` and `gma3_patch_*` are never grouped. While a call runs, an operator's Oops answers "Not possible at the moment". `GMA3_UNDO_EXCLUDE`: more tool names (or `prefix*`) to leave out. `gma3_undo` (bridge 0.56.0) undoes the latest groups after checking they are the console's latest undo steps |
 
 ## Tools
@@ -32,13 +37,14 @@
 | `gma3_list_children` | Children of an object with selected property values, paginated; `truncated: true` when more follow, `compact: true` ([below](#pool-usage-and-truncated-listings)) |
 | `gma3_objects` | Resolve a range like `Fixture 1 Thru 20` to objects with property values. Page and executor lists are expanded by the bridge (v0.20.0, [below](#page-and-executor-ranges-plugin-v0200)), and so are preset ranges and `+` lists that name the pool (v0.46.0, [below](#preset-ranges-plugin-v0460)); `truncated: true` when more follow, `compact: true` |
 | `gma3_pool_usage` | Read-only: per pool, the stored count, the used numbers as ranges, optional `[no, name]` pairs and the first free block of a size; preset pools, a page's executors and every page ([below](#pool-usage-and-truncated-listings)) |
+| `gma3_stored_values` | Read-only: which fixture stores which value, for several presets or cues in one call; see [presets.md](tools/presets.md#gma3_stored_values) |
 | `gma3_preset_usage`, `gma3_cue_diff`, `gma3_tracking_leaks` | Read-only show analysis over stored cue data: where a preset is used (and the executors that play it) or which cue data points at deleted presets; a per-attribute diff of two cues; candidates for values that keep tracking unintentionally. Bounded scans with coverage and a resume point ([below](#show-analysis-preset-usage-cue-diff-tracking-leaks)) |
 | `gma3_dump` | Raw `Dump()` text of an object |
 | `gma3_set_property` | `Set()` a property and read it back: plain values (Yes/No, enums, numbers, exact text) are verified, a kept value is an error naming the lock (or saying its state is unknown); references, a macro line's Command and Wait, Tags and reformatted values are returned unverified with the typed tool that checks them |
 | `gma3_playback` | Go+, Go-, Pause, Off, Top, Flash, Load, ReSync, ... on a sequence, executor or tag; reads the playback state back a frame later (for a tag, every tagged sequence) ([docs](tools/live-reads.md), [resync](tools/tempo-sync.md#resync)) |
 | `gma3_set_fader` / `gma3_get_fader` | Fader levels via `SetFader` / `GetFader` |
 | `gma3_sequences`, `gma3_cues`, `gma3_executors`, `gma3_fixtures`, `gma3_pool` | Convenience views; sequences carry the current cue, and `gma3_cues` reads several sequences ([docs](tools/live-reads.md)) |
-| `gma3_help` | Read a page of the grandMA3 manual shipped with onPC |
+| `gma3_help` | Read a page of the grandMA3 manual shipped with onPC; with a tool name of this server as topic, that tool's full description |
 | `gma3_start_bridge` | Start the plugin over OSC when the bridge is down |
 | `gma3_tempo_sync_status`, `gma3_configure_tempo_sync` | The tempo-sync plugin (bdstark/gma3-beat-sync): whether it is imported and running, its readings, and its configuration, read back; `gma3_playback` `resync` realigns running phasers ([docs](tools/tempo-sync.md)) |
 | `gma3_show_files`, `gma3_save_show`, `gma3_load_show` | List the show files and save the show under the current or a new name; another show's file needs `overwrite: true`; SaveShow's own confirmation is answered. Load another show (unsaved changes refused, saved or discarded as asked) and restart the bridge the load unloaded ([docs](tools/show.md)) |
@@ -65,6 +71,7 @@ Workflow tools (shared result model, see [below](#workflow-tools); details in [`
 | `gma3_set_appearance` | Create or change an appearance (background colour, alpha, image, image mode) and assign it to pool objects (`Assign Appearance <n> At <object>`), read back by handle; a dialog that opens stops the rest ([docs](tools/worlds-filters.md)) |
 | `gma3_store_agenda` | Agenda entries (a list per call): a time of day or a twilight time (dawn, sunrise, sunset, dusk with an offset) that runs a sequence, macro or plugin with an action, or a command, with an end date or time, a minute interval and repeat every year; a taken number refused unless `overwrite`, the target checked, the property names read from an entry's schema, the entry disabled while configured and enabled last, every property read back and the Object by address; warns while the console's location is the factory one ([docs](tools/agenda.md)) |
 | `gma3_recipes`, `gma3_edit_recipe`, `gma3_cook_recipes` | Read, add, change, move or remove one recipe line of a preset or cue part (references checked, every line read back); cook a preset, part, cue or sequence with an explicit option, verified ([docs](tools/recipes.md)) |
+| `gma3_clone_fixtures` | Copy what presets store for some fixtures to others (new lamps taking over old ones' values): one `Clone` per preset, other values at the destination only replaced with `replace: true`, read back ([docs](tools/presets.md#gma3_clone_fixtures)) |
 | `gma3_edit_phaser_recipe` | Build one phaser recipe line (group, shape, 2 step presets, MAtricks, speed, phase) in a free preset slot through the Edit Recipe mode: checked first, "Update last object?" prevented (Cancel if it opens), programmer cleared, read back ([docs](tools/recipes.md#gma3_edit_phaser_recipe)) |
 | `gma3_store_recipe_cues` | The recipe lines of up to 100 cue parts of one sequence in one call (replace or append; group, preset, MAtricks, the per-line MAtricks and fade columns), with the cue's name and note; references checked once up front, a compact read-back per cue (line count and mismatches), an optional cook of every part ([docs](tools/recipes.md#gma3_store_recipe_cues)) |
 | `gma3_assign_to_executor`, `gma3_label_executor` | Inspect, then `Assign Sequence n At Page p.e` (replacing only with `replace`), label, read back ([docs](tools/executors.md)) |
@@ -107,6 +114,7 @@ require `exclusive: true` and have no undo; details in [`tools/patch.md`](tools/
 | `gma3_patch_add` | Add fixtures of one type/mode at consecutive FIDs, patched from an address or the first free block; pre-checked, committed, read back; a stage with a Name (any session on one) needs bridge 0.45.0 |
 | `gma3_patch_set` | Readdress (swaps and moves across a fixture's own range work), unpatch (a multi-break fixture break by break, bridge 0.51.0) or rename fixtures |
 | `gma3_patch_remove` | Delete fixtures (not ones with sub-fixtures) |
+| `gma3_patch_batch` | Remove, change and add fixtures in one patch session, so the isolation check runs once; new fixtures can take the FIDs and addresses the same call frees; one commit or none (bridge 0.61.0, [docs](tools/patch.md)) |
 | `gma3_patch_move` | Move fixtures under a top-level grouping fixture (the MA Show Start's FID 1-8) or back to the top level: Cut, ChangeDestination, Paste and the console's Move Fixtures dialog (absolute or relative 3D placement) answered by the bridge; read back against the state before: parent, address, groups, 3D pose (bridge 0.42.0) |
 | `gma3_patch_stages` | List the stages (position, name, fixtures, spaces), or create, rename or remove (only empty ones after the first) stages in one patch session; names unique ignoring case, also after a removal; read back from the live patch (bridge 0.48.0; 0.49.0 for the bridge-side removal checks) |
 | `gma3_patch_retype` | Move fixtures to another fixture type with the same DMX mode, e.g. from an old GDTF import to a fixed one (the session of `gma3_assign_cell_layout`; bridge 0.29.0) |
@@ -145,6 +153,48 @@ Object references accept command syntax (`Sequence 1 Cue 3`, `Page 1.201`), dott
 `ShowData`, `ShowSettings`, `DataPool`, `MasterPool`, `SelectedSequence`, `CurrentCue`, `Patch`, `Programmer`,
 `Selection`, `CurrentExecPage`. Property names are case-insensitive (`Name`, `TrigType`, `FID`); values come back
 as the display text the editor shows, and object references are resolved to the referenced object's name.
+
+### Short answers and descriptions
+
+An MCP client keeps every answer and every loaded tool description in the model's context. The tools listed in
+`SHORT_FORMS` (`src/shorten.ts`) therefore answer in a short form, which is still JSON:
+
+- A list of three or more objects is a table: `{"all": {"class": "Group"}, "cols": ["index", "name"], "rows": [[1, "Front"], [2, "Back"], [3, "Side"]]}`.
+  `all` holds the fields that are the same in every row. A cell is null where the row has a null or no such field; the
+  two never occur in the same column (such a list stays a list).
+- Rows that differ only in the fixture are one row with `fixtures` as ranges (`"101-112, 301"`); not in
+  `gma3_selection_grid`, where the order is the content.
+- Numbers have 3 decimals (5 in `gma3_fixture_positions`, `gma3_layouts` and `gma3_patch_type_structure`). A small value keeps 3
+  significant digits, so 0 is always a real zero.
+- Listings give the common part of the addresses once (`addrPrefix`), with `<index>` where the rest is the row's index.
+- `gma3_preset` lists the fixture types once (`fixtureTypes`), `gma3_edit_recipe` only the lines that changed plus
+  `unchangedLines`, `gma3_status` the state without counters and module versions.
+- `gma3_patch_type_structure` gives what all selectors of a wheel share once (`selectedByAll`); a slot's `selectedBy` rows
+  have the columns `selectedByCols`.
+- `gma3_store_group`, `gma3_store_preset`, `gma3_pool_objects`, `gma3_clone_fixtures` and `gma3_save_show` leave out the
+  steps when every step and item succeeded and was read back; a warning that several items share is one line.
+- `gma3_store_macro`, `gma3_store_recipe_cues`, `gma3_edit_cues` and `gma3_build_timecode` do the same, and say in one line
+  what went right everywhere: the macro's checked references, a line per cue part, the cues' names, the events per track
+  with the first and last. A reference that was skipped, a warning and a problem of the show are always listed.
+- `gma3_programmer` gives the scanned fixtures as ranges when the scan was complete; `gma3_layouts` flat rows per element
+  (`object`, `objectClass`, `objectAddr` and the properties).
+- Every other write that succeeded and was read back leaves out its steps and what was expected. A step that says something of
+  its own (a lost reply that was settled, something not verified) stays. What an overwrite or
+  a delete removed is named in `warnings` or `deleted`. `gma3_place_fixtures`, `gma3_patch_set`, `gma3_patch_add` and
+  `gma3_patch_move` list each fixture at most once and may keep a table of their steps; `restore`, `before` or
+  `items` (`[before, after]`) hold the old state.
+- `gma3_cook_recipes` lists cues with the same counts in one row (`Sequence 9 Cue 1-6, 8`).
+- Fixed notes that a tool's description holds are left out (`gma3_speed_masters`, `gma3_feedback`, `gma3_tags`, ...).
+- A refused call (`validationErrors`) gives its reasons once, equal ones merged: `names[4], names[5]: contains ...`.
+- Native addresses, fixed notes and echoes of the request are left out.
+
+`detail: true` on the call returns the full answer. An error (apart from the merged reasons above), a partial result and an edit whose read-back did not match
+are never shortened, and neither is what a tool says about data it could not read. Scripts that parse answers should set
+`GMA3_FULL_ANSWERS=1`.
+
+Long tool descriptions have a short version (`src/descriptions.ts`) with the rules a caller needs; `gma3_help` with the
+tool's name returns the full text and the argument descriptions that were cut. Repeated parts of a schema are defined
+once (`$defs`). Validation always uses the full schema. **When a tool's behaviour changes, change both descriptions.**
 
 ### Pool usage and truncated listings
 
@@ -206,7 +256,12 @@ holds a negative cue index and does not resolve). No range is ever sent. The sto
 covers hard values too; `gma3_cue_contents` returns them per part (`storedValues`) through the same read
 (`src/tools/storedvalues.ts`).
 
-- **`gma3_preset_usage`** `{preset: "4.12"}` lists one row per cue part that references the preset:
+- **`gma3_preset_usage`** `{presets: ["4.12", "21.3", ...]}` (up to 500) answers for a whole list from one scan, so use
+  it instead of one call per preset. Per preset: `consoleReferenceCount`, `usageCount` and, per sequence, the number of
+  parts and the cues (`detail: true` also lists the rows). `unused` names the presets no cue part references, only when
+  one call scanned every sequence to the end. A resumed call reports `notFoundInThisCall` instead (a preset is unused only
+  when no call of the series found it), and a call with `sequences` `notFoundInTheseSequences`; `missingPresets` and `unreadablePresets` name the rest. A stopped scan is resumed with the same list.
+  `{preset: "4.12"}` lists one row per cue part that references the preset:
   `{sequence, cue, part, cueName, channels, fixtures, attributes, via}`, `via` being `absolute`, `relative`,
   `phaser step`, `cooked` or `recipe line n`, and per sequence the executors that play it (`executors: false` skips
   that). `preset.consoleReferenceCount` is the console's own reference count (its `References` property), for
@@ -245,7 +300,9 @@ covers hard values too; `gma3_cue_contents` returns them per part (`storedValues
 
 Each cue costs one `cueContents` and one `preset.read` per part with data, so scans are bounded: `max_cues` (300 for
 usages, 500 for leaks), `max_seconds` (90) and `max_results` (100 rows; the counts stay complete for what was
-scanned). The budget is checked before each sequence listing as well as before each cue. A stopped usage scan returns
+scanned). The budget is checked before each sequence listing as well as before each cue. Up to
+four requests are sent ahead (`src/ahead.ts`), so the console always has the next one waiting; the answers are used in
+order, a reply may take four times the request timeout (each waits for the ones before it), and a scan that stops may have read up to four cues more than it reports. A stopped usage scan returns
 `next.resume` to pass back as `resume` (`cue: "0.001"` for a sequence not listed yet: from its first cue). A leak scan is narrowed with `from`/`to`.
 Values stored before `from` are unknown. `complete: false` with `reasons` covers a budget stop, a failed
 `cueContents` or `preset.read`, a part with more than 5000 values (`truncated`), a part without a per-fixture table,
@@ -452,6 +509,24 @@ the reference first:
 The guard does not cover `gma3_lua`: a script that calls `ObjectList` with an executor range still hangs the console.
 Evidence: [probes/objectlist-hang-macos-2.5.1.md](probes/objectlist-hang-macos-2.5.1.md).
 
+### Recipe-line ranges (plugin v0.60.0)
+
+`Sequence 22 Cue 9 + 156 + 281.1 + 282.001 Part 0.1 Thru 0.9` froze onPC 2.5.1.1 on 2026-12-25 (macOS) with the same signs as
+the executor ranges above (`watchdog_status` `DataBase;Graphics;`, no answer from the bridge). Which part of the request hangs was
+not isolated; `Cue 2 + 21 + ... Part 0.Thru` answers normally. The same ops therefore refuse, with `[unsafe-range]` and before
+any console call, every range or list that uses a `part.line` number (`Part 0.1 Thru 0.9`, `Part 0.1 + 0.2`). Use
+`Part 0.Thru` for all lines, a single `Part 0.3`, or `gma3_list_children` on `Sequence S Cue C Part 0`. `gma3_command` and
+`gma3_lua` are not covered.
+
+### Combined patch checks (plugin v0.61.0)
+
+`CheckFIDCollision` and `CheckDMXCollision` answer from the committed patch, also inside the edit patch, so a session that
+removes a fixture and adds another at its FID or address was refused. `patch.check` therefore accepts
+`batch: {remove: [fid], edits: [...], add: [{type, mode, fid, count?, address?}]}` and judges each step against the patch as the
+earlier ones leave it, and `patch.add` accepts `freed: [fid]`, the fixtures the session removed or readdressed. A
+collision the console reports is set aside only when the committed fixtures that hold the FID or range are all in `freed`; the
+copy itself is always checked. The batch check asks the console the same way and gives its refusal per add as `refused`. Used by `gma3_patch_batch`; without `freed`, `patch.add` behaves as before.
+
 ### Preset ranges (plugin v0.46.0)
 
 On onPC 2.5.1, `ObjectList` answers an empty list, without an error, for a preset range whose end names the pool
@@ -482,10 +557,36 @@ render as `""`. Two read-only ops (not guarded, usable with Lua disabled) expose
 
 Both stop at 10000 items (`truncated: true`). Tools: [tools/groups.md](tools/groups.md).
 
+### Several requests in one frame (plugin v0.63.0)
+
+* `batch {steps: [{op, args, expect?}], stopOnError?, budgetMs?}` (0.63.0): up to 200 `cmd`, `set`, `objects` and `children` requests in order
+  within one console frame, each admitted (`[busy]`) and answered as if sent alone: `{replies: [{ok, result | error, code, detail}]}`. It ends early when
+  `budgetMs` (default 100) is used up and, unless `stopOnError: false`, after the first step that did not go through: an error, a command not
+  answered with OK, a `set` that does not read back as `expect`. Steps without a reply in the list were not run.
+
+### Several reads in one frame (plugin v0.64.0)
+
+The bridge answers once per console frame. When everything it answered in a frame only read (`state._opClass`; a `batch` of reads
+too), it waits up to 3 ms for the next line and answers it in the same frame, for at most 12 ms per frame. A request that
+is not a read ends the frame, because the console applies some changes one frame later. So does a held key or control.
+
+`executor.references {ref?, resume?, budgetMs?}` (0.64.0, read-only): every executor with an object on every page of `ref` (default `DataPool.Pages`),
+`{refs: [[page, executor, object address]], problems, pages, total, next?}`; with `next`, ask again with `resume: next`.
+
+`children` and `objects` take `slim: true` (0.64.0): items with `name`, `class`, `index` and the asked `fields` only.
+
 ### Preset reads (plugin v0.22.0, SB-03)
 
-Two read-only ops (not guarded, usable with Lua disabled):
+Read-only ops (not guarded, usable with Lua disabled):
 
+* `cue.values {ref: "Sequence N", sequence: N, to?, fixtures?, listed?, resume?, budgetMs?}` (0.63.0, read-only): what cues store, for a state with
+  tracking counted in: `{tracking, total, cues: [{no, name, release, break, parts: [{part, ownData, trackingDistance, wide, rows, unread}]}], next?}`.
+  Cue numbers are times 1000. With `listed` a value that a later cue of the same answer stores again before the next listed cue is left out.
+  `next` is the `resume` of the next request.
+* `cue.sheet {ref: "Sequence N", from?, to?, cues?, limit?, held?, fields?, columns?, resume?, budgetMs?}` (0.65.0, read-only): what cues are made of, without
+  the stored values: `{total, held, unnumbered, cues: [{no, name, props, parts: [{part, timing, command, lines, unread}], unread}], next?, more?}`.
+  Cue numbers are times 1000, `cues` lists them. A line has the `fields` as stored and those `columns`, as displayed, that are not empty or None.
+  `next` is the `resume` of the next request (send `held` along), `more` the first cue beyond `limit` (200), `beyond` which of `cues` are there beyond it. `total` counts all children: another one in a later answer means that the places moved.
 * `preset.read {ref, typesFor?}` (a preset, e.g. `"Preset 4.12"`, or its numeric address): `{ref, addr, addrNative,
   no, name, pool: {no, name}, presetMode, storedData, featureGroup, lock, maxDepth, hasMAtricks, magic, inputFilter,
   referencedBy, dependencies, dependenciesReadable, rows, count, truncated, types?}`. Each row comes from
@@ -545,7 +646,7 @@ carries `class` (`"Preset"` or `"Part"`), and every row has `cooked` (true when 
 Timecode events have no command-line address, so two ops reach them (evidence:
 [sb-08-timecode-macos-2.5.1.md](probes/sb-08-timecode-macos-2.5.1.md)):
 
-- `timecode.read` `{timecode, maxEvents?}` (read-only): `settings` (Name, Cursor, Duration, RawDuration, LoopMode, LoopCount,
+- `timecode.read` `{timecode, maxEvents?, packed?}` (read-only): `settings` (Name, Cursor, Duration, RawDuration, LoopMode, LoopCount,
   TCSlot, OffsetTCSlot, AutoStart, AutoStop, SwitchOff, Goto, AssertPrevEvents, PlaybackAndRecord, RestartOption,
   FrameReadout, TimeDisplayFormat, Lock), `playing`, and flat lists:
   - `groups`;
@@ -554,6 +655,11 @@ Timecode events have no command-line address, so two ops reach them (evidence:
   - `subtracks` with their class;
   - `events`, each with `group`, `track`, `range`, `subtrack` and `index` (storage order), `raw` (seconds × 2^24),
     `time`, `token`, `status`, `cue` (addr, no ×1000, sequence) and `executeCommand`.
+
+  With `packed: true` (0.64.0; `only: {"group.track.range.subtrack": [index...]}` reads just these events and counts the others) the events come as one text, for about a third of the console calls:
+  `packed: {tokens: {code: name}, cues: [cue...], text}` with a line `group,track,range,subtrack:` per subtrack, then
+  `index,raw,token code,status,cue;...` (`~`: no status; `cue` counts from 1 in `cues`, 0: none). It has no `executeCommand`,
+  `fadeOverride` and `note`; with `execute: true` (0.65.0) `noExecute` lists `"group,track,range,subtrack,index"` of every event whose ExecuteCommand is No. An event that cannot be read this way is still in `events`. `maxEvents: 0` only counts the events.
 
   `eventCount` and `truncated` (more than `maxEvents`, default and maximum 5000) report completeness. The lists are
   flat because replies nest at most six levels.
@@ -564,7 +670,12 @@ Timecode events have no command-line address, so two ops reach them (evidence:
   - `set_target {group, track, target: "Sequence N"}` (sequences only in this release);
   - `add_events {group, track, range?, events: [{raw, token, status?, cue?: "Sequence S Cue C"}]}`. It appends in
     the given order to the range's command subtrack, created on first use. That needs the target to be set in an
-    earlier request (`[not-ready]` otherwise). Every event is validated before the first is appended.
+    earlier request (`[not-ready]` otherwise). Every event is validated before the first is appended;
+  - `edit_events {group, track, range?, subtrack, count, changes?: [{index, was: {raw, token, status?, cue}, raw?, cue?}], removes?:
+    [{index, was}], check?}` (0.62.0). Changes the time or the cue of stored events, then removes events from the end.
+    `count` and `was` are what the caller read (`was.cue`: the cue's address, `""` without one): any difference is refused (`[changed]`). Everything is checked before the
+    first write; `check: true` stops there and answers with
+    `extras: [{index, executeCommand, fadeOverride, note}]` of the named events (0.64.0). A removal that leaves another count than expected stops with `[partial]`.
 
   Target and cue references go through the bridge's guarded object lookup, so an executor range is expanded or refused
   (`[unsafe-range]`) and never reaches `ObjectList`.

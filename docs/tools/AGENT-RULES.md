@@ -14,7 +14,7 @@ These apply to every FR-03 .. FR-10 work item. Read FEATURES.md (the requirement
   `validationFailure`, `compareFields`. Wrap the handler body in `operation(async () => ...)` from
   `src/tools/context.ts` so non-success is an MCP tool error with the full result retained.
 - Validate with `src/validate.ts` (`Validator`, `timeSeconds`, `cueNumber`, `objectNumber`, `percent`,
-  `mutuallyExclusive`, `exactlyOne`, `objectName`, `needsPropertySet`, `quoteName`, `attributeName`,
+  `exactlyOne`, `objectName`, `needsPropertySet`, `quoteName`, `attributeName`,
   `fixtureSelection`, `safeRef`, `oneOf`). Add module-local validators if you need more; do not edit validate.ts.
 - Every mutation runs inside `ctx.mutations.run(async () => { ... })` (one lock span per tool call, covering
   all its steps and its read-back). Read-only tools do not take the lock.

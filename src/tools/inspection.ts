@@ -25,6 +25,8 @@ import { Validator, ValidationError, cueNumber, describe, finiteNumber, objectNu
 import { explainUniverses } from "./dmxoutput.js";
 import { compactSelection } from "../selection-batches.js";
 import { fixtureMatcher, readPartRows, storedRow } from "./storedvalues.js";
+import { errText } from "../util.js";
+import { validationError } from "../results.js";
 
 // ---------------------------------------------------------------------------
 // Local helpers
@@ -122,11 +124,6 @@ function isToolResult(v: unknown): v is ToolResult {
   return !!v && typeof v === "object" && Array.isArray((v as ToolResult).content);
 }
 
-/** Render a validation failure as an MCP tool error with the collected messages. */
-function validationError(tool: string, errors: string[]): ToolResult {
-  return { content: [{ type: "text", text: JSON.stringify({ tool, error: "validation failed", validationErrors: errors }) }], isError: true };
-}
-
 /** Run a read-only inspection: a thrown bridge error (op error, transport, unknown op) is an MCP tool error. */
 async function inspection(tool: string, fn: () => Promise<unknown>): Promise<ToolResult> {
   try {
@@ -134,7 +131,7 @@ async function inspection(tool: string, fn: () => Promise<unknown>): Promise<Too
     if (isToolResult(value)) return value;
     return json(value);
   } catch (err) {
-    let message = err instanceof Error ? err.message : String(err);
+    let message = errText(err);
     if (err instanceof BridgeError && /unknown op/i.test(message)) {
       message += ". The bridge plugin running in onPC predates the inspection ops (needs gma3_mcp_bridge 0.3.0 or later); re-import and restart the plugin (see docs/tools/inspection.md).";
     }
@@ -218,6 +215,7 @@ export const registerInspectionTools: RegisterTools = (server, ctx: ToolContext)
       inputSchema: {
         fixture: z.union([z.number(), z.string()]).describe('Fixture ID (101), subfixture ("501.3") or command reference ("Fixture 501.3"). One (sub)fixture only.'),
         include_channel_sets: z.boolean().optional().describe("Include each channel function's ChannelSets (named ranges such as gobo slots). Default false."),
+        attributes: z.array(z.string()).optional().describe('Only these attributes, e.g. ["Zoom"]; much shorter than the whole list.'),
         ...pageShape(100, 500),
       },
     },
@@ -228,7 +226,18 @@ export const registerInspectionTools: RegisterTools = (server, ctx: ToolContext)
         const { limit, offset } = pageArgs(v, args, 100, 500);
         if (!v.ok || !ref) return validationError("gma3_fixture_attributes", v.errors);
         const includeSets = args.include_channel_sets === true;
-        const res = await op(bridge, "fixtureAttributes", { ref, limit, offset, includeChannelSets: includeSets }, timeoutMs);
+        const only = args.attributes === undefined ? undefined : new Set(args.attributes.map((a) => a.toLowerCase()));
+        if (only && !only.size) return validationError("gma3_fixture_attributes", ["attributes must not be empty"]);
+        if (only && args.offset) return validationError("gma3_fixture_attributes", ["give attributes or offset, not both"]);
+        const res = await op(bridge, "fixtureAttributes", { ref, limit: only ? 500 : limit, offset, includeChannelSets: includeSets }, timeoutMs);
+        const missing: string[] = [];
+        if (only) {
+          const rows = asArray(res.attributes);
+          const has = (r: any, a: string) => [r.attribute, r.pretty].some((x) => String(x ?? "").toLowerCase() === a);
+          for (const a of only) if (!rows.some((r) => has(r, a))) missing.push(a);
+          res.attributes = rows.filter((r) => [...only].some((a) => has(r, a)));
+          res.channels = [];
+        }
         const keys = includeSets ? [...ATTRIBUTE_ROW_KEYS, "channelSets"] : [...ATTRIBUTE_ROW_KEYS];
         return {
           tool: "gma3_fixture_attributes",
@@ -238,6 +247,8 @@ export const registerInspectionTools: RegisterTools = (server, ctx: ToolContext)
           subfixtures: asArray(res.subfixtures),
           channels: asArray(res.channels),
           source: res.source ?? null,
+          ...(only ? { filtered: true, count: asArray(res.attributes).length } : {}),
+          ...(missing.length ? { attributesNotFound: missing } : {}),
           limitations: stringList(res.limitations),
           notes: [NULL_NOTE, "programmer and output values are not part of discovery; use gma3_programmer and gma3_fixture_output", "selection and programmer were not changed"],
         };

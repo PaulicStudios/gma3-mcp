@@ -284,6 +284,15 @@ test("content analysis refuses everything that was not requested", () => {
   assert.match(p([row(63, "Dimmer", 1, { phaser: { fade: 2 } }), row(64, "Dimmer", 1)]), /layers that were not requested \(fade\)/);
   assert.match(analyzeContent({ ...base, rows: [row(63, "Dimmer", 1), row(64, "Dimmer", 2)], mode: "universal" }).problems.join(), /universal data keeps one value per attribute.*Dimmer/);
   assert.deepEqual(analyzeContent({ ...base, rows: [row(63, "Dimmer", 1), row(64, "Dimmer", 1)], mode: "universal" }).problems, []);
+  // One fixture holds universal data: what it does not have is lost, so one of them must have everything.
+  const mixed = [row(63, "ColorRGB_R", 1), row(63, "Color1", 0), row(64, "ColorRGB_R", 1), row(64, "ColorRGB_W", 0)];
+  for (const how of ["mode", "force"] as const) assert.match(analyzeContent({ ...base, rows: mixed, [how]: "universal" }).problems.join(), new RegExp(`drop some of Color1, ColorRGB_W; use ${how} "global"`));
+  assert.deepEqual(analyzeContent({ ...base, rows: mixed, mode: "global" }).problems, []);
+  for (const rows of [[...mixed, row(64, "Color1", 0)], [...mixed, row(63, "ColorRGB_W", 0)]]) {
+    const one = analyzeContent({ ...base, rows, mode: "universal" });
+    assert.deepEqual(one.problems, []);
+    assert.match(one.warnings.join(), /only some of the fixtures have Color/);
+  }
   assert.match(analyzeContent({ ...base, rows: [row(63, "Dimmer", 1), row(64, "Dimmer", 1)], mode: "selective", embed: true }).problems.join(), /no programmer value references a preset/);
   const refRows = [row(63, "Dimmer", 1, { absPreset: { addrNative: "P.4.1" } }), row(64, "Dimmer", 1)];
   assert.match(analyzeContent({ ...base, rows: refRows, mode: "selective" }).warnings.join(), /reference P\.4\.1.*plain values/);
@@ -295,6 +304,10 @@ test("content analysis refuses everything that was not requested", () => {
 test("verification checks the stored rows by mode, value, layers, references and unexpected content", () => {
   const prow = (sf: number, attribute: string, value: number, extra: Partial<ProgrammerRow> = {}): ProgrammerRow => ({ subfixtureIndex: sf, fid: String(sf), attribute, value, stepCount: 1, ...extra });
   const srow = (sf: number, attribute: string, value: number, mode: string, extra: Partial<PresetRow> = {}): PresetRow => ({ fixture: String(sf), sfIndex: sf, attribute, value, mode, fixtureType: sf > 60 ? "Par" : "Wash", ...extra });
+  const before = [srow(63, "Color1", 0, "universal"), srow(63, "ColorRGB_R", 1, "universal")];
+  const merged = (stored: PresetRow[]) => verifyStored({ rows: [prow(64, "ColorRGB_R", 1)], stored, before, mode: "universal", forced: false, merge: true, embed: false, types: {} });
+  assert.match(merged([srow(64, "ColorRGB_R", 1, "universal")]).join(), /held universal Color1 before the merge and does not any more/);
+  assert.deepEqual(merged([before[0], srow(64, "ColorRGB_R", 1, "universal")]), []);
   const types = { "63": "Par", "64": "Par", "11": "Wash" };
   const rows = [prow(63, "R", 100), prow(64, "R", 100), prow(11, "R", 100)];
   const v = (stored: PresetRow[], extra: Record<string, unknown> = {}) => verifyStored({ rows, stored, mode: "global", forced: false, merge: false, embed: false, types, ...extra });
@@ -511,6 +524,27 @@ test("gma3_preset reads content and follows dependencies, reporting invalid and 
   assert.equal((await h.callJson("gma3_preset", { preset: "4.77" })).result.exists, false);
   assert.equal((await h.callJson("gma3_preset", {})).isError, true);
   assert.equal(sent(), 0);
+
+  // summary, and several presets in one call.
+  const short = await h.callJson("gma3_preset", { preset: "23.1", summary: true });
+  assert.equal(short.result.rows, undefined);
+  assert.equal(short.result.content.attributes.ColorRGB_R, 1);
+  assert.equal(short.result.content.modes.selective, short.result.count);
+  assert.equal(short.result.dependenciesComplete, false);
+  const read = h.fake.handlerFor("preset.read")!;
+  h.fake.on("preset.read", (args, req) => {
+    if (args.ref === "Preset 4.6") throw new Error("raised");
+    return read(args, req);
+  });
+  const many = await h.callJson("gma3_preset", { presets: ["23.1", "4.77", "4.6", "4.1", "23.1"] });
+  assert.equal(many.isError, false, many.text);
+  assert.deepEqual(many.result.presets.map((p: { preset: string; exists: boolean | null; error?: string }) => [p.preset, p.exists, p.error]), [["23.1", true, undefined], ["4.77", false, undefined], ["4.6", null, "raised"], ["4.1", true, undefined]]);
+  assert.deepEqual([many.result.missing, many.result.unread], [1, 1]);
+  const { preset: _a, exists: _b, ...one } = short.result;
+  const { preset: _c, exists: _d, ...inList } = many.result.presets[0];
+  assert.deepEqual(inList, one, "an entry of the list is what the single form's summary gives");
+  assert.equal((await h.callJson("gma3_preset", { presets: ["23.1"], summary: false })).result.presets[0].rows[0].embeddedFrom, 'Preset 4.1 "Src"');
+  for (const args of [{ presets: [] }, { presets: ["23.1", "x"] }, { preset: "23.1", presets: ["4.1"] }]) assert.equal((await h.callJson("gma3_preset", args)).isError, true);
 });
 
 // ---------------------------------------------------------------------------
@@ -799,4 +833,23 @@ test("#102 review of #115: a pool listing with enumerationError or an unreadable
     assert.equal(sent(), 0, fault);
     assert.equal(con.presets.has("4.101"), false, fault);
   }
+});
+
+test("store_preset batch: a table of values per fixture becomes looks; equal rows share one; errors refuse the call", async () => {
+  const { result, isError, text } = await store({ mode: "selective", presets: [{ preset: "23.2", table: { attributes: ["Dimmer", "ColorRGB_B"], unit: "percent", rows: [[401, 30, null], ["402 Thru 403", 60, 40]] } }] });
+  assert.equal(isError, false, text);
+  assert.deepEqual(con.presets.get("23.2")!.rows.map((r) => `${r.fixture} ${r.attribute}=${r.value}`).sort(), ["401 Dimmer=30", "402 ColorRGB_B=40", "402 Dimmer=60", "403 ColorRGB_B=40", "403 Dimmer=60"]);
+  assert.equal(result.items[0].verification, "matched");
+  const sent = con.commands.length;
+  for (const table of [{ attributes: [], rows: [[401]] }, { attributes: ["Dimmer"], rows: [] }, { attributes: ["Dimmer"], rows: [[401, 1, 2]] }, { attributes: ["Dimmer"], rows: [[401, "x"]] }, { attributes: ["Dimmer"], rows: [[401, 1], ["400 Thru 402", 2]] }, { attributes: ["Dimmer"], rows: [[401, null]] }, { attributes: ["Dimmer", "dimmer"], rows: [[401, 1, 2]] }, { attributes: ["Dimmer"], rows: [[401, 1]], units: "percent" }]) {
+    const no = await store({ mode: "selective", presets: [{ preset: "23.3", table }] });
+    assert.equal(no.isError, true, JSON.stringify(table));
+  }
+  const odd = await store({ mode: "selective", presets: [{ preset: "23.3", fixtures: [401, 402], table: { attributes: ["Dimmer"], rows: [[401, 1]] } }] });
+  assert.match(odd.text, /name different fixtures \(402\)/);
+  const both = await store({ mode: "selective", presets: [{ preset: "23.3", intensity: 5, table: { attributes: ["Dimmer"], rows: [[401, 1]] } }] });
+  assert.match(both.text, /not both/);
+  assert.equal(con.commands.length, sent);
+  const alike = await store({ mode: "selective", presets: [{ preset: "23.4", fixtures: [401], table: { attributes: ["Dimmer"], unit: "percent", rows: [[401, 1]] } }] });
+  assert.doesNotMatch(alike.text, /name different fixtures|not both/);
 });

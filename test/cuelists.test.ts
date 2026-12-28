@@ -311,6 +311,7 @@ class Console {
       if (!c) throw new Error(`no object found for '${ref}'`);
       if (prop === "Name") c.name = value;
       else if (prop === "Command") c.part0.Command = value;
+      else if (prop === "Transition") c.part0[prop] = String(value);
       else c.part0[prop] = Number(value).toFixed(2);
     } else if ((m = ref.match(/^Sequence (\d+) Cue ([\d.]+)$/))) {
       const c = this.cue(+m[1], +m[2]);
@@ -924,7 +925,7 @@ test("SU-14 a look with a phaser: built in Preview after the look's values, chec
     assert.equal(isError, false, JSON.stringify(result).slice(0, 3000));
     assert.equal(result.cues[0].verification, "matched");
     const pre = c.commands.slice(c.commands.indexOf("[P] At 100") + 1);
-    assert.deepEqual(pre.slice(0, 6), ["[P] Step 1", '[P] Attribute "ColorRGB_R" At Absolute 100', "[P] Step 2", '[P] Attribute "ColorRGB_R" At Absolute 0', "[P] At Speed 120", "[P] At Phase 0 Thru 180"]);
+    assert.deepEqual(pre.slice(0, 6), ["[P] Step 1", '[P] Attribute "ColorRGB_R" At Absolute Percent 100', "[P] Step 2", '[P] Attribute "ColorRGB_R" At Absolute Percent 0', "[P] At Speed 120", "[P] At Phase 0 Thru 180"]);
     // A phaser that does not take (the console refuses the phase) is a mismatch and the cue is not stored.
     c.reject = /^At Phase/;
     const bad = await h.callJson("gma3_store_cues", { sequence: 967, mode: "create", exclusive: true, cues: [{ cue: 1, fixtures: "101 + 102", phaser: { steps: [{ values: { ColorRGB_R: 100 } }, { values: { ColorRGB_R: 0 } }], phaser: { phase: { from: 0, to: 180 } } } }] });
@@ -983,6 +984,37 @@ test("SU-14 edit_cues: a switch to Go reports the trigger times it wipes; keep_t
     assert.equal(c.seqs.get(20)!.props?.Note, "clock", "the marker is removed");
     const none = await h.callJson("gma3_edit_cues", { sequence: 20, cues: [1], trigger: "time", restore_times: true });
     assert.match(errors(none), /no saved trigger time for cue\(s\) 1/);
+  } finally {
+    await h.close();
+  }
+});
+
+test("edit_cues edits: each cue its own fade, name and command, the call's timing for the rest", async () => {
+  const { h, c } = await setup();
+  try {
+    for (const n of [1, 2, 2.5, 3]) c.addCue(22, n);
+    const r = await h.callJson("gma3_edit_cues", { sequence: 22, fade: 1, edits: [{ cue: 2.5, fade: 3.5, name: "Verse" }, { cue: 1, delay: 0.5 }, { cue: "3", fade: 0, command: "Go+ Macro 1" }] });
+    assert.equal(r.isError, false, JSON.stringify(r.result).slice(0, 2000));
+    assert.equal(r.result.verification.status, "matched");
+    const of = (n: number) => c.cue(22, n)!;
+    assert.deepEqual([1, 2, 2.5, 3].map((n) => of(n).part0.CueInFade), ["1.00", "0.00", "3.50", "0.00"], "cue 2 is not listed and stays");
+    assert.equal(of(1).part0.CueInDelay, "0.50");
+    assert.equal(of(2.5).name, "Verse");
+    assert.equal(of(3).part0.Command, "Go+ Macro 1");
+    for (const [args, re] of [
+      [{ edits: [{ cue: 1 }] }, /nothing to change on cue 1/],
+      [{ edits: [{ cue: 1, fade: 1 }, { cue: "1.0", fade: 2 }] }, /listed more than once/],
+      [{ edits: [{ cue: 1, fade: 1 }], all: true }, /exactly one of cues/],
+      [{ edits: [{ cue: 1, fade: 1 }], names: ["a"] }, /inside each entry/],
+      [{ edits: [{ cue: 1, trigger: "time" }] }, /trigger is not a field/],
+      [{ edits: [{ cue: 1, fade: -1 }] }, /edits\[0\]\.fade/],
+    ] as const) {
+      const bad = await h.callJson("gma3_edit_cues", { sequence: 22, ...args });
+      assert.match(bad.result.validationErrors.join(" "), re);
+    }
+    const missing = await h.callJson("gma3_edit_cues", { sequence: 22, edits: [{ cue: 1, fade: 9 }, { cue: 7, fade: 1 }] });
+    assert.match(errors(missing), /cue\(s\) 7 do not exist/);
+    assert.equal(of(1).part0.CueInFade, "1.00", "nothing was sent");
   } finally {
     await h.close();
   }
@@ -1764,4 +1796,19 @@ test("stored values: relative values, phaser step layers and missing step absolu
   assert.equal(v.status, "unavailable");
   assert.match(v.detail!, /1 expected value\(s\) could not be compared/);
   assert.deepEqual([v.storedValues!.expected, v.storedValues!.compared, v.storedValues!.notCompared], [1, 0, 1]);
+});
+
+test("edit_cues transition: for the call and per cue, any spelling, read back; an unknown one is refused", async () => {
+  const { h, c } = await setup();
+  try {
+    for (const n of [1, 2, 3]) { c.addCue(22, n); c.cue(22, n)!.part0.Transition = "Linear"; }
+    const r = await h.callJson("gma3_edit_cues", { sequence: 22, transition: "scurve", edits: [{ cue: 1 }, { cue: 2, transition: "Slow+", fade: 2 }] });
+    assert.equal(r.isError, false, JSON.stringify(r.result).slice(0, 1500));
+    assert.equal(r.result.verification.status, "matched");
+    assert.deepEqual([1, 2, 3].map((n) => c.cue(22, n)!.part0.Transition), ["SCurve", "Slow+", "Linear"]);
+    const bad = await h.callJson("gma3_edit_cues", { sequence: 22, all: true, transition: "Bouncy" });
+    assert.match(bad.result.validationErrors.join(" "), /transition/);
+  } finally {
+    await h.close();
+  }
 });

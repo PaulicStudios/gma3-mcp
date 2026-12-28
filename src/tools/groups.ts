@@ -44,18 +44,19 @@
  *     baked into programmer values, so they are verified as the object's settings only.
  */
 import { z } from "zod";
-import { BridgeError, type Gma3Bridge } from "../bridge.js";
-import { readObjects } from "./common.js";
+import { BridgeError, type Gma3Bridge, isUnknownOp } from "../bridge.js";
+import { existsMany, readObjects } from "./common.js";
+import { answeredBy, runPlanned, sendMany } from "../requestmany.js";
 import { resolveCellLists } from "./cellorder.js";
+import { aheadTimeout, mapAhead } from "../ahead.js";
 import { HeldLock } from "../mutations.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import {
   asRead,
   buildResult,
   commandStep,
   notRequested,
-  requestStep,
   runSteps,
   stepFromError,
   timeToSeconds,
@@ -64,10 +65,13 @@ import {
   type OperationResult,
   type StepResult,
   type Verification,
+  setStep,
+  skippedSteps,
 } from "../results.js";
 import { ValidationError, Validator, describe, finiteNumber, objectName, objectNumber } from "../validate.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
 import { ON_NAME_TAKEN, checkPoolName, nameOrSuffixed, recordLeftName, type NamePool, type OnNameTaken, type PoolNameCache } from "./poolnames.js";
+import { errText, yesNo } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Fixture ids and grid items
@@ -378,19 +382,13 @@ interface SelectionRead {
 }
 
 const NEEDS_BRIDGE = "the console runs an older bridge plugin without the selection-grid reads (bridge 0.21.0); update the plugin";
-const unknownOp = (err: unknown) => err instanceof BridgeError && /unknown op/.test(err.message);
 
 function readFailure(name: string, op: string, err: unknown): StepResult {
   const s = asRead(stepFromError(name, err, { op }));
-  if (unknownOp(err)) s.error = `${s.error}: ${NEEDS_BRIDGE}`;
+  if (isUnknownOp(err)) s.error = `${s.error}: ${NEEDS_BRIDGE}`;
   return s;
 }
 
-const yesNo = (v: unknown): boolean | null => {
-  if (typeof v !== "string") return null;
-  const s = v.trim().toLowerCase();
-  return s === "yes" ? true : s === "no" ? false : null;
-};
 /** Lock display value ("UL" locked, "" unlocked on 2.5.1); null when missing. */
 const lockState = (v: unknown): boolean | null => {
   if (v === null || v === undefined) return null;
@@ -409,6 +407,44 @@ function gridOf(items: ReadItem[]): GridItem[] {
 // ---------------------------------------------------------------------------
 // gma3_selection_grid (read-only)
 // ---------------------------------------------------------------------------
+
+/** "101 Thru 106 + 301": ids in order, runs of whole fixtures joined. */
+export function fixtureRuns(ids: string[]): string {
+  const whole = ids.filter((x) => /^\d+$/.test(x)).map(Number).sort((a, b) => a - b);
+  const out: string[] = [];
+  for (let i = 0; i < whole.length; ) {
+    let j = i;
+    while (whole[j + 1] === whole[j] + 1) j++;
+    out.push(j - i > 1 ? `${whole[i]} Thru ${whole[j]}` : whole.slice(i, j + 1).join(" + "));
+    i = j + 1;
+  }
+  const cells = new Map<string, number>();
+  for (const x of ids) if (!/^\d+$/.test(x)) { const f = x.replace(/\.[\d.]+$/, ""); cells.set(f, (cells.get(f) ?? 0) + 1); }
+  for (const [f, n] of cells) out.push(`${n} cell(s) of ${f}`);
+  return out.join(" + ");
+}
+
+/** Members of several groups, one line each: who is in which group, without the grid cells. */
+export async function groupMembers(ctx: ToolContext, raw: unknown): Promise<unknown> {
+  const v = new Validator();
+  if (!Array.isArray(raw) || !raw.length || raw.length > 200) v.fail("groups must list 1 to 200 group numbers");
+  const nos = Array.isArray(raw) ? [...new Set(raw.map((g, i) => v.check(() => objectNumber(`groups[${i}]`, g))))] : [];
+  if (!v.ok) throw new ValidationError(v.errors.join("; "), "groups");
+  const missing: number[] = [];
+  const incomplete: number[] = [];
+  const rows = await mapAhead(nos as number[], async (group) => {
+    try {
+      const res = (await ctx.bridge.request("group.read", { ref: `Group ${group}` }, aheadTimeout(ctx.requestTimeoutMs))) as GroupRead;
+      if (res.truncated || res.unreadable) incomplete.push(group);
+      return [group, res.name ?? null, res.count, fixtureRuns(res.items.filter((it) => !it.unreadable).map((it) => it.fixture ?? `?${it.sfIndex}`))];
+    } catch (err) {
+      if (!(err instanceof BridgeError && /no objects? found/i.test(err.message))) throw err;
+      missing.push(group);
+      return null;
+    }
+  });
+  return { groups: { cols: ["group", "name", "count", "fixtures"], rows: rows.filter((r) => r !== null) }, ...(missing.length ? { missing } : {}), ...(incomplete.length ? { incomplete } : {}), note: "fixtures in number order; the order and grid cells of one group: group" };
+}
 
 export async function selectionGrid(ctx: ToolContext, raw: { group?: number }): Promise<unknown> {
   const t = ctx.requestTimeoutMs;
@@ -445,7 +481,7 @@ export async function selectionGrid(ctx: ToolContext, raw: { group?: number }): 
     const a = analyzeGrid(gridOf(res.items));
     return { source: "selection", count: res.count ?? res.items.length, ...(res.truncated ? { truncated: true } : {}), items: presentItems(res.items), sharedCells: a.sharedCells, bounds: a.bounds, gaps: a.gaps, note: `${note}. With MAtricks active on the selection these are the transformed positions.` };
   } catch (err) {
-    if (unknownOp(err)) throw new Error(NEEDS_BRIDGE);
+    if (isUnknownOp(err)) throw new Error(NEEDS_BRIDGE);
     throw err;
   }
 }
@@ -468,18 +504,19 @@ interface StoreGroupArgs {
   verify?: boolean;
 }
 
-/** Grid + Fixture per item, one command each, stopping at the first that is not a confirmed success. */
+/** Grid + Fixture per item, sent together, stopping at the first that is not a confirmed success. */
 async function buildSelection(bridge: Gma3Bridge, items: GridItem[], t: number): Promise<StepResult> {
+  const commands = items.flatMap((it) => [`Grid ${it.x}/${it.y}/${it.z}`, `Fixture ${it.fixture}`]);
   let sent = 0;
-  for (const it of items) {
-    for (const command of [`Grid ${it.x}/${it.y}/${it.z}`, `Fixture ${it.fixture}`]) {
-      const s = await commandStep(bridge, "build_selection", command, t);
-      if (s.status !== "succeeded") {
-        return { ...s, name: "build_selection", detail: { commandsSent: sent, commandsPlanned: items.length * 2, failedCommand: command }, error: `${command}: ${s.error}` };
-      }
-      sent++;
-    }
-  }
+  let bad: StepResult | undefined;
+  const sentMany = await sendMany(bridge, commands.map((command) => ({ op: "cmd" as const, args: { command } })), async (i, reply) => {
+    const s = await commandStep(answeredBy(bridge, reply), "build_selection", commands[i], t);
+    if (s.status === "succeeded") sent++;
+    else bad ??= { ...s, name: "build_selection", detail: { commandsSent: sent, commandsPlanned: commands.length, failedCommand: commands[i] }, error: `${commands[i]}: ${s.error}` };
+    return s.status === "succeeded";
+  }, { timeoutMs: t });
+  if (bad && sentMany.lost) return { ...bad, detail: { commandsSent: sent, commandsPlanned: commands.length, mayHaveRun: sentMany.lost.to - sentMany.lost.from + 1 }, error: `${bad.error}; it was sent together with the ${sentMany.lost.to - sentMany.lost.from} command(s) after it, and which of them ran is not known` };
+  if (bad) return bad;
   return { name: "build_selection", status: "succeeded", op: "cmd", detail: { commandsSent: sent, items: items.length } };
 }
 
@@ -495,16 +532,6 @@ function selectionCheck(name: string, bridge: Gma3Bridge, want: GridItem[], coor
       return readFailure(name, "selection.grid", err);
     }
   };
-}
-
-function setStep(ctx: ToolContext, name: string, ref: string, property: string, value: string, expect: (v: unknown) => boolean): () => Promise<StepResult> {
-  return () =>
-    requestStep(ctx.bridge, name, "set", { ref, property, value }, (res) => {
-      const got = (res as { value?: unknown } | null)?.value;
-      if (got === undefined || got === null) return { name, status: "unknown", op: "set", detail: { ref, property, sent: value }, error: `${property} of ${ref} could not be read back after the write; whether the console applied ${JSON.stringify(value)} is unknown` };
-      if (!expect(got)) return { name, status: "failed", op: "set", detail: { ref, property, sent: value, readBack: got }, error: `the console did not apply ${property}=${JSON.stringify(value)} on ${ref}: it reads ${JSON.stringify(got)} (the console silently keeps the previous value when it does not accept one)` };
-      return { name, status: "succeeded", op: "set", detail: { ref, property, value: got } };
-    }, ctx.requestTimeoutMs);
 }
 
 /**
@@ -528,7 +555,7 @@ export async function storeGroup(ctx: ToolContext, raw: StoreGroupArgs, shared: 
     try {
       resolved = await resolveCellLists(c, raw.arrangement);
     } catch (err) {
-      return validationFailure("store_group", { group: raw.group }, [`cells_of: ${err instanceof Error ? err.message : String(err)}`]);
+      return validationFailure("store_group", { group: raw.group }, [`cells_of: ${errText(err)}`]);
     }
     const result = await storeGroupResolved(c, { ...raw, arrangement: resolved.arrangement as Arrangement }, shared);
     return { ...result, cellLists: resolved.resolved };
@@ -622,10 +649,11 @@ async function storeGroupResolved(ctx: ToolContext, raw: StoreGroupArgs, shared:
         run: async () => {
           try {
             const byAddr = new Map<string, string>();
-            for (const it of items) {
-              const res = await readObjects(bridge, `Fixture ${it.fixture}`, [], 1);
-              const item = res?.items?.[0];
-              if (!item || item.invalid || (item.class !== "Fixture" && item.class !== "SubFixture")) { missing.push(it.fixture); continue; }
+            for (const [i, { found }] of (await existsMany(bridge, items.map((it) => `Fixture ${it.fixture}`), t)).entries()) {
+              const it = items[i];
+              if (found.exists === "unknown") return asRead({ name: "check_fixtures", status: "failed", op: "objects", error: `Fixture ${it.fixture} could not be checked: ${found.error}` });
+              const item = found.exists ? found.object : undefined;
+              if (!item || (item.class !== "Fixture" && item.class !== "SubFixture")) { missing.push(it.fixture); continue; }
               if (!item.addr) continue;
               addrs.set(it.fixture, item.addr);
               // Two ids for one object ("501.1" and its own FID 9001): the console would ignore the second selection.
@@ -703,14 +731,10 @@ async function storeGroupResolved(ctx: ToolContext, raw: StoreGroupArgs, shared:
       // fixture comes back at the cursor, so only the fixture is compared).
       const single = items.length === 1;
       const recallCells = preserve && !single;
-      const recall = await runSteps([
-        { name: "recall_clear", run: () => commandStep(bridge, "recall_clear", "ClearSelection", t) },
-        { name: "recall_cursor", run: () => commandStep(bridge, "recall_cursor", "Grid 0/0/0", t) },
-        { name: "recall_group", run: () => commandStep(bridge, "recall_group", `Group ${group}`, t) },
-        { name: "recall_check", run: selectionCheck("recall_check", bridge, items, recallCells, t, addrs) },
-      ]);
-      steps.push(...recall.steps);
-      const rc = recall.steps.find((s) => s.name === "recall_check");
+      const recall = await runPlanned(bridge, ([["recall_clear", "ClearSelection"], ["recall_cursor", "Grid 0/0/0"], ["recall_group", `Group ${group}`]] as const).map(([step, command]) => ({ name: step, request: { op: "cmd" as const, args: { command } }, run: (b: Gma3Bridge) => commandStep(b, step, command, t) })), t);
+      // The selection is read in a frame of its own.
+      const rc = recall.outcome === "succeeded" ? await selectionCheck("recall_check", bridge, items, recallCells, t, addrs)() : undefined;
+      steps.push(...recall.steps, ...(rc ? [rc] : []));
       if (rc?.status === "failed" && rc.op === "selection.grid" && rc.error?.startsWith("the selection")) checks.push(`recalled: ${rc.error}`);
       const recallOk = rc?.status === "succeeded";
       if (checks.length) verification = { status: "mismatched", checked: `fixtures and grid cells of ${ref}, stored and recalled at 0/0/0`, detail: checks.join("; ") };
@@ -933,10 +957,6 @@ export function matricksWanted(raw: Partial<Record<Axis, unknown>>): Wanted[] {
 
 const sendValue = (w: { value: number | null }) => (w.value === null ? "None" : String(w.value));
 
-function skippedSteps(names: string[], why: string): StepResult[] {
-  return names.map((name) => ({ name, status: "skipped" as const, error: `not attempted: ${why}` }));
-}
-
 export async function configureMatricks(ctx: ToolContext, raw: ConfigureMatricksArgs): Promise<OperationResult> {
   const op = "configure_matricks";
   const v = new Validator();
@@ -1107,7 +1127,7 @@ export async function configureMatricks(ctx: ToolContext, raw: ConfigureMatricks
         } else verification = unavailable(`${ref} could not be read back`, ref);
       } catch (err) {
         steps.push(readFailure("read_back", "objects", err));
-        verification = unavailable(err instanceof Error ? err.message : String(err), ref);
+        verification = unavailable(errText(err), ref);
       }
     }
     return buildResult({ operation: op, target, steps, verification, warnings, extra: { intended, resulting } });
@@ -1188,17 +1208,17 @@ export const registerGroupTools: RegisterTools = (server, ctx) => {
       title: "Read a group's or the selection's grid",
       description:
         "Read-only. With group: the stored fixtures of Group <n> (in the console's stored order, which is patch order) with their selection-grid X/Y/Z cells, PreserveGridPositions, lock, shared cells, bounds and gap count, read from the group's stored data (nothing is selected). " +
-        "Without group: the current selection in the order it was selected, with its grid cells (MAtricks-transformed when MAtricks is active). Distributions follow the cells, not the list order. Fixture ids are FIDs or dotted cell ids (\"501.1\"). " +
+        "groups: a list of group numbers: name and members of each as one short line (no cells). " +
+        "Without either: the current selection in the order it was selected, with its grid cells (MAtricks-transformed when MAtricks is active). Distributions follow the cells, not the list order. Fixture ids are FIDs or dotted cell ids (\"501.1\"). " +
         "Grid cells are the selection grid MAtricks and phasers use, not physical stage positions. Needs bridge 0.21.0.",
-      inputSchema: { ...dataPoolShape, group: z.number().optional().describe("Group number; omit to read the current selection.") },
+      inputSchema: { ...dataPoolShape, group: z.number().optional().describe("Group number; omit to read the current selection."), groups: z.array(z.number()).optional().describe("Several groups: only their names and members.") },
     },
-    async (args) => {
-      try {
-        return json(await selectionGrid(inDataPool(ctx, args), args as { group?: number }));
-      } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
-      }
-    },
+    async (args) =>
+      readOnly(async () => {
+        const a = args as { group?: number; groups?: unknown };
+        if (a.groups !== undefined && a.group !== undefined) throw new Error("give group or groups, not both");
+        return a.groups !== undefined ? await groupMembers(inDataPool(ctx, args), a.groups) : await selectionGrid(inDataPool(ctx, args), a);
+      }),
   );
 
   server.registerTool(
@@ -1260,13 +1280,7 @@ export const registerGroupTools: RegisterTools = (server, ctx) => {
         "Read-only. The per-axis settings of MAtricks <n>: wings, blocks, groups, width, shift, shuffle, and the fade/delay (seconds), phase (degrees) and speed (BPM) distributions as {from, to}; null means None. Also lists other settings that differ from a fresh MAtricks. Sends no command.",
       inputSchema: { matricks: z.number().describe("MAtricks pool number.") },
     },
-    async (args) => {
-      try {
-        return json(await readMatricks(ctx, args as { matricks: number }));
-      } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => readMatricks(ctx, args as { matricks: number })),
   );
 
   server.registerTool(

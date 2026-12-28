@@ -88,7 +88,7 @@ checked (`gma3_dmx_output`).
 > Build a timecode show for the opening track: Ambient at 0:00, the Riser at 0:28, Peak at 0:32 and Outro at 3:45.
 
 Not from the Halloween build. A timecode show with a track per sequence and cue events at those times, built without
-playing or recording (`gma3_build_timecode`); playing it reports the events it crossed (`gma3_timecode_transport`).
+playing or recording (`gma3_build_timecode`); single events can be moved later (`gma3_edit_timecode`); playing it reports the events it crossed (`gma3_timecode_transport`).
 
 ### Save the show
 

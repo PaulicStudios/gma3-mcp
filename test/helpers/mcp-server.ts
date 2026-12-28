@@ -14,6 +14,7 @@ export async function startMcpServer(env: Record<string, string>): Promise<Clien
   Object.assign(full, {
     GMA3_HELP_DIR: path.join(repoRoot, "test", "no-such-manual"),
     GMA3_INSTALL_DIR: path.join(repoRoot, "test", "no-such-install"),
+    GMA3_CHANGE_LOG: "0",
     ...env,
   });
   const transport = new StdioClientTransport({ command: process.execPath, args: ["--import", "tsx", "src/index.ts"], cwd: repoRoot, env: full, stderr: "pipe" });

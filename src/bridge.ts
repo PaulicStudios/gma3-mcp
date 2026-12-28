@@ -89,6 +89,11 @@ export class Gma3Bridge {
     return this.connections;
   }
 
+  /** How long a request waits for its reply when the caller gives no time (GMA3_BRIDGE_TIMEOUT_MS). */
+  get requestTimeoutMs(): number {
+    return this.opts.requestTimeoutMs ?? 15000;
+  }
+
   /** The bridge port this client connects to (GMA3_BRIDGE_PORT). */
   get port(): number {
     return this.opts.port;
@@ -224,3 +229,6 @@ export class Gma3Bridge {
     return reply.finally(stopBeats);
   }
 }
+
+/** The bridge plugin is older than the op. */
+export const isUnknownOp = (err: unknown): boolean => err instanceof BridgeError && /unknown op/i.test(err.message);

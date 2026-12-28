@@ -9,7 +9,6 @@ import {
   percent,
   cueNumber,
   partNumber,
-  mutuallyExclusive,
   exactlyOne,
   objectName,
   needsPropertySet,
@@ -61,9 +60,7 @@ test("cue numbers: integers, fractions up to three decimals, canonical form", ()
   throws(() => partNumber("part", -1), />= 0/);
 });
 
-test("mutually exclusive and exactly-one option checks", () => {
-  mutuallyExclusive({ merge: true, overwrite: undefined });
-  throws(() => mutuallyExclusive({ merge: true, overwrite: true }), /mutually exclusive: merge, overwrite/);
+test("exactly-one option checks", () => {
   assert.equal(exactlyOne({ fixtures: "1 Thru 5", use_selection: false }), "fixtures");
   throws(() => exactlyOne({ fixtures: undefined, use_selection: false }), /one of fixtures, use_selection is required/);
   throws(() => exactlyOne({ fixtures: "1", use_selection: true }), /mutually exclusive/);

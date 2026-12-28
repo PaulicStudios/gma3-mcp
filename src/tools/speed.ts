@@ -27,7 +27,7 @@
  */
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { findReferencesWhere, type References } from "./playback.js";
 import {
   asRead,
@@ -44,6 +44,7 @@ import {
   type Verification,
 } from "../results.js";
 import { ValidationError, Validator, finiteNumber } from "../validate.js";
+import { errText, sleep } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Tempo model
@@ -60,11 +61,6 @@ const EXPONENT = Math.log2(3.75);
 export function faderToBpm(fader: number): number {
   if (!(fader > 0)) return 0;
   return MAX_BASE_BPM * Math.pow(Math.min(fader, 100) / 100, EXPONENT);
-}
-
-export function bpmToFader(bpm: number): number {
-  if (!(bpm > 0)) return 0;
-  return 100 * Math.pow(Math.min(bpm, MAX_BASE_BPM) / MAX_BASE_BPM, 1 / EXPONENT);
 }
 
 /** SpeedScale (and RateScale) names -> power of two (Enums.SpeedScale on 2.5.1). */
@@ -184,7 +180,7 @@ export async function readMasters(bridge: Gma3Bridge, numbers: number[], t: numb
       fader = typeof fm?.value === "number" ? fm.value : null;
       text = typeof fm?.text === "string" ? fm.text : null;
     } catch (err) {
-      problems.push(`the fader could not be read: ${err instanceof Error ? err.message : String(err)}`);
+      problems.push(`the fader could not be read: ${errText(err)}`);
     }
     if (fader === null && !problems.length) problems.push("the fader could not be read");
     const exp = scaleExponent(f.SpeedScale);
@@ -298,20 +294,20 @@ export async function readSound(bridge: Gma3Bridge, bpm16: number | null, t: num
     inputDevice = key ? String(o.properties![key] ?? "").trim() || null : null;
     if (!key) notes.push("no onPC audio input setting (OnPCAudioInDeviceName) on this station: the input device is unknown");
   } catch (err) {
-    notes.push(`the audio input setting could not be read: ${err instanceof Error ? err.message : String(err)}`);
+    notes.push(`the audio input setting could not be read: ${errText(err)}`);
   }
   try {
     const d = (await bridge.request("children", { ref: "Root.Temp.AudioInDescriptions", fields: [], limit: 100 }, t)) as Listing;
     devices = (d.items ?? []).map((i) => String(i.name ?? ""));
   } catch (err) {
-    notes.push(`the audio devices could not be listed: ${err instanceof Error ? err.message : String(err)}`);
+    notes.push(`the audio devices could not be listed: ${errText(err)}`);
   }
   try {
     const g = (await bridge.request("getfader", { ref: "Master 2.SoundIn" }, t)) as { faders?: Record<string, { value?: unknown }> };
     const v = g.faders?.FaderMaster?.value;
     level = typeof v === "number" ? round(v) : null;
   } catch (err) {
-    notes.push(`the SoundIn master could not be read: ${err instanceof Error ? err.message : String(err)}`);
+    notes.push(`the SoundIn master could not be read: ${errText(err)}`);
   }
   const listed = inputDevice === null || devices === null ? null : devices.some((d) => d === inputDevice || d.includes(`<${inputDevice}>`));
   if (listed === false) notes.push(`the configured input "${inputDevice}" is not among the available devices`);
@@ -320,7 +316,6 @@ export async function readSound(bridge: Gma3Bridge, bpm16: number | null, t: num
   return { inputDevice, deviceListed: listed, devices, soundInLevel: level, bpmMaster: { master: BPM_MASTER, effectiveBpm: bpm16 }, beatDetection: "unavailable", notes };
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Samples the masters' faders for `seconds` and summarises how each moved. */
 export async function observeMasters(bridge: Gma3Bridge, numbers: number[], seconds: number, intervalMs: number, t: number) {
@@ -375,7 +370,7 @@ export async function speedMasters(ctx: ToolContext, raw: { masters?: unknown; u
   const warnings: string[] = [];
   if (raw.usage !== false) {
     const links = await readSequenceLinks(bridge, t).catch((err: unknown) => {
-      warnings.push(`the sequences could not be read: ${err instanceof Error ? err.message : String(err)}`);
+      warnings.push(`the sequences could not be read: ${errText(err)}`);
       return null;
     });
     const isSpeedAddr = (addr: string) => masters.some((m) => m.addr === addr);
@@ -882,15 +877,6 @@ export async function observeTempo(ctx: ToolContext, raw: { sequences: unknown; 
 // ---------------------------------------------------------------------------
 
 const scaleSchema = z.union([z.string(), z.number()]).optional();
-
-/** A read-only tool's JSON, or its error as a tool error. */
-async function readOnly(fn: () => Promise<unknown>) {
-  try {
-    return json(await fn());
-  } catch (err) {
-    return { content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }], isError: true };
-  }
-}
 
 export const registerSpeedTools: RegisterTools = (server, ctx) => {
   server.registerTool(

@@ -112,16 +112,6 @@ export function partNumber(field: string, value: unknown, opts: { optional?: boo
   return finiteNumber(field, value, { min: 0, max: 999, integer: true, optional: opts.optional });
 }
 
-/**
- * Only one of the named options may be set. `options` maps option name to whether it was given.
- */
-export function mutuallyExclusive(options: Record<string, unknown>, what = "options"): void {
-  const given = Object.entries(options)
-    .filter(([, v]) => v !== undefined && v !== null && v !== false)
-    .map(([k]) => k);
-  if (given.length > 1) throw new ValidationError(`${what} are mutually exclusive: ${given.join(", ")} were all given`);
-}
-
 /** Exactly one of the named options must be set. */
 export function exactlyOne(options: Record<string, unknown>, what = "options"): string {
   const given = Object.entries(options)

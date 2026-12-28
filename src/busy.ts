@@ -8,6 +8,7 @@
  * refused there, the call has changed nothing and says so.
  */
 import { BridgeError, type Gma3Bridge } from "./bridge.js";
+import { errText, sleep } from "./util.js";
 
 /** How long one request waits for the input owner (the default interaction lease), and how often it is sent again. */
 export const BUSY_RETRY = { waitMs: 15_000, pollMs: 100 };
@@ -15,7 +16,6 @@ export const BUSY_RETRY = { waitMs: 15_000, pollMs: 100 };
 /** Refused by the guard: an answered `[busy]`, so the op did not run. */
 export const isBusyRefusal = (err: unknown): boolean => err instanceof BridgeError && !err.dispatched && err.code === "busy";
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Send a request; while the bridge refuses it with `[busy]`, send it again for at most BUSY_RETRY.waitMs. Any other
@@ -42,7 +42,7 @@ export async function requestWhenFree(
       try {
         return asExpected ? await asExpected() : true;
       } catch (e) {
-        throw giveUp(`not sent again: the configuration could not be read (${e instanceof Error ? e.message : String(e)})`);
+        throw giveUp(`not sent again: the configuration could not be read (${errText(e)})`);
       }
     };
     while (Date.now() - started < BUSY_RETRY.waitMs) {

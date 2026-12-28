@@ -12,6 +12,7 @@ import { z } from "zod";
 import { NetOutputListener, SOURCE_TIMEOUT_MS, listenerOptionsFromEnv, type MembershipFailure, type NetProtocol, type SourceState, type SocketStatus } from "../netoutput.js";
 import { Validator, finiteNumber } from "../validate.js";
 import { json, type RegisterTools } from "./context.js";
+import { errText } from "../util.js";
 
 /** sACN universes whose multicast groups are joined when no universes are given. */
 export const DEFAULT_MULTICAST_UNIVERSES = [1, 2, 3, 4];
@@ -116,7 +117,7 @@ export async function collectNetworkOutput(listener: NetOutputListener, raw: Col
     try {
       channels = parseChannels(raw.channels);
     } catch (err) {
-      v.fail(err instanceof Error ? err.message : String(err));
+      v.fail(errText(err));
     }
   }
   if (!v.ok || listenMs === undefined || samples === undefined) return { result: { error: v.errors.join("; ") }, isError: true };
@@ -268,7 +269,7 @@ export const registerNetOutputTools: RegisterTools = (server) => {
         const { result, isError } = await collectNetworkOutput(shared, args as CollectArgs);
         return isError ? { ...json(result), isError: true } : json(result);
       } catch (err) {
-        return { content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }], isError: true };
+        return { content: [{ type: "text" as const, text: errText(err) }], isError: true };
       }
     },
   );

@@ -92,6 +92,14 @@ test("gma3_fixture_attributes forwards ref, pagination and channel-set flag, and
   assert.ok(result.notes.some((n: string) => /null/.test(n)));
 });
 
+test("gma3_fixture_attributes: only the attributes asked for, and which do not exist", async () => {
+  h.fake.on("fixtureAttributes", () => ({ source: "uiChannels", total: 2, offset: 0, count: 2, attributes: [{ attribute: "Pan", pretty: "P" }, { attribute: "Zoom" }], subfixtures: [], channels: [{ rtIndex: 1 }], limitations: [] }));
+  const { result } = await h.callJson("gma3_fixture_attributes", { fixture: 601, attributes: ["zoom", "Iris"] });
+  assert.deepEqual(result.attributes.map((a: any) => a.attribute), ["Zoom"]);
+  assert.deepEqual(result.attributesNotFound, ["iris"]);
+  assert.equal((await h.callJson("gma3_fixture_attributes", { fixture: 601, attributes: [] })).isError, true);
+});
+
 test("gma3_fixture_attributes uses defaults and refuses a group or a range", async () => {
   h.fake.on("fixtureAttributes", () => ({ attributes: [], subfixtures: [], channels: [], limitations: [], source: "fixtureTypeWalk", total: 0, offset: 0, count: 0 }));
   const ok = await h.callJson("gma3_fixture_attributes", { fixture: "501.3" });

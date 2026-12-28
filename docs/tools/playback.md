@@ -82,7 +82,7 @@ the reference scan (`children DataPool.Pages`, then
 `children <page>` with `No` and `Object` for each page; at most 200 pages, otherwise `complete: false`).
 
 Returns `pageInfo`, `empty`, `assigned` (`class`, `index`, `name`, `addr`), `executorSettings` (`functions`,
-`fix`, `locked`, ...), `allowedFunctions`, `sequence` (`addr`, `dataPool`, `ref`, `settings`, `locked`, `active`),
+`fix`, `locked`, ...), `allowedFunctions` (left out of the short answer: the names are in `gma3_configure_executor`), `sequence` (`addr`, `dataPool`, `ref`, `settings`, `locked`, `active`),
 `protection` (each lock and protect flag by owner), `references` and a warning when the sequence is shared. A value
 that could not be read is `null` (never "unlocked" or "Empty") and its property is listed in `unreadable`. An
 executor holding something other than a sequence is reported, but no function list is qualified for it.

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ListToolsRequestSchema, type ListToolsResult } from "@modelcontextprotocol/sdk/types.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { Gma3Bridge, BridgeError, BridgeUnreachableError } from "./bridge.js";
@@ -14,15 +15,20 @@ import { dataPoolShape, scopedBridge } from "./tools/datapool.js";
 import { registerFixtureTools } from "./tools/fixtures.js";
 import { COMMAND_FALLBACK_NOTE, LUA_FALLBACK_NOTE, serverInstructions } from "./discovery.js";
 import { registerCueTools } from "./tools/cues.js";
+import { registerAimTools } from "./tools/aim.js";
+import { registerCueSheetTools } from "./tools/cuesheet.js";
+import { registerGroupSwitchTools } from "./tools/groupswitch.js";
 import { registerExecutorTools } from "./tools/executors.js";
 import { registerInspectionTools } from "./tools/inspection.js";
 import { registerInputTools } from "./tools/input.js";
 import { registerFeedbackTools } from "./tools/feedback.js";
 import { registerGroupTools } from "./tools/groups.js";
 import { registerPatchTools } from "./tools/patch.js";
+import { registerPatchBatchTool } from "./tools/patchbatch.js";
 import { registerPatchMoveTools } from "./tools/patchmove.js";
 import { registerPatchStagesTool } from "./tools/patchstages.js";
 import { registerDialogTools } from "./tools/dialog.js";
+import { registerCloneTool } from "./tools/clone.js";
 import { registerPhaserTools } from "./tools/phasers.js";
 import { registerPresetTools } from "./tools/presets.js";
 import { registerRecipeTools } from "./tools/recipes.js";
@@ -42,11 +48,12 @@ import { registerVariableTools } from "./tools/variables.js";
 import { registerOscTools } from "./tools/osc.js";
 import { registerShowTools } from "./tools/show.js";
 import { registerTagTools, tagPlayback, tagTarget } from "./tools/tags.js";
-import { setPropertyChecked } from "./tools/setproperty.js";
+import { setPropertyChecked, setPropertyMany } from "./tools/setproperty.js";
 import { registerTempoSyncTools, resyncPlayback, RESYNC_NOTE } from "./tools/temposync.js";
 import { annotatePlayback, readTargetState, registerLiveStateTools, stateAfterFrame } from "./tools/livestate.js";
 import { registerPoolUsageTools, shapeListing } from "./tools/poolusage.js";
 import { registerAnalysisTools } from "./tools/analysis.js";
+import { registerStoredValueTools } from "./tools/storedvaluetable.js";
 import { registerPoolObjectTools } from "./tools/poolobjects.js";
 import { registerBitmapTools } from "./tools/bitmaps.js";
 import { registerLayoutTools } from "./tools/layouts.js";
@@ -55,6 +62,13 @@ import { registerWorldFilterTools } from "./tools/worldsfilters.js";
 import { registerMvrTools } from "./tools/mvr.js";
 import { UndoGroups, inToolScope } from "./undo.js";
 import { withProgress } from "./progress.js";
+import { changeLogPath, changeOf, logChange, readChanges } from "./changelog.js";
+import { followUpShape, withFollowUps } from "./followup.js";
+import { takeSaveProblems } from "./bgsave.js";
+import { registerCueWorkTools } from "./tools/cuework.js";
+import { DETAIL_ARG, SHORT_FORMS, fullAnswers, shortenResult } from "./shorten.js";
+import { clientDescription, clientSchema, fullToolText } from "./descriptions.js";
+import { errText } from "./util.js";
 
 const env = process.env;
 const bridge = new Gma3Bridge({
@@ -87,14 +101,67 @@ const server = new McpServer(
   },
 );
 
+// Short answers and descriptions (src/shorten.ts, src/descriptions.ts), unless GMA3_FULL_ANSWERS=1.
+const shortText = !fullAnswers();
+/** Where the changes are written (src/changelog.ts); null: nowhere. */
+const changeLog = changeLogPath();
+const showNow = async (): Promise<string | undefined> => {
+  const r = (await bridge.request("ping", {}, 2000).catch(() => null)) as { showfile?: unknown } | null;
+  return typeof r?.showfile === "string" ? r.showfile : undefined;
+};
+/** Each tool's own description, for gma3_help; the client gets the short one. */
+const fullDescriptions = new Map<string, string>();
+/** The tool list with every schema as the tools register it. */
+let listFullTools: () => Promise<ListToolsResult> = async () => ({ tools: [] });
+
 // Every tool handler runs in a scope that names its tool, so an undo group (GMA3_UNDO_GROUPS, src/undo.ts) can be
 // named after the tool call it covers and excluded tools can be recognised, and in the call's progress scope.
 {
-  const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
-  (server as unknown as { registerTool: (...a: unknown[]) => unknown }).registerTool = (name: unknown, config: unknown, handler: unknown) =>
-    register(name, config, (...args: unknown[]) =>
+  type Config = { description?: string; inputSchema?: Record<string, unknown> };
+  type Handler = (...a: unknown[]) => unknown;
+  // The SDK installs its tools/list handler with the first registered tool; the list is shortened on its way out.
+  const setHandler = server.server.setRequestHandler.bind(server.server) as Handler;
+  (server.server as unknown as { setRequestHandler: Handler }).setRequestHandler = (schema: unknown, handler: unknown) => {
+    if (schema !== ListToolsRequestSchema) return setHandler(schema, handler);
+    listFullTools = async () => (await (handler as Handler)({ method: "tools/list" }, {})) as ListToolsResult;
+    return setHandler(schema, async (...args: unknown[]) => {
+      const list = (await (handler as Handler)(...args)) as ListToolsResult;
+      return shortText ? { ...list, tools: list.tools.map((t) => ({ ...t, inputSchema: clientSchema(t.inputSchema) })) } : list;
+    });
+  };
+  const register = server.registerTool.bind(server) as Handler;
+  (server as unknown as { registerTool: Handler }).registerTool = (tool: unknown, def: unknown, handler: unknown) => {
+    const name = String(tool);
+    const config = def as Config;
+    const shortens = shortText && name in SHORT_FORMS;
+    // A tool with a detail argument of its own keeps it (detail: true then also means the unshortened answer).
+    const ownDetail = config.inputSchema !== undefined && "detail" in config.inputSchema;
+    fullDescriptions.set(name, config.description ?? "");
+    const follow = followUpShape(name);
+    const follows = Object.keys(follow).length > 0;
+    const inputSchema = follows ? { ...config.inputSchema, ...follow } : config.inputSchema;
+    const shown = {
+      ...config,
+      ...(inputSchema ? { inputSchema } : {}),
+      ...(shortText ? { description: clientDescription(name, config.description) } : {}),
+      ...(shortens && !ownDetail ? { inputSchema: { ...inputSchema, detail: z.boolean().optional().describe(DETAIL_ARG) } } : {}),
+    };
+    return register(name, shown, async (...args: unknown[]) => {
+      const { detail, ...rest } = shortens ? (args[0] as { detail?: unknown }) : { detail: undefined };
+      const passed = shortens && !ownDetail ? [rest, ...args.slice(1)] : args;
       // The SDK passes the request's `extra` last: its progressToken turns on progress notifications (src/progress.ts).
-      inToolScope(String(name), () => withProgress(args[args.length - 1], () => (handler as (...a: unknown[]) => unknown)(...args))));
+      const call = (first: unknown) => (handler as Handler)(first, ...passed.slice(1)) as Promise<ToolResult>;
+      const result = await inToolScope(name, () => withProgress(args[args.length - 1], () => (follows ? withFollowUps(() => toolContext, name, passed[0] as Record<string, unknown>, call) : (handler as Handler)(...passed))));
+      if (changeLog) {
+        const change = changeOf(name, passed[0], result as ToolResult);
+        if (change) void logChange(changeLog, change, showNow);
+      }
+      const answer = (shortens && detail !== true ? shortenResult(name, result as ToolResult) : result) as ToolResult;
+      const unsaved = takeSaveProblems();
+      const saves = (n: string, a: ToolResult) => n === "gma3_save_show" && !a.isError && /"outcome":\s*"succeeded"/.test(a.content?.[0]?.text ?? "");
+      return unsaved.length ? { ...answer, content: [...(answer.content ?? []), { type: "text", text: `ATTENTION, about an earlier call: ${unsaved.join("; ")}.${saves(name, answer) ? " This call saved the show since." : " Save again (gma3_save_show)."}` }] } : answer;
+    });
+  };
 }
 
 // Arbitrary Lua execution is a separately gated capability. The console-side switch (the plugin's
@@ -129,7 +196,7 @@ function text(value: unknown): ToolResult {
 }
 
 function errorResult(err: unknown): ToolResult {
-  let msg = err instanceof Error ? err.message : String(err);
+  let msg = errText(err);
   if (err instanceof BridgeError && !bridge.connected) {
     msg +=
       `\n\nThe gma3_mcp_bridge plugin does not seem to be running in grandMA3 onPC (${bridge.description}). ` +
@@ -183,7 +250,7 @@ server.registerTool(
       result.bridge = {
         address: bridge.description,
         connected: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: errText(err),
         hint: 'In grandMA3 onPC run:  Plugin "gma3_mcp_bridge"   (install first with scripts/install-plugin.sh and Import Plugin Library "gma3_mcp_bridge.xml")',
       };
     }
@@ -212,7 +279,7 @@ server.registerTool(
         return {
           started: false,
           sentVia: osc.description,
-          error: err instanceof Error ? err.message : String(err),
+          error: errText(err),
           hint: "If this keeps failing, OSC input is probably not enabled; start the plugin manually in onPC.",
         };
       }
@@ -444,16 +511,22 @@ server.registerTool(
       "The property and the object's Lock and SystemLocked are read before the write; the console keeps the old value without an error when it does not take one. " +
       "The result's verification is 'verified' only for plain values that read back as requested: Yes/No (its spellings only on a Yes/No property), enums, numbers (by the raw value), and text compared exactly, spaces included. " +
       "'failed' (an error): the value is still the old one (naming the lock, Unlock then set then Lock again, or saying the lock state is unknown), another plain value, or the read-back failed. " +
-      "'unverified' (not an error): object references (Appearance, ...), a macro line's Command and Wait, Tags, durations and other values the console reformats are not judged; the read-back is returned with a hint naming the typed tool that checks it (gma3_get_object, gma3_macros / gma3_edit_macro_line, gma3_tags).",
+      "'unverified' (not an error): object references (Appearance, ...), a macro line's Command and Wait, Tags, durations and other values the console reformats are not judged; the read-back is returned with a hint naming the typed tool that checks it (gma3_get_object, gma3_macros / gma3_edit_macro_line, gma3_tags). " +
+      "Batch form: refs (objects or number ranges, \"Fixture 107 Thru 112\", \"Page 1.113\") with property and value or properties {name: value}: a missing object refuses the call, each write is checked the same way, and the answer counts them, says what was there before and lists only what did not work.",
     inputSchema: {
-      ref: refSchema,
-      property: z.string(),
-      value: z.union([z.string(), z.number(), z.boolean()]),
+      ref: refSchema.optional(),
+      refs: z.array(z.string()).optional(),
+      property: z.string().optional(),
+      value: z.union([z.string(), z.number(), z.boolean()]).optional(),
+      detail: z.boolean().optional().describe("With refs: list every write (default: only what did not work)."),
+      properties: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
     },
   },
-  async ({ ref, property, value }) => {
+  async ({ ref, refs, property, value, properties, detail }) => {
     try {
-      const { result, failed } = await mutations.run(() => setPropertyChecked(bridge, { ref, property, value }));
+      if ((ref === undefined) === (refs === undefined)) throw new Error("give ref (one object) or refs (several)");
+      if (ref !== undefined && (property === undefined || value === undefined || properties !== undefined)) throw new Error("with ref, give property and value");
+      const { result, failed } = await mutations.run(() => (ref !== undefined ? setPropertyChecked(bridge, { ref, property: property!, value: value! }) : setPropertyMany(bridge, { refs, property, value, properties, detail })));
       return failed ? { ...text(result), isError: true } : text(result);
     } catch (err) {
       return errorResult(err);
@@ -595,7 +668,7 @@ server.registerTool(
       if (sequences !== undefined && (sequences.length < 1 || sequences.length > 20)) throw new Error("sequences must list 1 to 20 sequences");
       const read = async (s: number | string) => {
         const ref = typeof s === "number" ? `Sequence ${s}` : `Sequence "${s}"`;
-        const cues = (await b.request("children", { ref, fields: fields ?? ["No", "Name", "TrigType", "TrigTime", "Command", "Note"], limit, offset })) as Record<string, unknown>;
+        const cues = (await b.request("children", { ref, fields: fields ? [...new Set(["No", ...fields])] : ["No", "Name", "TrigType", "TrigTime", "Command", "Note"], limit, offset })) as Record<string, unknown>;
         const state = await readTargetState(b, ref).catch(() => null);
         const playback = state && !state.notRead
           ? { active: state.active, currentCue: state.currentCue, ...(state.lastCue ? { lastCue: state.lastCue } : {}), ...(state.observedCue ? { observedCue: state.observedCue } : {}) }
@@ -607,7 +680,7 @@ server.registerTool(
       if (sequence !== undefined) return read(sequence);
       const out = [];
       // One sequence's failure (missing, unreadable) is its own row, not the whole read's.
-      for (const s of sequences!) out.push(await read(s).then((r) => ({ sequence: s, ...r }), (err) => ({ sequence: s, error: err instanceof Error ? err.message : String(err) })));
+      for (const s of sequences!) out.push(await read(s).then((r) => ({ sequence: s, ...r }), (err) => ({ sequence: s, error: errText(err) })));
       return { count: out.length, sequences: out };
     }),
 );
@@ -680,7 +753,8 @@ server.registerTool(
     title: "grandMA3 manual lookup",
     description:
       "Look up a topic in the grandMA3 user manual shipped with onPC. Pass a command keyword (e.g. 'Go', 'Store', 'Assign', 'SendOSC', 'Lua', 'At', 'Fade') " +
-      "or a topic phrase (e.g. 'osc', 'cue timing', 'phaser'). Returns the page text, or a list of matching pages to choose from.",
+      "or a topic phrase (e.g. 'osc', 'cue timing', 'phaser'). Returns the page text, or a list of matching pages to choose from. " +
+      "A tool name of this server as topic (e.g. 'gma3_store_group') returns that tool's full description.",
     inputSchema: {
       topic: z.string(),
       max_chars: z.number().int().positive().optional(),
@@ -688,6 +762,11 @@ server.registerTool(
   },
   async ({ topic, max_chars }) =>
     run(async () => {
+      const tool = topic.trim();
+      if (fullDescriptions.has(tool)) {
+        const schema = (await listFullTools()).tools.find((t) => t.name === tool)?.inputSchema;
+        return fullToolText(tool, fullDescriptions.get(tool)!, schema);
+      }
       const res = lookupHelp(topic, max_chars);
       if (res.error) throw new Error(res.error);
       if (res.text) return `# ${res.page} (grandMA3 ${helpVersion() ?? ""})\n\n${res.text}`;
@@ -710,19 +789,23 @@ registerInspectionTools(server, toolContext);
 registerInputTools(server, toolContext);
 registerFeedbackTools(server, toolContext);
 registerPatchTools(server, toolContext);
+registerPatchBatchTool(server, toolContext);
 registerPatchMoveTools(server, toolContext);
 registerPatchStagesTool(server, toolContext);
 registerDialogTools(server, toolContext);
 registerPlaybackTools(server, toolContext);
 registerGroupTools(server, toolContext);
 registerPresetTools(server, toolContext);
+registerCloneTool(server, toolContext);
 registerPhaserTools(server, toolContext);
 registerRecipeTools(server, toolContext);
 registerPhaserRecipeTools(server, toolContext);
 registerSpeedTools(server, toolContext);
 registerMacroTools(server, toolContext);
+registerGroupSwitchTools(server, toolContext);
 registerTimecodeTools(server, toolContext);
 registerPositionTools(server, toolContext);
+registerAimTools(server, toolContext);
 registerCueListTools(server, toolContext);
 registerTypeStructureTools(server, toolContext);
 registerCellLayoutTools(server, toolContext);
@@ -738,6 +821,28 @@ registerTagTools(server, toolContext);
 registerTempoSyncTools(server, toolContext);
 registerPoolUsageTools(server, toolContext);
 registerAnalysisTools(server, toolContext);
+registerStoredValueTools(server, toolContext);
+registerCueSheetTools(server, toolContext);
+registerCueWorkTools(server, toolContext);
+
+server.registerTool(
+  "gma3_change_log",
+  {
+    title: "What these tools changed, across sessions",
+    description:
+      "Read-only. The calls of this server that wrote to a show, newest last, with time (UTC), show, tool, outcome and summary; input: true adds what was sent (a preset's values, an effect's steps, a group's order). Kept in a file on this computer, so it also holds what earlier sessions did; use it instead of searching a chat. " +
+      "contains (all words must occur, e.g. a preset number or a name), tool, since and show narrow it; default the last 20. What was done at the console itself or by other programs is not in it.",
+    inputSchema: {
+      contains: z.union([z.string(), z.array(z.string())]).optional(),
+      tool: z.string().optional(),
+      since: z.string().optional().describe("ISO time."),
+      show: z.string().optional(),
+      input: z.boolean().optional(),
+      limit: z.number().optional(),
+    },
+  },
+  async (args) => run(async () => (changeLog ? readChanges(changeLog, args) : { note: "the change log is switched off (GMA3_CHANGE_LOG)" })),
+);
 registerPoolObjectTools(server, toolContext);
 registerBitmapTools(server, toolContext);
 registerLayoutTools(server, toolContext);

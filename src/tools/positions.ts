@@ -24,6 +24,7 @@ import { asRead, buildResult, compactItems, notRequested, stepFromError, unavail
 import { Validator, ValidationError, describe, finiteNumber } from "../validate.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { COPY_OPEN_HELP, listFids, type FixtureRow } from "./patch.js";
+import { sleep } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Units, rotations, layouts (pure)
@@ -53,7 +54,7 @@ export const AXES = {
 
 const rad = (deg: number) => (deg * Math.PI) / 180;
 
-function quatMul(a: Quat, b: Quat): Quat {
+export function quatMul(a: Quat, b: Quat): Quat {
   const [ax, ay, az, aw] = a;
   const [bx, by, bz, bw] = b;
   return [aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz];
@@ -68,6 +69,15 @@ export function quatFromEuler(r: Vec3): Quat {
     return q;
   };
   return quatMul(quatMul(ax(r.z, 2), ax(r.y, 1)), ax(r.x, 0));
+}
+
+/** A vector turned by a unit quaternion. */
+export function quatRotate(q: Quat, v: Vec3): Vec3 {
+  const [x, y, z, w] = q;
+  const tx = 2 * (y * v.z - z * v.y);
+  const ty = 2 * (z * v.x - x * v.z);
+  const tz = 2 * (x * v.y - y * v.x);
+  return { x: v.x + w * tx + y * tz - z * ty, y: v.y + w * ty + z * tx - x * tz, z: v.z + w * tz + x * ty - y * tx };
 }
 
 /** Same rotation (q and -q are the same rotation), within the display's 6 decimals. */
@@ -358,7 +368,6 @@ const FRAME_WAIT_MS = 150; // the console renormalizes rotations a frame later
 const IDENTITY: Quat = [0, 0, 0, 1];
 /** Grouping levels read above a fixture before giving up (a deeper chain is refused). */
 const MAX_GROUP_DEPTH = 16;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface Final {
   fid: number;

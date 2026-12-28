@@ -24,21 +24,24 @@
  *     delete is refused while the object is in use.
  *   - A preset's References property is text "<handle int>:<count>,..." of the objects that use it
  *     (docs/probes/sb-03-presets-macos-2.5.1.md). Whether groups, sequences, macros, MAtricks, timecodes and layouts
- *     carry the same property is not probed: when it cannot be read, a delete cannot rule out a use and is refused
- *     unless force: true.
+ *     carry the same property is not known for every class; a sequence's is not returned (onPC 2.5.1.1, 2026-12-25).
+ *     When it cannot be read, usagescan.ts searches the places that can name the object instead, and the delete is
+ *     refused (unless force: true) when it finds a use or could not read every place.
  *   - A pool keeps names unique for presets ("Orange#2", #102); copying without a new name may leave the copy with a
  *     "#2" name, which the read-back accepts and reports.
  */
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
-import { asRead, buildResult, commandStep, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
+import { asRead, buildResult, commandStep, stepFromError, validationFailure, type OperationResult, type StepResult, type Verification, refuse } from "../results.js";
 import { Validator, ValidationError, describe, objectName, quoteName } from "../validate.js";
 import { readObjects } from "./common.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
 import { findReferencesWhere, lockState } from "./playback.js";
+import { NOT_SEARCHED, buildUsageIndex, usesOf, type UsageIndex } from "./usagescan.js";
 import { ON_NAME_TAKEN, checkPoolName, nameOrSuffixed, type NamePool, type OnNameTaken, type PoolNameCache } from "./poolnames.js";
+import { errText } from "../util.js";
 
 export const POOL_ACTIONS = ["copy", "move", "delete", "rename"] as const;
 export type PoolAction = (typeof POOL_ACTIONS)[number];
@@ -209,7 +212,6 @@ async function readStep<T>(name: string, op: string, fn: () => Promise<T>): Prom
   }
 }
 
-const refuse = (name: string, error: string, detail?: unknown): StepResult => asRead({ name, status: "failed", error, ...(detail !== undefined ? { detail } : {}) });
 
 // ---------------------------------------------------------------------------
 // One item
@@ -228,7 +230,12 @@ export interface PoolObjectArgs {
   data_pool?: unknown;
 }
 
-export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs): Promise<OperationResult> {
+/** What several items of one call share: the usage search, per data pool. */
+export interface PoolObjectShared {
+  usage?: Map<string, UsageIndex>;
+}
+
+export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs, shared: PoolObjectShared = {}): Promise<OperationResult> {
   const v = new Validator();
   const action = v.check(() => {
     if (typeof raw.action !== "string" || !(POOL_ACTIONS as readonly string[]).includes(raw.action)) throw new ValidationError(`action must be one of ${POOL_ACTIONS.join(", ")} (got ${describe(raw.action)})`, "action");
@@ -260,7 +267,7 @@ export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs): Promis
   try {
     ctx = inDataPool(ctx0, raw);
   } catch (err) {
-    v.fail(err instanceof Error ? err.message : String(err));
+    v.fail(errText(err));
   }
   if (!v.ok || !action || !src) return validationFailure(opName, target, v.errors);
 
@@ -344,13 +351,31 @@ export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs): Promis
     if (action === "delete") {
       const uses: string[] = [];
       const unknowns: string[] = [];
+      let search: Record<string, unknown> | undefined;
       const ex = await findReferencesWhere(bridge, (a) => a === before.addr, t, { failClosed: true });
       const execs = ex.executors.map((e) => e.ref);
       if (!before.addr) unknowns.push(`${src.ref} has no readable address, so the executors that hold it cannot be found`);
       else if (!ex.complete) unknowns.push(`the executor scan was incomplete (${ex.error ?? "unknown reason"})`);
       if (execs.length) uses.push(`it is assigned to executor(s) ${execs.join(", ")}`);
-      if (before.references === null || before.references === undefined) unknowns.push(`the console's reference list (References) of ${src.ref} could not be read (${before.referencesError ?? "not returned"}), so a use by cues, recipes, MAtricks or other objects cannot be ruled out`);
-      else if (before.references > 0) uses.push(`the console lists ${before.references} object(s) that reference it (its References property)`);
+      const unreadable = before.references === null || before.references === undefined;
+      if (unreadable && force) unknowns.push(`the console's reference list (References) of ${src.ref} could not be read (${before.referencesError ?? "not returned"}), and with force nothing else was searched for a use`);
+      else if (unreadable) {
+        const recipeLines = src.kind === "group" || src.kind === "matricks";
+        const key = `${String(raw.data_pool ?? "")}|${recipeLines}`;
+        const known = shared.usage?.get(key);
+        const index = known ?? (await buildUsageIndex(bridge, t, { recipeLines }));
+        (shared.usage ??= new Map()).set(key, index);
+        const found = usesOf(index, { keyword: src.keyword, pool: src.pool, no: src.no, name: before.name, addr: before.addr });
+        const few = (xs: string[], n = 8) => `${xs.slice(0, n).join("; ")}${xs.length > n ? `; and ${xs.length - n} more` : ""}`;
+        if (found.uses.length) uses.push(`it is used by ${few(found.uses)}`);
+        if (found.possible.length) unknowns.push(`it may be meant by ${few(found.possible)}`);
+        if (found.variables.length) warnings.push(`${found.variables.length} command(s) name their object only by a variable, which could be any object and was not resolved: ${few(found.variables, 3)}`);
+        const gaps = [...index.incomplete, ...(src.kind === "preset" ? ["cue values and presets that reference it were not searched (gma3_preset_usage lists the cues)"] : [])];
+        if (gaps.length) unknowns.push(`the console's reference list (References) of ${src.ref} could not be read (${before.referencesError ?? "not returned"}), and the search for uses was incomplete: ${few(gaps, 4)}`);
+        else warnings.push(`the console has no reference list for ${src.ref}: executors, cue commands, macro lines, timecode shows, layouts, the agenda${recipeLines ? " and recipe lines" : ""} were searched instead; not searched: ${NOT_SEARCHED}`);
+        search = { searched: index.searched, uses: found.uses, ...(found.possible.length ? { possible: found.possible } : {}), ...(found.variables.length ? { variables: found.variables } : {}), complete: gaps.length === 0, notSearched: NOT_SEARCHED };
+      }
+      else if (before.references! > 0) uses.push(`the console lists ${before.references} object(s) that reference it (its References property)`);
       let running: boolean | null = null;
       if (src.kind === "sequence") {
         try {
@@ -362,7 +387,7 @@ export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs): Promis
         if (running) uses.push("it is running");
         else if (running === null) unknowns.push(`whether ${src.ref} is running could not be read`);
       }
-      usage = { executors: execs, references: before.references ?? null, ...(src.kind === "sequence" ? { running } : {}), executorScanComplete: ex.complete };
+      usage = { executors: execs, references: before.references ?? null, ...(search ? { search } : {}), ...(src.kind === "sequence" ? { running } : {}), executorScanComplete: ex.complete };
       const problems = [...uses, ...unknowns];
       if (problems.length && !force) {
         steps.push(refuse("check_usage", `${src.ref} ${uses.length ? "is in use" : "may be in use"}: ${problems.join("; ")}. Deleting it means ${kind.useNote}. Pass force: true to delete it anyway; nothing was sent`, usage));
@@ -387,6 +412,10 @@ export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs): Promis
     if (preview) {
       return done({ ...extra, preview: true, plan: commands.map((c) => bridge.sentCommand?.(c.command) ?? c.command) }, undefined, `Preview only; nothing was sent (${commands.length} command(s) planned).`);
     }
+    // From here on the show differs from what the usage search read: it is kept for the next item only when a read-back
+    // proves that exactly this object is gone.
+    const searched = shared.usage;
+    shared.usage = undefined;
     for (const c of commands) {
       const step = await commandStep(bridge, c.name, c.command, t);
       steps.push(step);
@@ -451,10 +480,15 @@ export async function poolObject(ctx0: ToolContext, raw: PoolObjectArgs): Promis
       steps.push(asRead({ name: "read_back", status: "succeeded", op: "objects" }));
     } catch (err) {
       steps.push(asRead(stepFromError("read_back", err, { op: "objects" })));
-      unavailable = err instanceof Error ? err.message : String(err);
+      unavailable = errText(err);
     }
     const checked = checks.join("; ");
     const verification: Verification = unavailable !== undefined ? { status: "unavailable", checked, detail: unavailable } : problems.length ? { status: "mismatched", checked, detail: problems.join("; ") } : { status: "matched", checked };
+    if (action === "delete" && verification.status === "matched" && searched) {
+      // What the deleted object used is free for the next item.
+      for (const index of searched.values()) index.entries = index.entries.filter((e) => e.owner !== src.ref);
+      shared.usage = searched;
+    }
     return done(extra, verification);
   };
   return preview ? body() : ctx.mutations.run(body);
@@ -468,7 +502,7 @@ const DESCRIPTION =
   'Copy, move, delete or rename a pool object: a group, sequence, macro, MAtricks, timecode, layout or preset ("Group 5", "Sequence 3", "Macro 12", "MAtricks 2", "Timecode 1", "Layout 4", "Preset 4.12"). Every action reads the object first and refuses (nothing sent) when it is missing or locked. ' +
   'copy: Copy <object> At <to> /NoConfirmation into the same pool; an occupied destination is refused unless on_taken is "overwrite" or "merge"; name labels the copy. ' +
   "move: Move <object> At <to>, only into a free number (the console would push an occupant and every object after it on). " +
-  "delete: Delete <object> /NoConfirmation, refused while it is in use: assigned to an executor (every page is scanned), referenced by other objects (the console's References list: cues, recipes, MAtricks, ...), or running (a sequence); a reference list that cannot be read also refuses; force: true deletes anyway and lists the uses as warnings. Deleting a used preset turns cue values that referenced it into plain values. " +
+  "delete: Delete <object> /NoConfirmation, refused while it is in use: assigned to an executor (every page is scanned), referenced by other objects (the console's References list: cues, recipes, MAtricks, ...), or running (a sequence). Where the console has no such list (a sequence, onPC 2.5.1), the cue commands, macro lines, timecode shows, layouts, recipe lines (groups, MAtricks) and the agenda are searched instead (once per call, some seconds on a large show); a use found, or a place that could not be read, refuses, and the result names what is never searched. force: true deletes anyway, without that search, and lists the known uses as warnings. Deleting a used preset turns cue values that referenced it into plain values. " +
   'rename: Label <object> "name". A new name another object of the pool has is refused (on_name_taken "allow_suffix" stores it anyway). ' +
   "Read back: the destination exists with the name and child count of the source (a move leaves the source free, a copy leaves it unchanged), a deleted slot is empty, a rename reads the new name. Commands that name the object by number or old name are not changed. preview: true reads and returns the commands without sending them. Ranges are refused: use the batch form. Tags, cues and fixtures have their own tools. " +
   BATCH_NOTE;
@@ -504,8 +538,9 @@ export const registerPoolObjectTools: RegisterTools = (server, ctx) => {
         ...batchOptionShape,
       },
     },
-    async (args) =>
-      operation(() =>
+    async (args) => {
+      const shared: PoolObjectShared = {};
+      return operation(() =>
         (args as Record<string, unknown>).objects !== undefined
           ? runBatchCall(args as Record<string, unknown>, {
               ctx,
@@ -516,10 +551,11 @@ export const registerPoolObjectTools: RegisterTools = (server, ctx) => {
               key: (it) => canonicalRef(it.object),
               keys: destinationKeys,
               check: batchCheck,
-              run: (it, c) => poolObject(c, it as PoolObjectArgs),
+              run: (it, c) => poolObject(c, it as PoolObjectArgs, shared),
             })
           : poolObject(ctx, args as PoolObjectArgs),
-      ),
+      );
+    },
   );
 };
 

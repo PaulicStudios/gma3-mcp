@@ -13,15 +13,15 @@
  */
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
-import { json, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, type RegisterTools, type ToolContext } from "./context.js";
 import { Validator, ValidationError, finiteNumber, oneOf } from "../validate.js";
 import { explainUniverses } from "./dmxoutput.js";
 import { fixtureRange, fixtureRef } from "./inspection.js";
+import { errText, sleep } from "../util.js";
 
 /** Time between a playback command and the state read-back: a console frame plus the bridge's turn. */
 export const FRAME_DELAY_MS = 100;
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export interface CueRef {
   no: number | null;
@@ -107,7 +107,7 @@ export async function readTargetState(bridge: Gma3Bridge, target: string, t?: nu
       return { target, ...playbackState(e.assigned), sequence: { name: e.assigned.name, addr: e.assigned.addr } };
     }
   } catch (err) {
-    return { target, notRead: `the state read failed: ${err instanceof Error ? err.message : String(err)}` };
+    return { target, notRead: `the state read failed: ${errText(err)}` };
   }
   return { target, notRead: 'the state is read for Sequence n, Sequence "name" and Executor n targets only' };
 }
@@ -286,7 +286,7 @@ export async function observeValues(
     await sleep(intervalMs);
     const r0 = Date.now();
     const s = await read().catch((err: unknown) => {
-      gapReasons.add(err instanceof Error ? err.message : String(err));
+      gapReasons.add(errText(err));
       return null;
     });
     maxReadMs = Math.max(maxReadMs, Date.now() - r0);
@@ -363,12 +363,6 @@ export const registerLiveStateTools: RegisterTools = (server, ctx) => {
         interval_ms: z.number().optional(),
       },
     },
-    async (args) => {
-      try {
-        return json(await observeValues(ctx, args));
-      } catch (err) {
-        return { content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => observeValues(ctx, args)),
   );
 };

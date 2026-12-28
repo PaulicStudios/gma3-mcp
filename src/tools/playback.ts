@@ -36,7 +36,7 @@
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { readObjects, type ObjectSummary } from "./common.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { MAX_BATCH_ITEMS, batchOptionShape, batchRefused, duplicates, runBatchCall } from "../batch.js";
 import { executorNumber, executorRef, pageNumber } from "./executors.js";
 import {
@@ -44,7 +44,6 @@ import {
   buildResult,
   compareFields,
   notRequested,
-  requestStep,
   runSteps,
   stepFromError,
   unavailable,
@@ -52,9 +51,12 @@ import {
   type OperationResult,
   type StepResult,
   type Verification,
+  setStep,
+  skippedSteps,
 } from "../results.js";
 import { ValidationError, Validator, objectNumber } from "../validate.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
+import { errText, yesNo } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Vocabulary
@@ -83,8 +85,8 @@ export const EXECUTOR_FUNCTIONS = {
   encoder_left: { property: "EncoderLeft", allowed: SEQUENCE_BUTTON_FUNCTIONS },
   encoder_right: { property: "EncoderRight", allowed: SEQUENCE_BUTTON_FUNCTIONS },
 } as const;
-type FunctionKey = keyof typeof EXECUTOR_FUNCTIONS;
-const FUNCTION_KEYS = Object.keys(EXECUTOR_FUNCTIONS) as FunctionKey[];
+export type FunctionKey = keyof typeof EXECUTOR_FUNCTIONS;
+export const FUNCTION_KEYS = Object.keys(EXECUTOR_FUNCTIONS) as FunctionKey[];
 
 type SettingDef =
   | { property: string; kind: "bool" }
@@ -185,12 +187,6 @@ export function lockState(value: unknown): boolean | null {
   const s = String(value).trim().toLowerCase();
   return !(s === "" || s === "no" || s === "off" || s === "false");
 }
-/** Yes/No display value as a boolean, or null when missing or not a Yes/No word. */
-const yesNo = (v: unknown): boolean | null => {
-  if (typeof v !== "string") return null;
-  const s = v.trim().toLowerCase();
-  return s === "yes" ? true : s === "no" ? false : null;
-};
 const isYes = (v: unknown) => yesNo(v) === true;
 const displayOf = (v: unknown): string => (v === null || v === undefined ? "" : String(v).trim());
 const isMissing = (v: unknown) => v === null || v === undefined;
@@ -280,6 +276,27 @@ export async function findReferencesWhere(bridge: Gma3Bridge, match: (addr: stri
   type Listing = { total?: number; items?: ObjectSummary[]; enumerationError?: unknown };
   const strict = opts.failClosed === true;
   const problems: string[] = [];
+  // Bridge 0.64.0: one request for all pages.
+  try {
+    let resume: number | undefined;
+    do {
+      out.requests++;
+      const r = (await bridge.request("executor.references", { ref: "DataPool.Pages", ...(resume === undefined ? {} : { resume }) }, timeoutMs)) as { refs?: Array<[number, number, string]>; problems?: string[]; pages?: number; next?: number };
+      if (!Array.isArray(r?.refs)) throw new Error("unknown op");
+      out.pagesScanned += r.pages ?? 0;
+      if (strict) problems.push(...(r.problems ?? []));
+      for (const [page, executor, addr] of r.refs) if (match(addr)) out.executors.push({ page, executor, ref: executorRef(page, executor), addr });
+      if (r.next !== undefined && resume !== undefined && r.next <= resume) throw new Error("the executor scan did not get on");
+      resume = r.next;
+    } while (resume !== undefined);
+    out.complete = problems.length === 0;
+    if (problems.length) out.error = [...problems.slice(0, 10), ...(problems.length > 10 ? [`and ${problems.length - 10} more`] : [])].join("; ");
+    return out;
+  } catch (err) {
+    const why = errText(err);
+    if (!/unknown op/i.test(why)) return { ...out, complete: false, error: why };
+    out.requests = 0;
+  }
   const enumFailed = (l: Listing | null | undefined) => l?.enumerationError !== undefined && l?.enumerationError !== null;
   try {
     out.requests++;
@@ -292,7 +309,7 @@ export async function findReferencesWhere(bridge: Gma3Bridge, match: (addr: stri
         continue;
       }
       out.requests++;
-      const execs = (await bridge.request("children", { ref: pg.addr, fields: ["No", "Object"], asText: false, limit: 10000 }, timeoutMs)) as Listing;
+      const execs = (await bridge.request("children", { ref: pg.addr, fields: ["No", "Object"], asText: false, limit: 10000, slim: true }, timeoutMs)) as Listing;
       out.pagesScanned++;
       const pageNo = leadingInt(pg.fields?.No) ?? pg.index;
       if (strict) {
@@ -332,7 +349,7 @@ export async function findReferencesWhere(bridge: Gma3Bridge, match: (addr: stri
       out.error = [...(out.error ? [out.error] : []), ...problems.slice(0, 10), ...(problems.length > 10 ? [`and ${problems.length - 10} more`] : [])].join("; ");
     }
   } catch (err) {
-    out.error = err instanceof Error ? err.message : String(err);
+    out.error = errText(err);
   }
   return out;
 }
@@ -358,25 +375,6 @@ interface Change {
   property: string;
   from: string;
   to: string;
-}
-
-/**
- * One `set` request. The bridge answers with the value read back in the edit role; because the console silently
- * keeps the old value for anything it does not accept, a reply that differs from `expect` fails the step.
- */
-function setStep(ctx: ToolContext, name: string, ref: string, property: string, value: string, expect: (v: unknown) => boolean): () => Promise<StepResult> {
-  return () =>
-    requestStep(ctx.bridge, name, "set", { ref, property, value }, (res) => {
-      const got = (res as { value?: unknown } | null)?.value;
-      if (isMissing(got)) {
-        // Sent, but the reply carries no read-back value: whether the console applied it is unknown.
-        return { name, status: "unknown", op: "set", detail: { ref, property, sent: value }, error: `${property} of ${ref} could not be read back after the write; whether the console applied ${JSON.stringify(value)} is unknown` };
-      }
-      if (!expect(got)) {
-        return { name, status: "failed", op: "set", detail: { ref, property, sent: value, readBack: got ?? null }, error: `the console did not apply ${property}=${JSON.stringify(value)} on ${ref}: it reads ${JSON.stringify(got ?? null)} (the console silently keeps the previous value when it does not accept one)` };
-      }
-      return { name, status: "succeeded", op: "set", detail: { ref, property, value: got } };
-    }, ctx.requestTimeoutMs);
 }
 
 const sameDisplay = (want: string) => (got: unknown) => displayOf(got).toLowerCase() === (want === "Empty" ? "" : want).toLowerCase();
@@ -422,10 +420,6 @@ async function executePlan(ctx: ToolContext, plan: MutationPlan): Promise<{ step
     if (s.status !== "succeeded") relockFailed.push(r.ref);
   }
   return { steps, relockFailed };
-}
-
-function skippedSteps(names: string[], why: string): StepResult[] {
-  return names.map((name) => ({ name, status: "skipped" as const, error: `not attempted: ${why}` }));
 }
 
 function plannedStepNames(plan: MutationPlan): string[] {
@@ -935,7 +929,7 @@ export async function configureSequence(ctx: ToolContext, raw: ConfigureSequence
 // Registration
 // ---------------------------------------------------------------------------
 
-const EXECUTOR_DESC = "Executor number on that page: 101-190 (keys), 201-290 (faders), 301-390 and 401-490 (knobs), plus the Xkeys 191-198 and 291-298.";
+export const EXECUTOR_DESC = "Executor number on that page: 101-190 (keys), 201-290 (faders), 301-390 and 401-490 (knobs), plus the Xkeys 191-198 and 291-298.";
 const COMMON =
   "Never sends Go, On, Off, Toggle, Flash or any other playback keyword and does not touch the selection, the programmer or fader levels; playback state is read before and after (playback.activeBefore/activeAfter) and configuration alone does not start playback. " +
   "A locked target is refused before anything is sent (the console silently ignores writes to it) unless unlock: true, which unlocks the owning object, applies the changes and locks it again (relocking is attempted even after a failed change). " +
@@ -953,7 +947,7 @@ export const registerPlaybackTools: RegisterTools = (server, ctx) => {
       title: "Inspect an executor and its sequence's playback settings",
       description:
         "Read-only. For Page <p>.<e>: the assigned object; the executor's key, MA-key, fader and encoder functions, Fix and Lock; the page lock; " +
-        "for a sequence executor also the allowed function choices, the sequence's playback settings (wrap_around, priority, restart_mode, release_first_cue, auto_start/stop, master_go_mode, protect flags, ...), its Lock, whether it has active playback, " +
+        "for a sequence executor also the sequence's playback settings (wrap_around, priority, restart_mode, release_first_cue, auto_start/stop, master_go_mode, protect flags, ...), its Lock, whether it has active playback, " +
         "which object owns each protection setting, and every executor in the current data pool that references the same sequence (sequence settings apply to all of them). " +
         "The sequence is read by the address the executor reports, so a sequence from another data pool is reported as such (dataPool: other, ref: null). A value that could not be read is null and listed in unreadable. Sends no command and changes nothing.",
       inputSchema: {
@@ -962,15 +956,24 @@ export const registerPlaybackTools: RegisterTools = (server, ctx) => {
         references: z.boolean().optional().describe("Scan every page for executors sharing the sequence (default true)."),
       },
     },
-    async (args) => {
-      try {
-        return json(await executorSettings(ctx, args as { page: number; executor: number; references?: boolean }));
-      } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => executorSettings(ctx, args as { page: number; executor: number; references?: boolean })),
   );
 
+  const settings = {
+    key_press: fnSchema("key_press"),
+    key_unpress: fnSchema("key_unpress"),
+    ma_key_press: fnSchema("ma_key_press"),
+    ma_key_unpress: fnSchema("ma_key_unpress"),
+    fader: fnSchema("fader"),
+    encoder: fnSchema("encoder"),
+    encoder_left: fnSchema("encoder_left"),
+    encoder_right: fnSchema("encoder_right"),
+    fix: z.boolean().optional().describe("Fix the executor on every page (Fix)."),
+    lock: z.boolean().optional().describe("Final state of the executor's own Lock; lock: false on a locked executor removes the lock (explicit unlock)."),
+    unlock: z.boolean().optional().describe("Allow unlocking a locked executor and/or page for this call; the locks are restored afterwards (default false: refuse)."),
+    preview: z.boolean().optional().describe("Only read and report the planned changes (default false)."),
+    verify: z.boolean().optional().describe("Read the changed properties back and compare (default true)."),
+  };
   server.registerTool(
     "gma3_configure_executor",
     {
@@ -981,24 +984,28 @@ export const registerPlaybackTools: RegisterTools = (server, ctx) => {
         "Executor settings belong to this executor only; sequence settings (Wrap Around, priority, ...) are configured with gma3_configure_sequence. lock: true/false sets the executor's own Lock. A page lock also blocks executor changes. " +
         COMMON,
       inputSchema: {
-        page: z.number().describe("Executor page number (1-9999); the page must exist."),
-        executor: z.number().describe(EXECUTOR_DESC),
-        key_press: fnSchema("key_press"),
-        key_unpress: fnSchema("key_unpress"),
-        ma_key_press: fnSchema("ma_key_press"),
-        ma_key_unpress: fnSchema("ma_key_unpress"),
-        fader: fnSchema("fader"),
-        encoder: fnSchema("encoder"),
-        encoder_left: fnSchema("encoder_left"),
-        encoder_right: fnSchema("encoder_right"),
-        fix: z.boolean().optional().describe("Fix the executor on every page (Fix)."),
-        lock: z.boolean().optional().describe("Final state of the executor's own Lock; lock: false on a locked executor removes the lock (explicit unlock)."),
-        unlock: z.boolean().optional().describe("Allow unlocking a locked executor and/or page for this call; the locks are restored afterwards (default false: refuse)."),
-        preview: z.boolean().optional().describe("Only read and report the planned changes (default false)."),
-        verify: z.boolean().optional().describe("Read the changed properties back and compare (default true)."),
+        page: z.number().optional().describe("Executor page number (1-9999); the page must exist. With executors: a default for every item."),
+        executor: z.number().optional().describe(`${EXECUTOR_DESC} Not with executors.`),
+        executors: z.array(z.object({ page: z.number().optional(), executor: z.number(), ...settings }).strict()).optional().describe("Batch form: several executors, each {page?, executor, and any of the settings below}; settings given for the whole call are defaults for every item."),
+        ...settings,
+        ...batchOptionShape,
       },
     },
-    async (args) => operation(() => configureExecutor(ctx, args as ConfigureExecutorArgs)),
+    async (args) =>
+      operation(() =>
+        (args as Record<string, unknown>).executors !== undefined
+          ? runBatchCall(args as Record<string, unknown>, {
+              ctx,
+              operation: "configure_executor",
+              listKey: "executors",
+              identityKeys: ["executor"],
+              label: (it) => `Page ${String(it.page)}.${String(it.executor)}`,
+              key: (it) => `Page ${String(it.page)}.${String(it.executor)}`,
+              check: (items) => duplicates(items.map((it) => `Page ${String(it.page)}.${String(it.executor)}`)).map((x) => `${x} is listed more than once in executors`),
+              run: (it, c) => configureExecutor(c, it as unknown as ConfigureExecutorArgs),
+            })
+          : configureExecutor(ctx, args as ConfigureExecutorArgs),
+      ),
   );
 
   const settingSchema: Record<string, z.ZodTypeAny> = {};

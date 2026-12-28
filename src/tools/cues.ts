@@ -61,6 +61,7 @@ import { cueRef, exists, readFields } from "./common.js";
 import { captureStoreExpectation, channelFilterWarning, readStorePreferences, combineVerifications, verifyStoredValues, type StoreExpectation, type StoredCheck } from "./storeverify.js";
 import { stateAfterFrame } from "./livestate.js";
 import { dataPoolOf, dataPoolShape, inDataPool } from "./datapool.js";
+import { errText } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Console vocabulary
@@ -80,6 +81,16 @@ export const TIMING_PROPS = {
   snap_delay: "SnapDelay",
 } as const;
 export type TimingKey = keyof typeof TIMING_PROPS;
+
+/** A cue part's Transition: the path of the values during a fade (user manual, Cue Timing). */
+export const TRANSITIONS = ["Linear", "Slow", "Slow+", "Fast", "Fast+", "SCurve", "Swing-", "Swing", "Swing+"] as const;
+export type Transition = (typeof TRANSITIONS)[number];
+export const transitionName = (field: string, value: unknown): Transition | undefined => {
+  if (value === undefined) return undefined;
+  const t = TRANSITIONS.find((x) => typeof value === "string" && x.toLowerCase() === value.trim().toLowerCase());
+  if (!t) throw new ValidationError(`${field} must be one of ${TRANSITIONS.join(", ")}`, field);
+  return t;
+};
 
 const STORED_VALUES_NOTE =
   "Stored fixture values are verified (verify: true, default): the programmer values the store should take are captured first, following the operator's ChannelFilter store preference " +
@@ -267,7 +278,7 @@ async function readBack(bridge: Gma3Bridge, reads: Array<{ ref: string; fields: 
     }
     return { actual };
   } catch (err) {
-    return { actual: null, error: err instanceof Error ? err.message : String(err) };
+    return { actual: null, error: errText(err) };
   }
 }
 
@@ -551,7 +562,7 @@ interface GotoArgs extends TargetArgs {
 }
 
 const GOTO_NOTE =
-  "Goto is a playback mutation. The sequence's current cue is read back a frame after the command; the crossfade runs asynchronously and its completion is not verified.";
+  "Goto is a playback mutation. The sequence's current cue is read back a frame after the command; the crossfade runs asynchronously and its completion is not verified. Goto also sends every value that tracks into the cue again, so an effect that runs since an earlier cue starts over; `Go+` to the cue (gma3_playback) sends only what the cue stores.";
 
 /** SU-16: compare the sequence's state a frame after Goto with the cue that was asked for. */
 export function gotoVerification(cue: string, state: Awaited<ReturnType<typeof stateAfterFrame>>): Verification {
@@ -614,11 +625,11 @@ async function gotoCue(ctx: ToolContext, args: GotoArgs): Promise<OperationResul
 // Delete
 // ---------------------------------------------------------------------------
 
-interface DeleteArgs extends TargetArgs {
+export interface DeleteArgs extends TargetArgs {
   verify?: boolean;
 }
 
-async function deleteCue(ctx: ToolContext, args: DeleteArgs): Promise<OperationResult> {
+export async function deleteCue(ctx: ToolContext, args: DeleteArgs): Promise<OperationResult> {
   const op = "delete_cue";
   const v = new Validator();
   const target = validateTarget(v, args);
@@ -645,7 +656,10 @@ async function deleteCue(ctx: ToolContext, args: DeleteArgs): Promise<OperationR
     return { steps: run.steps, verification };
   });
 
-  return buildResult({ operation: op, target: describeTarget(target), steps: result.steps, verification: result.verification });
+  // What was deleted, by name: it cannot be read any more.
+  const old = (result.steps.find((s) => s.name === "check_target")?.detail as { object?: { name?: unknown } } | undefined)?.object?.name;
+  const deleted = old && result.steps.some((s) => s.name === "delete" && s.status === "succeeded") ? { deleted: old } : {};
+  return buildResult({ operation: op, target: describeTarget(target), steps: result.steps, verification: result.verification, extra: deleted });
 }
 
 // ---------------------------------------------------------------------------
@@ -761,12 +775,21 @@ export const registerCueTools: RegisterTools = (server, ctx) => {
   server.registerTool(
     "gma3_delete_cue",
     {
-      title: "Delete one cue",
+      title: "Delete one cue or several",
       description:
         "Delete exactly one explicit cue with `Delete Sequence n Cue c /NoConfirmation`. Ranges (Thru, +) are rejected. Checks the cue exists first and refuses (nothing sent) when it does not. " +
+        `Batch form: cues (a list, with sequence) deletes up to 100; every one must exist, else nothing is sent; stops at the first failure; with timecode their events in that timecode show are removed first (any number per cue). ` +
         `Verifies by reading existence back: matched when gone, mismatched when it still exists, unavailable when unreadable. Does not change the selection or the programmer. Never retried. ${LOCK_CAVEAT}`,
-      inputSchema: { ...dataPoolShape, ...sequenceShape, ...cueShape, ...verifyShape },
+      inputSchema: {
+        ...dataPoolShape,
+        ...sequenceShape,
+        cue: cueShape.cue.optional(),
+        cues: z.array(z.union([z.number(), z.string()])).optional().describe("Several cues instead of cue."),
+        timecode: z.number().optional().describe("With cues: also remove their events from this timecode show."),
+        detail: z.boolean().optional(),
+        ...verifyShape,
+      },
     },
-    (args) => operation(() => deleteCue(inDataPool(ctx, args), args as DeleteArgs)),
+    (args) => operation(async () => (args.cues !== undefined || args.timecode !== undefined ? (await import("./cuework.js")).deleteCues(inDataPool(ctx, args), args.cues === undefined && args.cue !== undefined ? { ...args, cue: undefined, cues: [args.cue] } : args) : deleteCue(inDataPool(ctx, args), args as DeleteArgs))),
   );
 };

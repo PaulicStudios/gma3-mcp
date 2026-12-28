@@ -137,6 +137,23 @@ appears in `references` as `$name` with status `exists`, `created_earlier`, `mis
 
 See [Batch forms](README.md#batch-forms-su-12).
 
+## `gma3_group_switch`
+
+For a show played at several places: cues use shared groups (say 31-60), and one macro per place copies that place's
+groups into them. The macro holds a pair of lines per shared group, `Copy Group <source> At Group <shared> /Overwrite
+/NoConfirmation` and `Label Group <shared> "<name>"`.
+
+- `macros` alone reads the table: shared group, name, source group per macro.
+- `add: [{group, name?, from: [one source per macro, in the order of macros]}]` adds a pair or changes the existing one in
+  place; `remove: [groups]` deletes the pairs (the groups stay). Other lines (`Off Sequence`, `Cook`) keep their place. A switched-off
+  line of a pair in `add` is switched on (with a warning).
+- `apply: <macro>` also copies the changed groups now, from that macro's sources; no macro is run.
+- Every source group must exist, a locked macro is refused, `preview: true` returns the planned edits. The macros are read
+  back line by line, an applied group member by member.
+
+After an edit the answer's table holds only the groups in `add`, and `groupsPerMacro` counts the pairs. Run on a console (onPC
+2.5.1): read, add with `apply`, change and remove in three macros.
+
 ## `gma3_run_macro`
 
 `{macro, action: "go" | "off", observe_seconds? (3, max 60), interval_ms? (100)}`.

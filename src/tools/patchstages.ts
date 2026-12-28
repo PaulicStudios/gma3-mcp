@@ -22,6 +22,7 @@ import { asRead, stepFromError, unavailable, validationFailure, type OperationRe
 import { Validator, ValidationError, describe, finiteNumber, objectName } from "../validate.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { EXCLUSIVE_DESC, SESSION_DESC, VERIFY_DESC, requireExclusive, runSession } from "./patch.js";
+import { errText } from "../util.js";
 
 /** A stage as patch.stages reports it (bridge 0.48.0). */
 export interface StageRow {
@@ -173,7 +174,6 @@ export async function patchStages(ctx: ToolContext, raw: StagesArgs): Promise<Op
   const verify = raw.verify !== false;
   const target: Record<string, unknown> = { action: raw.action, ...(raw.stage !== undefined ? { stage: raw.stage } : {}), ...(raw.name !== undefined ? { name: raw.name } : {}), ...(raw.names !== undefined ? { names: raw.names } : {}) };
   if (!v.ok || action === undefined) return validationFailure(op, target, v.errors);
-  const t = ctx.requestTimeoutMs;
   let before: StageRow[] = [];
   let stage: StageRow | undefined;
   let edited: Record<string, unknown> | undefined;
@@ -334,7 +334,7 @@ export const registerPatchStagesTool: RegisterTools = (server, ctx) => {
           const res = await ctx.bridge.request("patch.stages", {}, ctx.requestTimeoutMs);
           return json(res);
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+          const message = errText(err);
           return { content: [{ type: "text" as const, text: /unknown op/.test(message) ? `${message}: the console runs an older bridge plugin without patch.stages (${NEEDS}); update the plugin` : message }], isError: true };
         }
       }

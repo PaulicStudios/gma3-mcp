@@ -36,9 +36,10 @@
  *     is case-sensitive is not established, so names compare case-insensitively (a refusal rather than a rename).
  */
 import { z } from "zod";
-import { BridgeError, type Gma3Bridge } from "../bridge.js";
+import { aheadTimeout, mapAhead } from "../ahead.js";
+import { type Gma3Bridge, isUnknownOp } from "../bridge.js";
 import { ON_NAME_TAKEN, nameHolder, nameOrSuffixed, readPoolNames as readNames, recordLeftName, type OnNameTaken, type PoolName, type PoolNameCache } from "./poolnames.js";
-import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
+import { readOnly, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { BATCH_NOTE, batchItems, batchOptionShape, batchRefused } from "../batch.js";
 import { storePresetsFromContent } from "./presetbatch.js";
 import { expandFixtures } from "./groups.js";
@@ -59,6 +60,8 @@ import {
 } from "../results.js";
 import { ValidationError, Validator, attributeName, describe, finiteNumber, objectName } from "../validate.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
+import { errText } from "../util.js";
+import { isNotFoundError } from "./common.js";
 
 // ---------------------------------------------------------------------------
 // Shapes the bridge returns
@@ -72,6 +75,22 @@ export interface ObjectRefInfo {
   no?: number;
   pool?: number;
   poolName?: string;
+}
+
+/**
+ * Why a plain Store would take more than the programmer's active values under these store preferences, or null. Playback
+ * output (StoreSource Output), inactive values (ChannelFilter All) or open dimmers (StoreLook) would be stored too
+ * (probe SB-03, docs/probes/sb-03-presets-macos-2.5.1.md).
+ */
+export function storeTakesMore(preferences: Record<string, unknown> | undefined): string | null {
+  const pref = (k: string) => String(preferences?.[k] ?? "").trim();
+  const src = pref("StoreSource");
+  if (src !== "Programmer") return `the store preference StoreSource is ${JSON.stringify(src)}, not Programmer: the store would take values from elsewhere. Ask the operator to set it to Programmer`;
+  const filter = pref("ChannelFilter");
+  if (!filter || /^all/i.test(filter)) return `the store preference ChannelFilter is ${JSON.stringify(filter)}: the store would take inactive programmer values too. Ask the operator to set it to Active`;
+  const look = pref("StoreLook").toLowerCase();
+  if (look !== "no" && look !== "off") return `the store preference StoreLook is ${JSON.stringify(pref("StoreLook"))}: the store would take every fixture with an open dimmer, and no store option turns Look off. Ask the operator to set Look off`;
+  return null;
 }
 
 export interface PresetRow {
@@ -269,6 +288,18 @@ export function analyzeContent(input: {
     for (const r of inScope) byAttr.set(String(r.attribute), [...(byAttr.get(String(r.attribute)) ?? []), r]);
     const divergent = [...byAttr].filter(([, rs]) => rs.some((r) => !sameValue(r, rs[0])));
     if (divergent.length) problems.push(`universal data keeps one value per attribute, but these differ between fixtures: ${divergent.map(([a]) => a).join(", ")}; use selective or global, or give every fixture the same value`);
+    // The console keeps the values of one fixture: what that one does not have is lost (seen on 2.5.1 with four types).
+    // A fixture that has every attribute can hold them all, such as the Universal fixture of a show that has one.
+    const held = new Map<number, Set<string>>();
+    for (const r of inScope) held.set(r.subfixtureIndex, (held.get(r.subfixtureIndex) ?? new Set()).add(String(r.attribute)));
+    const partial = [...byAttr].filter(([, rs]) => new Set(rs.map((r) => r.subfixtureIndex)).size < held.size).map(([a]) => a);
+    const how = input.force ? 'force "global"' : 'mode "global"';
+    if (byAttr.size && ![...held.values()].some((h) => h.size === byAttr.size)) {
+      problems.push(`universal data is held by one fixture (a cell counts as one), and none of these has all the attributes: the console would drop some of ${partial.join(", ")}; use ${how} (one value per fixture type), or add a fixture that has them all`);
+    } else if (partial.length) {
+      // Which one the console picks is not known.
+      warnings.push(`only some of the fixtures have ${partial.join(", ")}: if the console keeps the universal data on another one, those values are lost (the read-back shows it); ${how} keeps them`);
+    }
   }
   const stepRefs = (r: ProgrammerRow) => (r.stepCount ?? 1) > 1 ? (r.steps ?? []).map((st) => st.integratedPreset).filter((x): x is { name?: string; addrNative?: string } => !!x) : [];
   const refs = inScope.filter((r) => r.absPreset || r.relPreset || stepRefs(r).length);
@@ -314,6 +345,8 @@ export function verifyStored(input: {
   /** Fixture type per subfixture index, as preset.read computes it. */
   types: Record<string, string>;
   storedData?: string;
+  /** What the preset held before a merge. */
+  before?: PresetRow[];
 }): string[] {
   const out: string[] = [];
   const bySf = new Map<string, PresetRow>();
@@ -356,6 +389,10 @@ export function verifyStored(input: {
     };
     const extra = input.stored.filter((s) => !used.has(s) && !allowed(s));
     if (extra.length) out.push(`unexpected stored content: ${extra.slice(0, 6).map((s) => `${s.fixture} ${s.attribute}`).join(", ")}${extra.length > 6 ? ` and ${extra.length - 6} more` : ""}`);
+  }
+  if (input.merge && !input.forced && input.mode === "universal") {
+    const lost = new Set((input.before ?? []).filter((b) => b.mode === "universal" && !input.stored.some((s) => s.attribute === b.attribute && s.mode === "universal")).map((b) => b.attribute));
+    if (lost.size) out.push(`the preset held universal ${[...lost].join(", ")} before the merge and does not any more`);
   }
   if (input.forced) {
     const want = input.mode === "universal" ? "Universal" : "Global";
@@ -435,20 +472,18 @@ function compareRow(r: ProgrammerRow, s: PresetRow, embed: boolean): string[] {
 // ---------------------------------------------------------------------------
 
 const NEEDS_BRIDGE = "the console runs an older bridge plugin without the preset reads (bridge 0.22.0); update the plugin";
-const unknownOp = (err: unknown) => err instanceof BridgeError && /unknown op/.test(err.message);
-const notFound = (err: unknown) => err instanceof BridgeError && /no objects? found|no object at address/i.test(err.message);
 
 function readFailure(name: string, op: string, err: unknown): StepResult {
   const s = asRead(stepFromError(name, err, { op }));
-  if (unknownOp(err)) s.error = `${s.error}: ${NEEDS_BRIDGE}`;
+  if (isUnknownOp(err)) s.error = `${s.error}: ${NEEDS_BRIDGE}`;
   return s;
 }
 
-async function readPreset(bridge: Gma3Bridge, ref: string, t: number, typesFor?: number[]): Promise<PresetRead | null> {
+export async function readPreset(bridge: Gma3Bridge, ref: string, t: number, typesFor?: number[]): Promise<PresetRead | null> {
   try {
     return (await bridge.request("preset.read", { ref, ...(typesFor ? { typesFor } : {}) }, t)) as PresetRead;
   } catch (err) {
-    if (notFound(err)) return null;
+    if (isNotFoundError(err)) return null;
     throw err;
   }
 }
@@ -483,7 +518,7 @@ export async function inspectDependencies(bridge: Gma3Bridge, root: PresetRead, 
           else { out.complete = false; out.unreadable.push(`${depLabel(d)} (not found)`); }
         } catch (err) {
           out.complete = false;
-          out.unreadable.push(`${depLabel(d)} (${err instanceof Error ? err.message : String(err)})`);
+          out.unreadable.push(`${depLabel(d)} (${errText(err)})`);
         }
       }
     }
@@ -514,7 +549,7 @@ export function readPoolNames(bridge: Gma3Bridge, pool: number, t: number, cache
 const presetLabel = (p: PresetRead) => (p.pool?.no !== undefined && p.no !== undefined ? `Preset ${p.pool.no}.${p.no}` : p.addr ?? p.ref);
 const depLabel = (d: ObjectRefInfo) => (d.pool !== undefined && d.no !== undefined ? `Preset ${d.pool}.${d.no}${d.name ? ` "${d.name}"` : ""}` : d.addr ?? "?");
 
-function presentRows(rows: PresetRow[]) {
+export function presentRows(rows: PresetRow[]) {
   return rows.map((r) => ({
     fixture: r.fixture,
     attribute: r.attribute,
@@ -539,39 +574,93 @@ function presentRows(rows: PresetRow[]) {
 // gma3_preset (read-only)
 // ---------------------------------------------------------------------------
 
-export async function presetInfo(ctx: ToolContext, raw: { preset?: string; pool?: number }): Promise<unknown> {
+/** Presets per call of the list form: each is a read of its own, and its dependencies are read too. */
+export const MAX_PRESETS_READ = 100;
+
+interface PresetInfoArgs {
+  preset?: string;
+  presets?: string[];
+  pool?: number;
+  summary?: boolean;
+}
+
+/** A preset's content in short: how many rows, which attributes, fixtures and modes, without the rows themselves. */
+function summarizeRows(rows: PresetRow[]) {
+  const attributes: Record<string, number> = {};
+  const modes: Record<string, number> = {};
+  const fixtures = new Set<string>();
+  let phasers = 0;
+  for (const r of rows) {
+    attributes[r.attribute] = (attributes[r.attribute] ?? 0) + 1;
+    const mode = r.mode ?? "unknown";
+    modes[mode] = (modes[mode] ?? 0) + 1;
+    fixtures.add(r.fixture);
+    if ((r.steps?.length ?? 0) > 1) phasers++;
+  }
+  const list = [...fixtures];
+  return { attributes, modes, fixtureCount: list.length, fixtures: list.length > 40 ? [...list.slice(0, 40), `+${list.length - 40} more`] : list, ...(phasers ? { phaserRows: phasers } : {}) };
+}
+
+/** What gma3_preset reports of one preset; null when it does not exist. */
+async function readPresetInfo(ctx: ToolContext, id: { pool: number; number: number }, summary: boolean) {
   const t = ctx.requestTimeoutMs;
-  if ((raw.preset === undefined) === (raw.pool === undefined)) throw new ValidationError("give exactly one of preset (\"4.12\") or pool (4)");
+  const p = await readPreset(ctx.bridge, `Preset ${id.pool}.${id.number}`, t);
+  if (!p) return null;
+  const deps = await inspectDependencies(ctx.bridge, p, t);
+  return {
+    name: p.name,
+    pool: p.pool,
+    featureGroup: p.featureGroup || null,
+    presetMode: p.presetMode,
+    storedData: p.storedData || "",
+    locked: p.lock === null || p.lock === undefined ? null : String(p.lock).trim() !== "" && String(p.lock).trim().toLowerCase() !== "no",
+    hasMAtricks: p.hasMAtricks,
+    referencedBy: p.referencedBy ?? null,
+    count: p.count ?? p.rows.length,
+    ...(p.truncated ? { truncated: true } : {}),
+    ...(summary ? { content: summarizeRows(p.rows) } : { rows: presentRows(p.rows) }),
+    dependencies: p.dependencies.map((d) => ({ ...(d.valid ? { preset: depLabel(d) } : { preset: null }), valid: d.valid })),
+    ...(summary ? { dependenciesComplete: deps.complete, ...(deps.invalid.length ? { invalidDependencies: deps.invalid } : {}) } : { dependencyInspection: deps }),
+  };
+}
+
+export async function presetInfo(ctx: ToolContext, raw: PresetInfoArgs): Promise<unknown> {
+  const t = ctx.requestTimeoutMs;
+  if ([raw.preset, raw.presets, raw.pool].filter((x) => x !== undefined).length !== 1) throw new ValidationError("give exactly one of preset (\"4.12\"), presets ([\"4.12\", \"4.13\"]) or pool (4)");
   try {
     if (raw.pool !== undefined) {
       const pool = finiteNumber("pool", raw.pool, { integer: true, min: 1, max: 999 })!;
       const c = (await ctx.bridge.request("preset.context", { pool }, t)) as PresetContext;
       return { pool: c.pool, allPool: ALL_POOLS.includes(pool), storePreferences: c.preferencesReadable ? c.preferences : null, note: "storePreferences are the operator's defaults; gma3_store_preset overrides the ones that decide content with explicit options for each store and never changes them" };
     }
+    if (raw.presets !== undefined) {
+      if (!Array.isArray(raw.presets) || raw.presets.length === 0 || raw.presets.length > MAX_PRESETS_READ) throw new ValidationError(`presets must list 1-${MAX_PRESETS_READ} presets ("4.12")`, "presets");
+      // Every number is checked before the first read; the same preset is read once.
+      const ids = [...new Map(raw.presets.map((x, i) => presetId(`presets[${i}]`, x)).map((id) => [`${id.pool}.${id.number}`, id])).entries()];
+      const items = await mapAhead(ids, async ([preset, id]) => {
+        try {
+          const info = await readPresetInfo({ ...ctx, requestTimeoutMs: aheadTimeout(ctx.requestTimeoutMs) }, id, raw.summary !== false);
+          return info ? { preset, exists: true, ...info } : { preset, exists: false };
+        } catch (err) {
+          if (isUnknownOp(err)) throw err;
+          return { preset, exists: null, error: errText(err) };
+        }
+      });
+      const failed = items.filter((x) => x.exists === null).length;
+      const absent = items.filter((x) => x.exists === false).length;
+      return { count: items.length, ...(absent ? { missing: absent } : {}), ...(failed ? { unread: failed } : {}), presets: items, ...(raw.summary !== false ? { note: "content is a summary of what each preset stores; summary: false (or preset) lists the rows" } : {}) };
+    }
     const id = presetId("preset", raw.preset);
-    const p = await readPreset(ctx.bridge, `Preset ${id.pool}.${id.number}`, t);
-    if (!p) return { preset: raw.preset, exists: false };
-    const deps = await inspectDependencies(ctx.bridge, p, t);
+    const info = await readPresetInfo(ctx, id, raw.summary === true);
+    if (!info) return { preset: raw.preset, exists: false };
     return {
       preset: `${id.pool}.${id.number}`,
       exists: true,
-      name: p.name,
-      pool: p.pool,
-      featureGroup: p.featureGroup || null,
-      presetMode: p.presetMode,
-      storedData: p.storedData || "",
-      locked: p.lock === null || p.lock === undefined ? null : String(p.lock).trim() !== "" && String(p.lock).trim().toLowerCase() !== "no",
-      hasMAtricks: p.hasMAtricks,
-      referencedBy: p.referencedBy ?? null,
-      count: p.count ?? p.rows.length,
-      ...(p.truncated ? { truncated: true } : {}),
-      rows: presentRows(p.rows),
-      dependencies: p.dependencies.map((d) => ({ ...(d.valid ? { preset: depLabel(d) } : { preset: null }), valid: d.valid })),
-      dependencyInspection: deps,
-      note: "rows are what the preset stores (mode per row: selective, global on the lowest FID of a fixture type, universal on one holder), read with GetPresetData; values are percent. dependencyInspection follows embedded sources recursively and says when that was incomplete.",
+      ...info,
+      ...(raw.summary === true ? {} : { note: "rows are what the preset stores (mode per row: selective, global on the lowest FID of a fixture type, universal on one holder), read with GetPresetData; values are percent. dependencyInspection follows embedded sources recursively and says when that was incomplete." }),
     };
   } catch (err) {
-    if (unknownOp(err)) throw new Error(NEEDS_BRIDGE);
+    if (isUnknownOp(err)) throw new Error(NEEDS_BRIDGE);
     throw err;
   }
 }
@@ -736,7 +825,7 @@ export function prepareStorePreset(ctx: ToolContext, raw: StorePresetArgs, share
                 pool = await readPoolNames(bridge, id.pool, t, names);
               } catch (err) {
                 if (allowSuffix) {
-                  nameWarnings.push(`the names of preset pool ${id.pool} could not be read (${err instanceof Error ? err.message : String(err)}); with on_name_taken "allow_suffix" the store goes ahead`);
+                  nameWarnings.push(`the names of preset pool ${id.pool} could not be read (${errText(err)}); with on_name_taken "allow_suffix" the store goes ahead`);
                   return asRead({ name: "check_name", status: "succeeded", op: "children", detail: { namesRead: false } });
                 }
                 const s = asRead(stepFromError("check_name", err, { op: "children" }));
@@ -764,7 +853,7 @@ export function prepareStorePreset(ctx: ToolContext, raw: StorePresetArgs, share
               try {
                 fa = (await bridge.request("fixtureAttributes", { ref: `Fixture ${fid}`, limit: 500 }, t)) as FixtureAttributes;
               } catch (err) {
-                if (notFound(err)) { missing.push(fid); continue; }
+                if (isNotFoundError(err)) { missing.push(fid); continue; }
                 throw err;
               }
               const sfs: number[] = [];
@@ -906,7 +995,7 @@ export function prepareStorePreset(ctx: ToolContext, raw: StorePresetArgs, share
         const deps = await inspectDependencies(bridge, after, t);
         resulting = { name: after.name, presetMode: after.presetMode, storedData: after.storedData, count: after.count, rows: presentRows(after.rows), dependencies: after.dependencies.map((d) => ({ preset: d.valid ? depLabel(d) : null, valid: d.valid })), dependencyInspection: deps };
         steps.push(asRead({ name: "read_back", status: "succeeded", op: "preset.read", detail: { rows: after.rows.length, storedData: after.storedData } }));
-        checks.push(...verifyStored({ rows: plan.rows, stored: after.rows, mode: targetMode, forced: !!force, merge: !!cur && (existing === "merge" || !!force), embed, types: after.types ?? {}, storedData: after.storedData }));
+        checks.push(...verifyStored({ rows: plan.rows, stored: after.rows, mode: targetMode, forced: !!force, merge: !!cur && (existing === "merge" || !!force), embed, types: after.types ?? {}, storedData: after.storedData, before: cur?.rows }));
         if (!force && !cur && String(after.presetMode ?? "").toLowerCase() !== targetMode) checks.push(`the preset's mode reads ${JSON.stringify(after.presetMode)}, not ${targetMode}`);
         if (after.truncated) checks.push("the read-back was truncated");
         readName = after.name;
@@ -954,20 +1043,16 @@ export const registerPresetTools: RegisterTools = (server, ctx) => {
       title: "Read a preset's stored content and references, or a pool's storage defaults",
       description:
         "Read-only. preset: \"<pool>.<number>\" returns what the preset actually stores: per fixture and attribute the mode the value was stored in (selective; global, held by the lowest FID of a fixture type; universal, one holder), value (percent) or steps (each with absolute/relative, width, trans, accel, decel and the preset it integrates; absent layers are the console defaults width/trans 100, accel/decel 0), the phaser layers speedBpm, phase (degrees), measure (beats) and speedMaster (absent: 60 BPM, phase 0), fade/delay, and the source preset of an embedded value; plus PresetMode, StoredData, lock, how many objects reference it, " +
-        "and its dependencies (embedded sources) followed recursively with validity (a deleted source is an invalid dependency) and whether that inspection was complete. pool: <n> returns the pool's default mode and input filter and the operator's store preferences (the defaults a store would otherwise use). Needs bridge 0.22.0.",
+        "and its dependencies (embedded sources) followed recursively with validity (a deleted source is an invalid dependency) and whether that inspection was complete. pool: <n> returns the pool's default mode and input filter and the operator's store preferences (the defaults a store would otherwise use). presets: [...] reads several presets in one call, in short (summary); summary: true does it for one. Needs bridge 0.22.0.",
       inputSchema: {
         ...dataPoolShape,
         preset: z.string().optional().describe('Preset as "<pool>.<number>", e.g. "4.12".'),
+        presets: z.array(z.string()).optional().describe(`Instead of preset: up to ${MAX_PRESETS_READ} presets in one call, one entry each (summarised unless summary: false).`),
+        summary: z.boolean().optional().describe("Counts per attribute and mode and the fixtures instead of every value row (default: true with presets, false with preset)."),
         pool: z.number().optional().describe("Preset pool number (1-9 feature groups, 21-25 All pools)."),
       },
     },
-    async (args) => {
-      try {
-        return json(await presetInfo(inDataPool(ctx, args), args as { preset?: string; pool?: number }));
-      } catch (err) {
-        return { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
-      }
-    },
+    async (args) => readOnly(() => presetInfo(inDataPool(ctx, args), args as PresetInfoArgs)),
   );
 
   server.registerTool(
@@ -978,10 +1063,10 @@ export const registerPresetTools: RegisterTools = (server, ctx) => {
         "Store the current programmer content into Preset <pool>.<number>. Prepare the programmer first (gma3_select, gma3_set_attribute/color/position, At Preset ... for embedding); this tool only stores. " +
         "Explicit rules: mode selective | global | universal (never the pool default: a default store resolves a mode conflict silently and can keep one fixture's values), or force global | universal for a forced conversion of an existing preset (removes its selective, or selective and global, data; needs existing: \"merge\"). " +
         "existing: refuse (default) | merge | overwrite. fixtures: the scope; every active programmer value must belong to these fixtures (a fixture includes its cells) and each must have one; attributes (optional): exact attribute filter (an activation group, e.g. all ColorRGB_*, is activated as a whole); layers (default [absolute]; also relative, fade, delay, phaser) must cover every value's layers. " +
-        "Anything else in the programmer is refused, because the console stores every active value regardless of the selection. Also refused: universal mode with values that differ between fixtures, embed without a preset reference in the programmer, attributes a feature-group pool's input filter would drop (store into an All pool 21-25 or pass input_filter: false), a locked preset, and a name another preset of the same pool already has (the console keeps names unique within a pool and would store it as \"<name>#2\"; the pool's names are read once per pool and call, compared case-insensitively, the holder is named, and storing a preset again under its own name is no collision): on_name_taken: refuse (default) | allow_suffix (store anyway; a \"<name>#<n>\" read-back is expected, with a warning, not a mismatch). " +
+        "Anything else in the programmer is refused, because the console stores every active value regardless of the selection. Also refused: universal mode with values that differ between fixtures or with no fixture that has every attribute (the console would drop some; use global), embed without a preset reference in the programmer, attributes a feature-group pool's input filter would drop (store into an All pool 21-25 or pass input_filter: false), a locked preset, and a name another preset of the same pool already has (the console keeps names unique within a pool and would store it as \"<name>#2\"; the pool's names are read once per pool and call, compared case-insensitively, the holder is named, and storing a preset again under its own name is no collision): on_name_taken: refuse (default) | allow_suffix (store anyway; a \"<name>#<n>\" read-back is expected, with a warning, not a mismatch). " +
         "embed (default false) stores references to the presets active in the programmer; matricks (default false) the selection MAtricks; keep_activation (default false); input_filter overrides the operator default for this store only. The command always carries /Programmer /Active, the mode, /Merge or /Overwrite, /Embed, /MAtricks, /KeepActivation and /NoConfirmation, so the operator's store preferences decide nothing and are not changed (read before and after); Look cannot be overridden per store, so the tool refuses while the operator's StoreLook preference is on. " +
         "Requires exclusive: true (not for preview). verify (default true) reads the stored rows back and checks each programmer value by mode, value, layers and reference, unexpected content, the preset's mode, dependencies (recursively; incomplete inspection is reported) and that the store preferences are unchanged. Needs bridge 0.22.0. " +
-        "Batch form (presets): each preset from explicit content instead of the programmer: fixtures (ids or ranges: the target and the scope) with presets, intensity and/or values, or looks. They are built one by one in the console's Preview environment (its own programmer; the operator's Normal programmer and the output are not touched, checked before and after): from an empty Preview programmer, each look is checked right after its commands, then this tool's store, checks and read-back run there. A preset that fails does not stop the others; a name refused as taken fails only its preset, and a name an earlier preset of the call was stored under counts as taken. " +
+        "Batch form (presets): each preset from explicit content instead of the programmer: fixtures (ids or ranges: the target and the scope) with presets, intensity and/or values, or looks, or a table with one row of values per fixture. They are built one by one in the console's Preview environment (its own programmer; the operator's Normal programmer and the output are not touched, checked before and after): from an empty Preview programmer, each look is checked right after its commands, then this tool's store, checks and read-back run there. A preset that fails does not stop the others; a name refused as taken fails only its preset, and a name an earlier preset of the call was stored under counts as taken. " +
         BATCH_NOTE,
       inputSchema: {
         ...dataPoolShape,
@@ -1013,7 +1098,8 @@ export const registerPresetTools: RegisterTools = (server, ctx) => {
               presets: z.array(z.object({ pool: z.number(), preset: z.union([z.number(), z.string()]) })).optional().describe("Presets applied first (At Preset); stored as values unless embed: true."),
               intensity: z.number().optional().describe("Intensity 0..100 percent."),
               values: z.array(z.object({ attribute: z.string(), value: z.number(), unit: z.enum(ATTRIBUTE_UNIT_NAMES as [AttributeUnit, ...AttributeUnit[]]).optional() })).optional(),
-              looks: z.array(z.object({ fixtures: z.array(z.union([z.string(), z.number()])).optional(), presets: z.array(z.object({ pool: z.number(), preset: z.union([z.number(), z.string()]) })).optional(), intensity: z.number().optional(), values: z.array(z.object({ attribute: z.string(), value: z.number(), unit: z.enum(ATTRIBUTE_UNIT_NAMES as [AttributeUnit, ...AttributeUnit[]]).optional() })).optional() })).optional().describe("Several looks (each its own fixtures), instead of fixtures/presets/intensity/values."),
+              looks: z.array(z.object({ fixtures: z.array(z.union([z.string(), z.number()])).optional(), presets: z.array(z.object({ pool: z.number(), preset: z.union([z.number(), z.string()]) })).optional(), intensity: z.number().optional(), values: z.array(z.object({ attribute: z.string(), value: z.number(), unit: z.enum(ATTRIBUTE_UNIT_NAMES as [AttributeUnit, ...AttributeUnit[]]).optional() })).optional() })).optional().describe("Several looks (each its own fixtures), instead of fixtures/presets/intensity/values; up to 64."),
+              table: z.object({ attributes: z.array(z.string()), unit: z.enum(ATTRIBUTE_UNIT_NAMES as [AttributeUnit, ...AttributeUnit[]]).optional(), rows: z.array(z.array(z.union([z.number(), z.string(), z.null()]))) }).passthrough().optional().describe('Values that differ per fixture, instead of looks: {attributes: ["Pan", "Tilt"], unit: "percent_fine", rows: [[101, 47.2, 79.1], ["102 Thru 104", 50, null]]} (what gma3_aim returns).'),
               attributes: z.array(z.string()).optional(),
               layers: z.array(z.enum(LAYERS)).optional(),
               embed: z.boolean().optional(),
@@ -1030,7 +1116,7 @@ export const registerPresetTools: RegisterTools = (server, ctx) => {
         const a = args as Record<string, unknown>;
         const scoped = inDataPool(ctx, a);
         if (a.presets === undefined) return storePreset(scoped, a as unknown as StorePresetArgs);
-        const split = batchItems(a, "presets", ["preset", "name", "looks"]);
+        const split = batchItems(a, "presets", ["preset", "name", "looks", "table"]);
         if ("errors" in split) return batchRefused("store_preset", "presets", split.errors);
         return storePresetsFromContent(scoped, split.items, { detail: a.detail === true, verify: a.verify !== false, stopOnFailure: a.stop_on_failure === true });
       }),

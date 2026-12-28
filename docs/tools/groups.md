@@ -62,6 +62,8 @@ selection in the order it was selected, with the cells `SelectionNext` reports; 
 these are the **transformed** cells (with `XWings 2`, X runs 0 1 2 3 3 2 1 0). Entries the bridge could not read are
 listed as `unreadable`, never dropped.
 
+`groups: [31, 32]` returns only the name, count and members (`101 Thru 106 + 301`) of each, without cells.
+
 ## `gma3_store_group`
 
 Parameters: `group` (1–9999), `name?`, `on_name_taken?` (`refuse`, the default, or `allow_suffix`), exactly one of

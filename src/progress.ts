@@ -51,11 +51,6 @@ export function withProgress<T>(extra: unknown, fn: () => T): T {
   return scope.run({ token, send: e.sendNotification.bind(e), units: 0, beats: 0, last: -1, lastSentAt: Number.NEGATIVE_INFINITY }, fn);
 }
 
-/** Does the running tool call report progress? */
-export function progressActive(): boolean {
-  return scope.getStore() !== undefined;
-}
-
 function send(s: Scope, value: number, message: string | undefined, force: boolean, minMs: number): void {
   const now = Date.now();
   if (value <= s.last) return;

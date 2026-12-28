@@ -19,6 +19,7 @@ import { BridgeError } from "../bridge.js";
 import { json, type RegisterTools } from "./context.js";
 import { UNITS } from "./positions.js";
 import { cellOrderView, type OrderCell } from "./cellorder.js";
+import { errText } from "../util.js";
 
 type Unit = keyof typeof UNITS;
 const UNIT_NAMES = Object.keys(UNITS) as Unit[];
@@ -219,7 +220,7 @@ export const registerTypeStructureTools: RegisterTools = (server, ctx) => {
         )) as TypeStructure;
         return json(structureView(res, { unit: args.unit ?? "m", channels, geometry: !geometry ? "none" : withMode ? "mode" : "all" }));
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errText(err);
         const old = err instanceof BridgeError && /unknown op/.test(message);
         return { content: [{ type: "text" as const, text: old ? "the console runs an older bridge plugin without patch.typeStructure (needs bridge 0.28.0); update the plugin" : message }], isError: true };
       }

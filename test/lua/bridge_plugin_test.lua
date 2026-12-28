@@ -1175,6 +1175,8 @@ do
     check("GUARDED_OPS matches the mutation class exactly", #missingGuard == 0 and #extraGuard == 0,
       "missing=" .. table.concat(missingGuard, ",") .. " extra=" .. table.concat(extraGuard, ","))
     check("every mutation op is refused [busy] while an interaction is open", #unrefused == 0, table.concat(unrefused, ", "))
+    local rBatch = request("batch", { steps = { { op = "cmd", args = { command = "Fixture 1" } }, { op = "objects", args = { ref = "Fixture 1" } } } }, nil, B)
+    check("batch: a mutating step is refused [busy] like the op alone, and nothing after it runs", rBatch.ok and #rBatch.result.replies == 1 and rBatch.result.replies[1].ok == false and rBatch.result.replies[1].code == "busy" and rBatch.result.replies[1].error:find("^%[busy%]") ~= nil, J(rBatch))
     local rClose = request("undo.close", {}, nil, B)
     check("undo.close (cleanup) is never refused [busy]", rClose.ok == true and rClose.result.closed == false, J(rClose))
     local rUpload = request("patch.libraryAdd", {}, nil, B)
@@ -1412,6 +1414,39 @@ do
   state.running = false
 end
 
+-- batch (0.63.0)
+do
+  start("")
+  local savedCmd, savedObjects, savedChildren, savedSet = Cmd, state._ops.objects, state._ops.children, state._ops.set
+  local ran = {}
+  Cmd = function(c) ran[#ran + 1] = c; return c:find("Bad") and "Illegal object" or "OK" end
+  state._ops.objects = function(a) ran[#ran + 1] = "read " .. a.ref; if a.ref == "Gone" then error("no objects found for 'Gone'", 0) end return { items = { { fields = { Values = { class = "Preset", addr = "1.2", deep = { x = 1 } } } } } } end
+  state._ops.set = function(a) ran[#ran + 1] = "set " .. a.value; return { value = a.property == "Same" and "2.00" or "None" } end
+  local cmd = function(c) return { op = "cmd", args = { command = c } } end
+  r = request("batch", { steps = { cmd("One"), { op = "objects", args = { ref = "Preset 1.2" } }, { op = "set", args = { ref = "x", property = "Same", value = "2" }, expect = "2" }, cmd("Two") } })
+  local rep = r.ok and r.result.replies or {}
+  check("batch: every step in order with its own answer, not cut by the depth of the list", #rep == 4 and table.concat(ran, ";") == "One;read Preset 1.2;set 2;Two" and rep[1].ok and rep[1].result.feedback == "OK" and rep[2].result.items[1].fields.Values.deep.x == 1, J(r))
+  ran = {}
+  r = request("batch", { steps = { cmd("One"), cmd("Bad"), cmd("Three") } })
+  check("batch: a refused command ends it", #r.result.replies == 2 and r.result.replies[2].result.feedback == "Illegal object" and #ran == 2, J(r))
+  r = request("batch", { steps = { { op = "set", args = { ref = "x", property = "Other", value = "3" }, expect = "3" }, cmd("Two") } })
+  check("batch: a set that does not read back as expected ends it", #r.result.replies == 1 and r.result.replies[1].ok and r.result.replies[1].result.value == "None", J(r))
+  r = request("batch", { steps = { { op = "objects", args = { ref = "Gone" } }, cmd("Two") } })
+  check("batch: an error ends it with its text", #r.result.replies == 1 and r.result.replies[1].ok == false and r.result.replies[1].error:find("no objects found") ~= nil, J(r))
+  r = request("batch", { steps = { { op = "objects", args = { ref = "Gone" } }, cmd("Two") }, stopOnError = false })
+  check("batch: independent steps go on", #r.result.replies == 2 and r.result.replies[2].ok, J(r))
+  ran = {}
+  r = request("batch", { steps = { cmd("One"), { op = "lua", args = { code = "x" } } } })
+  check("batch: only cmd, set, objects and children; nothing runs otherwise", r.ok == false and r.code == "bad-args" and #ran == 0, J(r))
+  local sock = require("socket")
+  local real, t = sock.gettime, 0
+  sock.gettime = function() t = t + 1; return t end
+  r = request("batch", { steps = { cmd("One"), cmd("Two"), cmd("Three") }, budgetMs = 1 })
+  sock.gettime = real
+  check("batch: a used up budget ends it after a whole step", #r.result.replies == 1 and r.result.replies[1].ok, J(r))
+  Cmd, state._ops.objects, state._ops.children, state._ops.set = savedCmd, savedObjects, savedChildren, savedSet
+end
+
 -------------------------------------------------------------------------------
 -- KB-05: interactions, admission across connections, sequences, text and structured errors
 -------------------------------------------------------------------------------
@@ -1600,7 +1635,7 @@ do
   r = request("feedback.read", {}, nil, C)
   check("feedback.read without items is refused with a code", r.ok == false and r.code == "no-items", r.error)
   r = request("feedback.read", { readers = { "commandText", "lastCommand", "blind", "solo", "page", "freeze", "selectedSequence", "previewBar", "sequenceActive" }, displays = { 1, 2, 9 }, executors = { 201, 202 }, sequences = { 5, 6 } }, nil, C)
-  check("feedback.read answers with Lua disabled", r.ok and r.result.atomic == false and r.result.epoch == 1 and r.result.bridgeVersion == "0.59.0" and r.result.module.version == feedbackModule.VERSION and r.result.identity.showFile == "mcp-test-disposable", J(r))
+  check("feedback.read answers with Lua disabled", r.ok and r.result.atomic == false and r.result.epoch == 1 and r.result.bridgeVersion == "0.65.0" and r.result.module.version == feedbackModule.VERSION and r.result.identity.showFile == "mcp-test-disposable", J(r))
   local by = {}
   if r.ok then for _, it in ipairs(r.result.items) do by[it.key] = it end end
   check("feedback.read: command text and last command are raw observations", by.commandText and by.commandText.value == "Store " and by.lastCommand.value == "Go+ Sequence 5 : OK" and by.lastCommand.note:find("not confirmation"), J(by.lastCommand))
@@ -1713,7 +1748,7 @@ do
   end
   local C = { id = 71 }
   r = request("feedback.context", { executors = { 201, 202 } }, nil, C)
-  check("feedback.context answers with Lua and input disabled", r.ok and r.result.bridgeVersion == "0.59.0" and r.result.module.version == feedbackModule.VERSION and r.result.atomic == false and r.result.generation == 1 and r.result.generationChanged == false and r.result.identity.showFile == "mcp-test-disposable" and r.result.identity.dataPool.name == "Default", J(r))
+  check("feedback.context answers with Lua and input disabled", r.ok and r.result.bridgeVersion == "0.65.0" and r.result.module.version == feedbackModule.VERSION and r.result.atomic == false and r.result.generation == 1 and r.result.generationChanged == false and r.result.identity.showFile == "mcp-test-disposable" and r.result.identity.dataPool.name == "Default", J(r))
   check("feedback.context: authoritative display, bank/page, slots with availability and value", r.ok and r.result.authoritativeDisplay.rule == "configured" and r.result.encoder.value.bank.name == "Color" and r.result.encoder.value.page.name == "RGB" and r.result.slots.value.slots[1].name == "ColorRGB_R" and r.result.slots.value.slots[1].availability == "available" and r.result.slots.value.slots[1].absolute == 50 and r.result.slots.value.slots[1].unit == "None" and r.result.slots.value.slots[2].valueState == "empty" and r.result.executorPage.no == 1, J(r.result.slots))
   check("feedback.context: executor targets with functions, level and playback-target status", r.ok and #r.result.executors == 2 and r.result.executors[1].value.functions.keyPress == "Temp" and r.result.executors[1].value.level.value == 100 and r.result.executors[1].value.playbackTarget == true and r.result.executors[2].value.empty == true and r.result.executors[2].value.reserved == nil, J(r.result.executors))
   check("feedback.context: nested fields survive the serialiser depth bound", r.ok and type(r.result.slots.value.slots[1].feature) == "string" and type(r.result.executors[1].value.assigned.name) == "string")
@@ -2132,6 +2167,42 @@ do
     co = coroutine.create(function() state._serviceClients() end); assert(coroutine.resume(co))
     check("...and runs on the next frame", #sent == 1 and sent[1]:find('"id":"e1"') ~= nil, json.encode(sent))
     for i = #state.clients, 1, -1 do if state.clients[i] == cl then table.remove(state.clients, i) end end
+    -- 0.64.0: a read is followed by the next read in the same frame; anything that is not a read ends the frame.
+    do
+      local socketLib, queue, out3, waits = require("socket"), {}, {}, {}
+      local held2 = state.clients
+      local cl3 = { sock = { receive = function() local l = queue.now; queue.now = nil; if l then return l end return nil, "timeout", "" end, send = function(_, d) out3[#out3 + 1] = d; return #d end }, buf = "", id = 997 }
+      state.clients = { cl3 }
+      socketLib.select = function(socks, _, timeout)
+        waits[#waits + 1] = timeout
+        queue.now = table.remove(queue, 1)
+        return queue.now and { socks[1] } or {}, nil, not queue.now and "timeout" or nil
+      end
+      local function round(...)
+        queue, out3, waits = { ... }, {}, {}
+        for k2, q in ipairs(queue) do queue[k2] = json.encode(q) end
+        queue.now = table.remove(queue, 1)
+        local c2 = coroutine.create(function() state._serviceClients() end)
+        assert(coroutine.resume(c2))
+        return #out3
+      end
+      local P1 = { id = "1", op = "ping", args = {} }
+      local W1 = { id = "2", op = "set", args = { ref = "Nothing 1", property = "Name", value = "x" } }
+      check("three reads in a row are answered in one frame", round(P1, P1, P1) == 3 and #waits == 3 and waits[1] <= 0.003, json.encode({ #out3, waits }))
+      check("a write ends the frame: the read after it waits", round(P1, W1, P1) == 2 and #queue == 1, json.encode({ #out3, #queue }))
+      check("a frame that starts with a write does not linger", round(W1, P1) == 1 and #waits == 0, json.encode({ #out3, waits }))
+      check("an idle frame does not wait", (function() queue, out3, waits = {}, {}, {}; state._serviceClients(); return #waits end)() == 0)
+      check("a batch of reads is a read, one with a command is not", state._onlyReads(json.encode({ op = "batch", args = { steps = { { op = "objects" }, { op = "children" } } } })) and not state._onlyReads(json.encode({ op = "batch", args = { steps = { { op = "objects" }, { op = "cmd" } } } })) and not state._onlyReads("nonsense"))
+      local realNow, at2 = socketLib.gettime, 100
+      socketLib.gettime = function() at2 = at2 + 0.005; return at2 end
+      local many = {}
+      for k2 = 1, 20 do many[k2] = P1 end
+      local n3 = round(table.unpack(many))
+      socketLib.gettime = realNow
+      check("lingering is bounded per frame", n3 >= 1 and n3 < 6, n3)
+      socketLib.select = nil
+      state.clients = held2
+    end
     -- serviceModules() raises the flag when the hardkeys service itself pressed a key.
     local realService = hk.instance.service
     hk.instance.service = function(self, t) self._pressCount = (self._pressCount or 0) + 1; return realService(self, t) end
@@ -2398,6 +2469,37 @@ do
   r = request("set", { ref = "Exec 1.180 Thru 1.181", property = "Width", value = "2" })
   check("set: an Executor range is refused before anything is read or written", r.ok == false and r.error:find("[unsafe-range]", 1, true) ~= nil and #calls == 0, J({ r, calls }))
 
+  ObjectList = savedObjectList
+end
+
+-------------------------------------------------------------------------------
+-- Ranges of recipe lines are refused (bridge 0.60.0): "... Part 0.1 Thru 0.9" froze onPC 2.5.1.1 on 2026-12-25.
+-------------------------------------------------------------------------------
+do
+  local calls = {}
+  local savedObjectList = ObjectList
+  ObjectList = function(ref) calls[#calls + 1] = ref; return { { name = "Line", GetClass = function() return "StandardRecipe" end } } end
+  for _, ref in ipairs({
+    "Sequence 22 Cue 9 + 156 + 281.1 + 282.001 Part 0.1 Thru 0.9", "Sequence 22 Cue 9 Part 0.1 Thru 0.9",
+    "Sequence 22 Cue 9 Part 0.1 Thru", "Sequence 22 Cue 9 Part 0.1 Thru 9", "Sequence 22 Cue 9 part 0.1T0.9",
+    "Sequence 22 Cue 9 Part 0.1 + 0.2", "Sequence 22 Cue 9 Par 0.1 - 0.2",
+    "Sequence 22 Cue 9 Part 0.1 + Sequence 22 Cue 10 Part 0.1",
+  }) do
+    for _, op in ipairs({ "objects", "children", "object" }) do
+      calls = {}
+      r = request(op, { ref = ref })
+      check(op .. ": refuses the recipe-line range '" .. ref .. "' without calling ObjectList", r.ok == false and r.error:find("[unsafe-range]", 1, true) ~= nil and #calls == 0, J({ r, calls }))
+    end
+  end
+  for _, ref in ipairs({
+    "Sequence 22 Cue Thru Part 0.Thru", "Sequence 22 Cue 2 + 21 + 91 Part 0.Thru", "Sequence 22 Cue 9 Part 0.3",
+    "Sequence 22 Cue 281.1 Thru 282.001 Part 0", "Sequence 22 Cue 9 Part 0 Thru 2", "Sequence 22 Cue 1.5 Thru 3.5",
+    "Sequence 22 Cue 9 Part 1 + Cue 3.5", 'Sequence "Part 0.1 Thru 0.9"', "Fixture 501.1 Thru 501.3",
+  }) do
+    calls = {}
+    r = request("objects", { ref = ref })
+    check("objects: '" .. ref .. "' goes to ObjectList unchanged", r.ok and #calls == 1 and calls[1] == ref, J({ r, calls }))
+  end
   ObjectList = savedObjectList
 end
 

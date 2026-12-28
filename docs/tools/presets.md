@@ -32,7 +32,11 @@ The tool only stores. Prepare the programmer first with the fixture tools (`gma3
   - *universal*: one row per attribute, valid for every fixture that has it (held by one fixture or the Universal
     fixture). Values that differ between fixtures cannot survive, so the tool refuses them. Multi-step (phaser) values
     are refused in universal mode too, also for a forced conversion: their equivalence (every step and step parameter)
-    cannot be compared yet, and a wrong guess would discard a fixture's phaser.
+    cannot be compared yet, and a wrong guess would discard a fixture's phaser. Attributes the holder does not have
+    are lost as well: four lamp types stored together kept only what the holder had, without the `Color1` of the others
+    (onPC 2.5.1, feedback "OK"). So one of the fixtures must have every attribute, or the tool refuses, and it
+    warns when only some have them; `global` keeps them all. A cell counts as a fixture of its own (universal data with
+    cells was not tried on a console). New shows have had no Universal fixture since grandMA3 2.4.
 - **Feature-group pools filter silently.** With the input filter on (store preference `PresetInputFilter`, or
   `/InputFilter`), pools 1–20 keep only their feature group: Dimmer stored into the Color pool is dropped, the value
   stays active in the programmer, the feedback is "OK". The All pools 21–25 have no filter. The tool predicts the drop
@@ -97,7 +101,7 @@ Requests, in order:
    - an attribute outside `attributes`, or a requested attribute without a value;
    - a layer outside `layers`;
    - universal mode (or a forced universal conversion) with values that differ between fixtures (value, relative,
-     fade, delay, step count, references) or with any multi-step value;
+     fade, delay, step count, references), with any multi-step value, or where no fixture has all of the attributes;
    - `embed` without a preset reference in the programmer;
    - an attribute the pool's input filter would drop.
 
@@ -153,6 +157,11 @@ On bridge 0.30.0 the programmer scan of all fixtures misses subfixture index 0 (
 show has no Universal fixture), so a scope that includes it is refused with "has no programmer value". The bridge fix
 is a separate change.
 
+Values that differ from fixture to fixture (positions) go in `table` instead of `looks`: `{attributes: ["Pan", "Tilt"], unit:
+"percent_fine", rows: [[101, 47.2, 79.1], ["102 Thru 104", 50, null]]}`. Rows with the same values become one look, `null`
+leaves the attribute out, a fixture may appear once. A preset takes up to 64 looks (a cue 16): more
+different rows go in parts, the later ones with `existing: "merge"`.
+
 ## `gma3_preset`
 
 - `{ preset: "4.12" }`:
@@ -166,8 +175,51 @@ is a separate change.
   - **Dependencies:** the direct dependencies with validity, and `dependencyInspection`. The inspection follows embedded
     sources recursively (four levels) by address. `complete: false` says why (a source not found, dependencies not
     readable, beyond depth), and `invalid` lists deleted sources.
+- `{ presets: ["4.12", "21.3", ...] }` (up to 100): each preset in short; a missing one has `exists: false`, one that
+  could not be read `exists: null` and its `error`.
+- `summary` (default true for a list, false for one preset): instead of the rows, `content` with the number of values
+  per attribute and per mode and the fixtures. The dependencies are the direct ones only.
 - `{ pool: 4 }`: the pool's name, default preset mode and input filter, whether it is an All pool, and the operator's
   store preferences.
+
+## `gma3_stored_values`
+
+Which fixture stores which value, for up to 60 presets (`presets: ["4.1", "4.2"]`) or cues of one sequence (`sequence` with
+`cues`, or `from` / `to`) in one call; read-only (`preset.read`, and `cueContents` for cues). `fixtures` ("101 Thru 110 +
+201", no groups) and `attributes` narrow it, `max_rows` (default 400) bounds it.
+
+`values` has one entry per preset or cue part with data, and in it one row per set of fixtures that store exactly the same:
+`{"fixtures": "101-110", "Dimmer": 50, "ColorRGB_R": "100 = Preset 4.1 \"Red\""}`. A plain number is the value in
+percent; `value = Preset` comes from a preset, `50 = Preset 2.1 "Left", relative 0 = Preset 21.3 "Circle"` has a relative layer too; anything else (phaser steps, a relative value alone, fades, delays) is an object with
+the fields that are there. A global or universal value is a row of its own with `mode` (and `fixtureType`): one fixture holds it, but it applies to the
+whole type or to every fixture, so the `fixtures` filter never removes it. `fromRecipes` / `notFromRecipes` count the values.
+
+Only what a cue itself stores is listed; values that track in from earlier cues are not. `complete: false` with `problems`
+when something was not read or left out, `attributesNotFound` for attributes no row has, `next` to go on with a long range.
+
+## `gma3_clone_fixtures`
+
+`{from: [fid], to: [fid], presets: ["P.N"], replace?, preview?, verify?}`: copies what the presets store for the fixtures
+in `from` to those in `to`, in order (`from` is repeated when `to` is a multiple of it).
+
+1. The fixtures (`patch.list`) and presets (`preset.read`) must exist; a locked or incompletely read preset is refused. A
+   preset that holds nothing for the sources, or already the same for the destinations, is in `skipped`.
+2. Refused while a destination already has another value for the same attribute, unless `replace: true`; `preview: true`
+   lists them (`plan[].replaces`) and the commands.
+3. Per preset and block: `Clone Fixture 301 Thru 306 At Fixture 101 Thru 106 If Preset 21.112 /NoConfirmation /Merge`.
+   A preset where `replace: true` replaces values gets `/MergeHighPriority`: `/Merge` keeps what the destination has.
+4. Read-back: every destination has its source's values and nothing else in the preset changed. An attribute that did not
+   arrive is a mismatch, unless the destination's attribute list (`fixtureAttributes`) shows that its type does not have
+   it: then it is in `notCopied`, with a warning. `copied` counts only the values that were missing or different before.
+
+Console facts (onPC 2.5.1.1, 17 clones on a show copy, 2026-12-25): the values are copied in percent, also between fixture
+types, so a position or gobo can look different; the console answers OK whether or not anything was copied; `If Preset
+5.2 + 5.3 + 5.5` copied nothing to 5.3 and 5.5, hence one preset per command. A global value is held once per fixture type,
+so cloning one sets it for the whole destination type (warned). The console also clones the presets a preset refers to
+(manual, Clone); they are named in a warning and not checked. The tool itself ran on a show copy the same day: to new
+fixtures and with `replace: true` everything read back matched, and the destination's other attributes stayed. Between
+types the console can shift a value: `Gobo2Pos` 0 % arrived as 0.39 % on a Robin GigaPointe, which is a mismatch with
+both values named.
 
 ## What is and is not verified
 

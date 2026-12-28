@@ -229,6 +229,7 @@ test("a taken number is refused without overwrite; overwrite reads the schema fr
   assert.equal(r.result.outcome, "succeeded", r.text);
   assert.equal(r.result.verification.status, "matched", r.text);
   assert.deepEqual(h.fake.commands, ["Delete Agenda 2 /NoConfirmation", "Store Agenda 2 /NoConfirmation", "Assign Sequence 5 At Agenda 2"]);
+  assert.match(r.result.warnings.join(), /Agenda 2 "Old" was replaced/);
   const mapStep = r.result.steps.find((x: { name: string }) => x.name === "map_properties");
   assert.equal(mapStep.detail.from, "Agenda 2");
   assert.equal(c.entries.get(2)?.props.NAME, "", "the replaced entry's name is gone");

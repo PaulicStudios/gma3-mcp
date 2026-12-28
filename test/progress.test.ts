@@ -1,6 +1,6 @@
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
-import { withProgress, progressSteps, progressBeat, beatWhilePending, progressActive, PENDING_BEAT_MS, BEAT_MIN_MS } from "../src/progress.ts";
+import { withProgress, progressSteps, progressBeat, beatWhilePending, PENDING_BEAT_MS, BEAT_MIN_MS } from "../src/progress.ts";
 
 type Sent = { progressToken: string | number; progress: number; total?: number; message?: string };
 
@@ -9,10 +9,9 @@ function recorder() {
   return { sent, extra: { _meta: { progressToken: "tok" }, sendNotification: async (n: { method: string; params: Record<string, unknown> }) => void sent.push(n.params as Sent) } };
 }
 
-test("no progressToken: nothing is sent and progress is not active", async () => {
+test("no progressToken: nothing is sent", async () => {
   const sent: unknown[] = [];
   await withProgress({ sendNotification: async (n: unknown) => void sent.push(n) }, async () => {
-    assert.equal(progressActive(), false);
     const p = progressSteps(3);
     p.step("a");
     progressBeat("b");
@@ -29,7 +28,6 @@ test("units count up to the total; beats stay below the next unit; the value alw
   try {
     const { sent, extra } = recorder();
     await withProgress(extra, async () => {
-      assert.equal(progressActive(), true);
       progressBeat("first request");
       const p = progressSteps(2);
       mock.timers.tick(BEAT_MIN_MS);

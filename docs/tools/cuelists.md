@@ -192,6 +192,34 @@ those entries from the note. The saved marker is read back before any trigger ch
 ignores stops the edit), an unreadable Note or trigger is refused, and only entries whose restored time read back are
 removed.
 
+`edits` gives every cue its own values in one call, instead of `cues`, `from`/`to` or `all`:
+`edits: [{cue: 1, fade: 0}, {cue: 2, fade: 3.5, name: "Verse", command: "Go+ Macro 1"}]` with `name`, `fade`, `delay`,
+`out_fade`, `out_delay`, `snap_delay` and `command`. The call's own timing and trigger apply to every listed cue; an
+entry's timing wins. A trigger is not a field of an entry. Every listed cue must exist, or nothing is sent.
+
+`transition` (the call's, or one per entry of `edits`) sets the path of the fade: Linear, Slow, Slow+, Fast, Fast+, SCurve,
+Swing-, Swing, Swing+. All nine were written
+and read back on a console (onPC 2.5.1).
+
+## gma3_cue_sheet
+
+Read-only. Many cues of a sequence in one table: name, note, trigger when it is not Go, the times and the transition that are set,
+the command and each recipe line in short (`Group 31 < Preset 4.2 MAtricks 3 XBlock=2`: only what differs from a plain line).
+Group, preset and MAtricks names are listed once. Bridge 0.65.0 reads many cues per request (`cue.sheet`); before, it was three requests per cue. `state: "all"` or `state: [fixtures]` adds what every fixture that stores something, or up to 12 fixtures, do in each cue with tracking
+counted in, computed from stored data (bridge 0.63.0: many cues per request with `cue.values`; before, two reads for every cue from the start of the sequence) (`~` tracks in, `*` is an effect, the relative layer on its own); the first
+cue shows all of it, the others only what is different from the cue listed before. A Release cue ends what was before; after a Break or an unread cue, and for values
+of a part with a TrackingDistance from the next cue on, it is `?`. That a relative value leaves the tracked absolute one in
+place is assumed, not verified on a console.
+
+## gma3_snapshot
+
+Read-only on the console. `save` keeps hashes of sequences (per cue: name, note, trigger, times, command, recipe lines, stored
+values) and presets in the server's memory; `compare` reads them again and names what changed, was added or removed, and counts
+the rest. A save that could not read everything keeps nothing; in a
+comparison, what could not be read or listed is a problem, never changed or removed. Presets are compared by number, so renaming
+one is one change. Snapshots compare within one show file, live until the server
+restarts, and restore nothing.
+
 ## gma3_build_chase
 
 A chase is built into an **empty or new** sequence: one with cues is refused, since stale cues past the last step

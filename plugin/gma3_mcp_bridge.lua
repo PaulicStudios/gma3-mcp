@@ -150,14 +150,13 @@
 --            {"id": "<any>", "ok": false, "error": "..."}
 
 local pluginName    = select(1, ...)
-local componentName = select(2, ...)
 local signalTable   = select(3, ...)
 local my_handle     = select(4, ...)
 
 local socket = require("socket")
 local json   = require("json")
 
-local VERSION      = "0.59.0"
+local VERSION      = "0.65.0"
 local DEFAULT_PORT = 9800
 -- Execution policy defaults for the "lua" op (see header). Changed per start with the
 -- "luatime=<ms>" / "luasteps=<n>" tokens, or at runtime with "lua on|off".
@@ -275,6 +274,9 @@ toJsonSafe = function(v, depth, seen)
   if t == "thread" then return "<thread>" end
   if t == "table" then
     if seen[v] then return "<cycle>" end
+    -- A part an op converted on its own (__jsonsafe, 0.63.0) is taken as it is: its depth counted from its own top.
+    local mt = getmetatable(v)
+    if type(mt) == "table" and rawget(mt, "__jsonsafe") then return v end
     if depth >= MAX_DEPTH then return "<table: max depth>" end
     seen[v] = true
     -- array-like?
@@ -513,9 +515,35 @@ local function presetRangePlan(ref)
   return items
 end
 
+-- Ranges and lists of recipe lines ("... Part 0.1 Thru 0.9") never reach ObjectList (bridge 0.60.0).
+-- "Sequence 22 Cue 9 + 156 + 281.1 + 282.001 Part 0.1 Thru 0.9" froze onPC 2.5.1.1 on 2026-12-25 with the signs of
+-- the executor-range hang above (watchdog "DataBase;Graphics;"). "Part 0.Thru" (all lines of a part) is safe, also
+-- after a '+' list of cues. Which part of the request hangs was not isolated, so every list or range that starts from
+-- or ends at a "part.line" number is refused.
+local function refuseRecipeLineRange(ref)
+  local inPart, dotted, listOp = false, false, false
+  for _, t in ipairs(refTokens(ref)) do
+    if t.kind == "word" and isPrefixOf(t.lower, "part", 3) then
+      inPart, dotted, listOp = true, false, false
+    elseif inPart then
+      if isThruWord(t) or (t.kind == "symbol" and (t.text == "+" or t.text == "-" or t.text == ",")) then
+        listOp = true
+      elseif t.kind == "number" then
+        if t.text:match("^%d+%.%d") then dotted = true end
+      elseif t.kind == "word" then
+        inPart = false
+      end
+      if dotted and listOp then
+        error(string.format("[unsafe-range] '%s' names several recipe lines by number. ObjectList over such a range can hang onPC 2.5.1 for good (the console must be relaunched); read all lines of a part with \"Part 0.Thru\", or with the children op on \"Sequence S Cue C Part 0\"", ref), 0)
+      end
+    end
+  end
+end
+
 -- ObjectList for one reference, with page/executor lists and pool-qualified preset lists expanded into
--- single lookups.
+-- single lookups, and recipe-line ranges refused.
 function objectList(ref)
+  if type(ref) == "string" then refuseRecipeLineRange(ref) end
   local presets = presetRangePlan(ref)
   if presets then
     local out = {}
@@ -622,9 +650,14 @@ local function resolveMany(ref)
   return list
 end
 
-local function roleEdit()
-  if Enums and Enums.Roles and Enums.Roles.Edit then return Enums.Roles.Edit end
-  return nil
+local roleEdit
+do
+  -- Every property read asks for it, and looking it up costs console calls of its own: once found it is kept (0.65.0).
+  local edit
+  roleEdit = function()
+    if edit == nil and Enums and Enums.Roles then edit = Enums.Roles.Edit end
+    return edit
+  end
 end
 
 -- SU-21 (0.36.0): an object's TAGS, the tags it carries. The Edit role reads "#<hex>:<protect>,..." (tag handles;
@@ -767,8 +800,13 @@ local function currentCueOf(seq)
   return { no = no and no / 1000 or nil, name = safeProp(c, "name") }
 end
 
-local function childSummary(c, fields, asText, playback)
-  local s = handleSummary(c)
+-- slim (0.64.0): only name, class and index beside the fields. Addresses and counts are most of the work in a long list.
+local function childSummary(c, fields, asText, playback, slim)
+  local s
+  if slim then
+    local ok, valid = pcall(IsObjectValid, c)
+    if ok and valid == false then s = { invalid = true } else s = { name = safeProp(c, "name"), class = safeCall(c, "GetClass"), index = safeCall(c, "Index") } end
+  else s = handleSummary(c) end
   if playback then
     pcall(function() s.hasActivePlayback = c:HasActivePlayback() end)
     s.currentCue = currentCueOf(c)
@@ -789,7 +827,7 @@ local function childSummary(c, fields, asText, playback)
   return s
 end
 
-local function listChildren(h, fields, limit, offset, asText, playback)
+local function listChildren(h, fields, limit, offset, asText, playback, slim)
   -- 0.47.0 (#96): a Children() that raises is reported as enumerationError next to the empty listing it gave before,
   -- so a parent whose children could not be listed no longer reads like an empty one. A missing method is still empty.
   local children, enumerationError = {}, nil
@@ -805,7 +843,7 @@ local function listChildren(h, fields, limit, offset, asText, playback)
   limit = tonumber(limit) or 200
   local out = {}
   for i = offset + 1, math.min(total, offset + limit) do
-    table.insert(out, childSummary(children[i], fields, asText, playback))
+    table.insert(out, childSummary(children[i], fields, asText, playback, slim))
   end
   if #out == 0 then setmetatable(out, { __jsontype = "array" }) end
   return { total = total, offset = offset, count = #out, items = out, enumerationError = enumerationError }
@@ -3131,7 +3169,7 @@ end
 
 ops.children = function(args)
   local h = resolve(args.ref)
-  return listChildren(h, args.fields, args.limit, args.offset, args.asText ~= false, args.playback == true)
+  return listChildren(h, args.fields, args.limit, args.offset, args.asText ~= false, args.playback == true, args.slim == true)
 end
 
 ops.objects = function(args)
@@ -3141,7 +3179,7 @@ ops.objects = function(args)
   local limit = tonumber(args.limit) or 500
   local offset = tonumber(args.offset) or 0
   for i = offset + 1, math.min(#list, offset + limit) do
-    table.insert(out, childSummary(list[i], args.fields, args.asText ~= false))
+    table.insert(out, childSummary(list[i], args.fields, args.asText ~= false, false, args.slim == true))
   end
   if #out == 0 then setmetatable(out, { __jsontype = "array" }) end
   return { total = #list, offset = offset, count = #out, items = out }
@@ -4139,13 +4177,77 @@ ops["patch.list"] = function(args)
   return { side = args.side or "live", total = page.total, offset = page.offset, count = page.count, fixtures = page.items }
 end
 
+-- Scoped in a do block, up to the end of patch.add: the main chunk is at Lua's limit of 200 locals.
+do
+-- What the console says about a new block's FIDs and range, judged against the fixtures the session freed (0.61.0):
+-- CheckFIDCollision and CheckDMXCollision answer from the committed patch. nil when free, or when every committed fixture
+-- that holds them is in `freed`; otherwise the refusal text. patch.check's batch and patch.add share it, so a plan the
+-- check passes is not refused by the add for this reason.
+local function heldFid(lp, fid, count, freed)
+  if CheckFIDCollision(fid, count) == true then return nil end
+  local live, holders, explained = fixturesByFid(lp), 0, true
+  for i = 0, count - 1 do
+    if live[fid + i] then holders = holders + 1; if not freed[fid + i] then explained = false end end
+  end
+  if holders > 0 and explained then return nil end
+  return "FID " .. fid .. ".." .. (fid + count - 1) .. " is not free"
+end
+
+local function heldDmx(lp, mode, info, fid, count, start, freed)
+  if CheckDMXCollision(mode, formatDmx(start.abs), count) == true then return nil end
+  local conflicts, unknown = rangeConflicts(lp, addRanges(info, start, count, fid), {})
+  local by, explained = 0, true
+  for _, c in ipairs(conflicts) do if freed[c.with] then by = by + 1 else explained = false end end
+  -- A fixture whose range cannot be read may be the holder: a freed one is gone, any other leaves it open.
+  for _, u in ipairs(unknown) do if freed[u.fid] then by = by + 1 else explained = false end end
+  if by > 0 and explained then return nil end
+  return formatDmx(start.abs) .. " x" .. count .. " is not free"
+end
+
 -- Read-only pre-flight against the live patch. One of:
 --   add    = { type, mode, fid, count, address?, findFreeFrom? }
 --   edits  = [ { fid, address? ("U.AAA", "" = unpatch), name? } ]
 --   fids   = [ fid, ... ]  (removal)
+--   batch  = { remove? = fids, edits? = edits, add? = [ { type, mode, fid, count?, address? } ] }  (0.61.0) one session
+--            that removes, then edits, then adds: the FIDs and ranges the removals and edits free count as free, and
+--            every new range is checked against the rest of the patch and against the other new ranges
 ops["patch.check"] = function(args)
   local lp = ShowData().LivePatch
   local res = {}
+  -- The rows of `edits`; adds the readdressed FIDs to `moving` and their new ranges to `proposed`.
+  local function editRows(by, edits, moving, proposed)
+    local rows = {}
+    for _, e in ipairs(edits) do
+      local fid = integerArg(e.fid, "edits[].fid", 1, PATCH_MAX_FID)
+      local entry = by[fid]
+      local row = { fid = fid, exists = entry ~= nil }
+      if entry then
+        row.current = fixtureRow(entry)
+        if e.address ~= nil then
+          moving[fid] = true
+          if e.address ~= "" then
+            local start = parseDmx(e.address)
+            if not start then raise("[bad-args] edits[].address must be U.AAA or \"\" (unpatch)") end
+            local info = fixtureMode(entry.fixture) and modeInfo(fixtureMode(entry.fixture)) or { breaks = {} }
+            row.singleBreak = #info.breaks <= 1
+            row.footprint = info.footprint
+            if info.footprint and info.footprint > 0 then proposed[#proposed + 1] = { fid = fid, first = start.abs, last = start.abs + info.footprint - 1 } end
+          end
+        end
+      end
+      rows[#rows + 1] = row
+    end
+    return emptyArray(rows)
+  end
+  local function fidRows(by, fids)
+    local rows = {}
+    for _, f in ipairs(fids) do
+      local fid = integerArg(f, "fids[]", 1, PATCH_MAX_FID)
+      local entry = by[fid]
+      rows[#rows + 1] = entry and { fid = fid, exists = true, current = fixtureRow(entry) } or { fid = fid, exists = false }
+    end
+    return emptyArray(rows)
+  end
   if type(args.add) == "table" then
     local a = args.add
     local ft, mode, info = modeArgs(lp, a)
@@ -4181,39 +4283,41 @@ ops["patch.check"] = function(args)
       end
     end
   elseif type(args.edits) == "table" then
-    local by = fixturesByFid(lp)
-    local moving, proposed, rows = {}, {}, {}
-    for _, e in ipairs(args.edits) do
-      local fid = integerArg(e.fid, "edits[].fid", 1, PATCH_MAX_FID)
-      local entry = by[fid]
-      local row = { fid = fid, exists = entry ~= nil }
-      if entry then
-        row.current = fixtureRow(entry)
-        if e.address ~= nil then
-          moving[fid] = true
-          if e.address ~= "" then
-            local start = parseDmx(e.address)
-            if not start then raise("[bad-args] edits[].address must be U.AAA or \"\" (unpatch)") end
-            local info = fixtureMode(entry.fixture) and modeInfo(fixtureMode(entry.fixture)) or { breaks = {} }
-            row.singleBreak = #info.breaks <= 1
-            row.footprint = info.footprint
-            if info.footprint and info.footprint > 0 then proposed[#proposed + 1] = { fid = fid, first = start.abs, last = start.abs + info.footprint - 1 } end
-          end
-        end
-      end
-      rows[#rows + 1] = row
-    end
-    res.edits = emptyArray(rows)
+    local moving, proposed = {}, {}
+    res.edits = editRows(fixturesByFid(lp), args.edits, moving, proposed)
     res.conflicts, res.occupancyUnknown = rangeConflicts(lp, proposed, moving)
   elseif type(args.fids) == "table" then
+    res.fixtures = fidRows(fixturesByFid(lp), args.fids)
+  elseif type(args.batch) == "table" then
     local by = fixturesByFid(lp)
-    local rows = {}
-    for _, f in ipairs(args.fids) do
-      local fid = integerArg(f, "fids[]", 1, PATCH_MAX_FID)
-      local entry = by[fid]
-      rows[#rows + 1] = entry and { fid = fid, exists = true, current = fixtureRow(entry) } or { fid = fid, exists = false }
+    local ignore, proposed, crossings, adds = {}, {}, {}, {}
+    res.remove = fidRows(by, args.batch.remove or {})
+    local removed = {}
+    for _, row in ipairs(res.remove) do removed[row.fid] = true; ignore[row.fid] = true end
+    res.edits = editRows(by, args.batch.edits or {}, ignore, proposed)
+    -- `ignore` now holds what the session frees: the removed and the readdressed fixtures.
+    for _, a in ipairs(args.batch.add or {}) do
+      local ft, mode, info = modeArgs(lp, a)
+      local count = integerArg(a.count or 1, "add[].count", 1, PATCH_MAX_COUNT)
+      local fid = integerArg(a.fid, "add[].fid", 1, PATCH_MAX_FID)
+      local taken = {}
+      for i = 0, count - 1 do if by[fid + i] and not removed[fid + i] then taken[#taken + 1] = fid + i end end
+      adds[#adds + 1] = { fid = fid, count = count, type = { no = safeProp(ft, "no"), name = tostring(safeProp(ft, "name")) }, mode = modeOut(info), singleBreak = #info.breaks <= 1, taken = emptyArray(taken) }
+      if #taken == 0 then adds[#adds].refused = heldFid(lp, fid, count, ignore) end
+      if a.address ~= nil then
+        local start = parseDmx(a.address)
+        if not start then raise("[bad-args] add[].address must be U.AAA (universe 1-1024, address 1-512)") end
+        if (info.footprint or 0) > 0 then
+          for _, pr in ipairs(addRanges(info, start, count, fid)) do proposed[#proposed + 1] = pr end
+          local crossing = blockCrossing(info, start, count)
+          if crossing then crossing.fid = fid; crossings[#crossings + 1] = crossing
+          elseif not adds[#adds].refused then adds[#adds].refused = heldDmx(lp, mode, info, fid, count, start, ignore) end
+        end
+      end
     end
-    res.fixtures = emptyArray(rows)
+    res.add = emptyArray(adds)
+    res.conflicts, res.occupancyUnknown = rangeConflicts(lp, proposed, ignore)
+    for i, c in ipairs(crossings) do table.insert(res.conflicts, i, c) end
   elseif type(args.ranges) == "table" then
     -- #149 (bridge 0.58.0): fixtures that are not in the show yet (an MVR import), each { fid, address?, footprint? }:
     -- per FID whether it is free, and every DMX range against the live patch and the other requested ranges.
@@ -4231,7 +4335,7 @@ ops["patch.check"] = function(args)
     res.fids = emptyArray(rows)
     res.conflicts, res.occupancyUnknown = rangeConflicts(lp, proposed, {})
   else
-    raise("[bad-args] patch.check needs add, edits, fids or ranges")
+    raise("[bad-args] patch.check needs add, edits, fids, batch or ranges")
   end
   return res
 end
@@ -4270,6 +4374,11 @@ end
 -- (unpatched without it). Refuses multi-break modes, a taken FID range and any DMX conflict; after
 -- AddFixtures the created fixtures are checked against every other range of the copy, and deleted
 -- again (the op then fails) when they conflict or are not exactly the requested ones.
+--
+-- args.freed (0.61.0): the FIDs earlier edits of this session removed or readdressed. CheckFIDCollision and
+-- CheckDMXCollision answer from the committed patch, not from the copy (KB-25), so they still call an FID or address
+-- taken that such an edit freed. Their "taken" is set aside only when every fixture that holds it in the live patch is
+-- one of these; the copy itself is always checked in full, before and after AddFixtures.
 ops["patch.add"] = function(args)
   requireExclusive(args, "patch.add")
   local stageName = nameArg(args.stage, "stage")
@@ -4283,14 +4392,22 @@ ops["patch.add"] = function(args)
   local name = nameArg(args.name, "name")
   local by = fixturesByFid(p)
   for i = 0, count - 1 do if by[fid + i] then raise("[fid-taken] FID " .. (fid + i) .. " is taken in the copy") end end
-  if CheckFIDCollision(fid, count) ~= true then raise("[fid-taken] FID " .. fid .. ".." .. (fid + count - 1) .. " is not free") end
+  local freed = {}
+  if args.freed ~= nil then
+    if type(args.freed) ~= "table" then raise("[bad-args] freed must be a list of FIDs") end
+    for _, f in ipairs(args.freed) do freed[integerArg(f, "freed[]", 1, PATCH_MAX_FID)] = true end
+  end
+  local lp = ShowData().LivePatch
+  local fidHeld = heldFid(lp, fid, count, freed)
+  if fidHeld then raise("[fid-taken] " .. fidHeld) end
   local start
   if args.address ~= nil then
     start = parseDmx(args.address)
     if not start then raise("[bad-args] address must be U.AAA (universe 1-1024, address 1-512)") end
     local crossing = blockCrossing(info, start, count)
     if crossing then raise("[crosses-universe] " .. crossing.reason) end
-    if CheckDMXCollision(mode, formatDmx(start.abs), count) ~= true then raise("[dmx-taken] " .. formatDmx(start.abs) .. " x" .. count .. " is not free") end
+    local dmxHeld = heldDmx(lp, mode, info, fid, count, start, freed)
+    if dmxHeld then raise("[dmx-taken] " .. dmxHeld) end
     local conflicts, unknown = rangeConflicts(p, addRanges(info, start, count, fid), {})
     if #unknown > 0 then raise(occupancyUnknownError(unknown)) end
     if #conflicts > 0 then raise({ code = "dmx-taken", message = "the requested addresses overlap patched fixtures", conflicts = conflicts }) end
@@ -4353,6 +4470,7 @@ ops["patch.add"] = function(args)
     raise({ code = "add-failed", message = problem .. "; the " .. removed .. " fixture(s) it created were deleted from the copy again", created = emptyArray(created), removed = removed })
   end
   return { added = true, ret = tostring(ret), type = { no = safeProp(ft, "no"), name = tostring(safeProp(ft, "name")) }, mode = modeOut(info), created = emptyArray(created), patchedByBridge = setByBridge }
+end
 end
 
 -- Readdress, unpatch or rename fixtures in the copy (bridge 0.51.0). Each Set in the copy can be slow on a large show:
@@ -7450,7 +7568,6 @@ end)()
     local d = displayProp(f, "FixtureType")
     return d and (d:gsub("^%d+%s+", "")) or nil
   end
-  local function fidOf(e) return e and numericFid(e.fixture) or nil end
   local function parentArg(v)
     if v == "root" then return nil end
     return integerArg(v, "parent", 1, PATCH_MAX_FID)
@@ -7910,6 +8027,22 @@ local function objectRefInfo(h)
   return out
 end
 
+-- objectRefInfo for one read (0.63.0): hundreds of rows name the same few presets, each is looked up once. `slim` keeps
+-- what tells which preset it is. A handle without a readable identity is looked up every time.
+local function refReader(slim)
+  local known = {}
+  return function(h)
+    if not isHandle(h) then return nil end
+    local okK, key = pcall(HandleToStr, h)
+    if not okK or type(key) ~= "string" or key == "" then key = nil end
+    if key and known[key] then return known[key] end
+    local info = objectRefInfo(h)
+    if slim and info and info.valid then info = { valid = true, pool = info.pool, no = info.no } end
+    if key then known[key] = info end
+    return info
+  end
+end
+
 -- Fixture type of a (sub)fixture: a cell has none of its own, its fixture's applies.
 local function fixtureTypeOf(sf)
   local h = sf
@@ -7922,7 +8055,7 @@ local function fixtureTypeOf(sf)
   return nil
 end
 
-local function presetRow(fixtureKey, attr, ch, typeCache)
+local function presetRow(fixtureKey, attr, ch, typeCache, refInfo)
   local ui = tonumber(ch.ui_channel_index)
   local sfIndex
   if ui then
@@ -7947,7 +8080,7 @@ local function presetRow(fixtureKey, attr, ch, typeCache)
     cooked = (tonumber(ch.mask_cooked) or 0) ~= 0,
     hasAbsolute = flags.has_absolute == 1 or flags.has_absolute == true, hasRelative = flags.has_relative == 1 or flags.has_relative == true,
     fade = ch.fade, delay = ch.delay, speed = ch.speed, phase = ch.phase, measure = ch.measure, speedMaster = ch.speed_master, stepCount = #ch,
-    absPreset = objectRefInfo(ch.abs_preset), relPreset = objectRefInfo(ch.rel_preset),
+    absPreset = refInfo(ch.abs_preset), relPreset = refInfo(ch.rel_preset),
   }
   if #ch == 1 and type(ch[1]) == "table" then
     row.value = ch[1].absolute; row.valueRaw = ch[1].absolute_value; row.relative = ch[1].relative
@@ -7958,7 +8091,7 @@ local function presetRow(fixtureKey, attr, ch, typeCache)
     for i, st in ipairs(ch) do
       if type(st) == "table" then
         row.steps[#row.steps + 1] = { step = i, absolute = st.absolute, relative = st.relative, accel = st.accel, decel = st.decel, accelType = st.accel_type, decelType = st.decel_type,
-          trans = st.trans, width = st.width, integrated = objectRefInfo(st.integrated) }
+          trans = st.trans, width = st.width, integrated = refInfo(st.integrated) }
       end
     end
   end
@@ -8002,13 +8135,14 @@ ops["preset.read"] = function(args)
   local okP, data = callApi("GetPresetData", h, false, true)
   if not okP or type(data) ~= "table" then raise("[unreadable] GetPresetData of " .. tostring(args.ref) .. " failed: " .. (okP and ("it returned " .. type(data)) or tostring(data))) end
   local typeCache = {}
+  local refInfo = refReader(false)
   if type(data.by_fixtures) == "table" then
     out.byFixtures = true
     for fixtureKey, attrs in pairs(data.by_fixtures) do
       if type(attrs) == "table" then
         for attr, ch in pairs(attrs) do
           if #out.rows >= PRESET_MAX_ROWS then out.truncated = true; break end
-          if type(ch) == "table" then out.rows[#out.rows + 1] = presetRow(fixtureKey, attr, ch, typeCache) end
+          if type(ch) == "table" then out.rows[#out.rows + 1] = presetRow(fixtureKey, attr, ch, typeCache, refInfo) end
         end
       end
     end
@@ -8036,6 +8170,282 @@ ops["preset.read"] = function(args)
     end
   end
   emptyArray(out.rows); emptyArray(out.dependencies)
+  return out
+end
+
+-- cue.values (0.63.0): what chosen fixtures have stored in many cues, for a state with tracking counted in. One request
+-- goes on for budgetMs and says where to go on, so hundreds of cues need a few requests and hold no frame for long.
+-- args: { sequence, to? (No x 1000), fixtures? = ["101", ...] (their cells included; all without it), resume?, budgetMs?,
+--   listed? = [No x 1000, ...] }
+-- With listed, only the state in those cues counts: a value that a later cue of the same answer stores again before the
+-- next listed one is left out (most of a long list is). Without it every value is there.
+-- -> { cues = [{ no, name, release, break, parts = [{ part, ownData, trackingDistance, wide, rows, unread }], unread }], next? }
+-- `wide`: the part holds global or universal values. A row holds the value and its layers only, no type and no timing.
+local function slimRow(fixtureKey, attr, ch, refInfo)
+  local flags = type(ch.dict_flags) == "table" and ch.dict_flags or {}
+  local row = { fixture = tostring(fixtureKey), attribute = tostring(attr), stepCount = #ch,
+    hasAbsolute = flags.has_absolute == 1 or flags.has_absolute == true, hasRelative = flags.has_relative == 1 or flags.has_relative == true,
+    absPreset = refInfo(ch.abs_preset), relPreset = refInfo(ch.rel_preset) }
+  if #ch == 1 and type(ch[1]) == "table" then
+    row.value = ch[1].absolute; row.relative = ch[1].relative
+  elseif #ch > 1 then
+    row.steps = {}
+    for i, st in ipairs(ch) do
+      if type(st) == "table" then row.steps[#row.steps + 1] = { step = i, absolute = st.absolute, relative = st.relative, integrated = refInfo(st.integrated) } end
+    end
+    emptyArray(row.steps)
+  end
+  -- Converted here: this deep in the answer it would be cut at the depth limit.
+  return setmetatable(toJsonSafe(row), { __jsonsafe = true })
+end
+
+-- executor.references (0.64.0, read-only): every executor with an object, on every page of `ref` (default: DataPool.Pages, the current data pool), as
+-- { page, executor, address of the object }. One request instead of one per page with a summary of every executor.
+-- It stops after budgetMs and goes on at page index `resume`; what could not be read is in `problems`.
+ops["executor.references"] = function(args)
+  local pool = resolve(args.ref or "DataPool.Pages")
+  local budget = math.max(1, math.min(tonumber(args.budgetMs) or 50, 1000)) / 1000
+  local started = now()
+  local function kidsOf(h, what, problems)
+    local ok, kids = pcall(h.Children, h)
+    if ok and type(kids) == "table" then return kids end
+    problems[#problems + 1] = what .. " could not be listed: " .. tostring(kids)
+    return {}
+  end
+  local out = { refs = {}, problems = {}, pages = 0 }
+  local pages = kidsOf(pool, "the pages", out.problems)
+  out.total = #pages
+  local i = math.max(1, tonumber(args.resume) or 1)
+  while i <= #pages do
+    local pg = pages[i]
+    local no = tonumber((getProp(pg, "No")))
+    if not no then out.problems[#out.problems + 1] = "page " .. i .. " has no readable number"
+    else
+      for _, x in ipairs(kidsOf(pg, "the executors of page " .. string.format("%d", no), out.problems)) do
+        local okX, good = pcall(IsObjectValid, x)
+        local ok, obj = pcall(x.Get, x, "Object")
+        local why
+        if okX and good == false then why = "it could not be read (invalid handle)"
+        elseif not ok then why = "its Object could not be read (" .. tostring(obj) .. ")"
+        elseif isHandle(obj) then
+          local okV, valid = pcall(IsObjectValid, obj)
+          if not (okV and valid == false) then
+            local addr, ex = safeCall(obj, "Addr"), tonumber((getProp(x, "No")))
+            if not ex then why = "it has no readable number" elseif not addr then why = "the address of its object could not be read"
+            else out.refs[#out.refs + 1] = { no, ex, addr } end
+          end
+        end
+        if why then out.problems[#out.problems + 1] = string.format("an executor of page %d: %s", no, why) end
+      end
+    end
+    out.pages = out.pages + 1
+    i = i + 1
+    if i <= #pages and now() - started > budget then out.next = i; break end
+  end
+  out.refs, out.problems = emptyArray(out.refs), emptyArray(out.problems)
+  return out
+end
+
+ops["cue.values"] = function(args)
+  local n = tonumber(args.sequence)
+  if not n or n < 1 or n ~= math.floor(n) then raise("[bad-args] args.sequence (a number) is required") end
+  local seq = resolve(args.ref or ("Sequence " .. math.floor(n)))
+  if safeCall(seq, "GetClass") ~= "Sequence" then raise("[bad-args] " .. tostring(args.ref) .. " is not a sequence") end
+  local to = tonumber(args.to)
+  local budget = math.max(1, math.min(tonumber(args.budgetMs) or 100, 1000)) / 1000
+  local want
+  if type(args.fixtures) == "table" then
+    want = {}
+    for _, f in ipairs(args.fixtures) do want[tostring(f)] = true end
+  end
+  local listed
+  if type(args.listed) == "table" then
+    listed = {}
+    for _, no in ipairs(args.listed) do listed[tostring(math.floor(tonumber(no) or -1))] = true end
+  end
+  local kids = safeCall(seq, "Children")
+  if type(kids) ~= "table" then raise("[unreadable] the cues of Sequence " .. n .. " could not be listed") end
+  local refInfo = refReader(true)
+  local out = { cues = {}, tracking = textProp(seq, "Tracking"), total = #kids }
+  local started = now()
+  local i = math.max(1, tonumber(args.resume) or 1)
+  local held = 0
+  while i <= #kids do
+    local c = kids[i]
+    local no = tonumber((getProp(c, "No")))
+    if no and no > 0 and safeCall(c, "GetClass") == "Cue" and (not to or no <= to) then
+      local cue = { no = no, name = safeProp(c, "name"), release = textProp(c, "Release"), ["break"] = textProp(c, "Break"), parts = {} }
+      local parts = safeCall(c, "Children")
+      if type(parts) ~= "table" then cue.unread = "its parts could not be listed"; parts = {} end
+      for _, p in ipairs(parts) do
+        local part = { part = numProp(p, "Part"), ownData = yesNo(textProp(p, "OwnDataPresent")), trackingDistance = textProp(p, "TrackingDistance"), rows = {} }
+        -- OwnDataPresent No: nothing is stored.
+        if part.ownData ~= false then
+          local okP, data = callApi("GetPresetData", p, false, true)
+          if not okP or type(data) ~= "table" then
+            part.unread = "GetPresetData failed: " .. (okP and ("it returned " .. type(data)) or tostring(data))
+          elseif type(data.by_fixtures) ~= "table" then
+            part.unread = "the console gave no values by fixture"
+          else
+            for key, attrs in pairs(data.by_fixtures) do
+              local text = tostring(key)
+              local mine = not want or want[text] or want[text:match("^%d+") or ""]
+              if type(attrs) == "table" then
+                for attr, ch in pairs(attrs) do
+                  if type(ch) == "table" then
+                    local pm = tonumber(ch.preset_store_mode)
+                    if pm == 2 or pm == 3 then part.wide = true end
+                    if mine then part.rows[#part.rows + 1] = { text, tostring(attr), ch } end
+                  end
+                end
+              end
+            end
+            table.sort(part.rows, function(a, b) if a[1] ~= b[1] then return a[1] < b[1] end return a[2] < b[2] end)
+          end
+        end
+        if not listed or listed[tostring(math.floor(no))] then held = held + #part.rows end
+        cue.parts[#cue.parts + 1] = part
+      end
+      emptyArray(cue.parts)
+      out.cues[#out.cues + 1] = cue
+    end
+    i = i + 1
+    -- held: rows that stay in the answer for certain.
+    if i <= #kids and (now() - started >= budget or held > 3000) then out.next = i; break end
+  end
+  -- From the last cue back: `after` holds the layers a later cue stores again before a listed cue asks for the state.
+  local after = {}
+  for c = #out.cues, 1, -1 do
+    local cue = out.cues[c]
+    if not listed or listed[tostring(math.floor(cue.no))] then after = {} end
+    local stored = {}
+    for _, part in ipairs(cue.parts) do
+      local rows = {}
+      for _, raw in ipairs(part.rows) do
+        local flags = type(raw[3].dict_flags) == "table" and raw[3].dict_flags or {}
+        local abs = flags.has_absolute == 1 or flags.has_absolute == true
+        local rel = flags.has_relative == 1 or flags.has_relative == true
+        local key = raw[1] .. "|" .. raw[2]
+        local a = after[key]
+        -- A row that says neither layer is always kept and replaces nothing.
+        if not (a and (abs or rel) and (not abs or a.abs) and (not rel or a.rel)) then rows[#rows + 1] = slimRow(raw[1], raw[2], raw[3], refInfo) end
+        if listed and (abs or rel) then stored[#stored + 1] = { key, abs, rel } end
+      end
+      part.rows = emptyArray(rows)
+    end
+    for _, x in ipairs(stored) do
+      local a = after[x[1]] or {}
+      a.abs = a.abs or x[2]; a.rel = a.rel or x[3]
+      after[x[1]] = a
+    end
+  end
+  emptyArray(out.cues)
+  return out
+end
+
+-- cue.sheet (0.65.0, read-only): what many cues are made of, for a table: settings, times, command and recipe lines, without
+-- the stored values. args: { ref (a sequence), from?, to? (No x 1000), cues? = [No x 1000, ...], limit?, resume?, budgetMs?,
+--   fields? = names read from every recipe line as stored, columns? = names read as displayed }
+-- -> { cues = [{ no, name, props, parts = [{ part, timing, command, lines, unread }], unread }], unnumbered, next?, more? }
+-- A line is { class, index, name, fields, fieldErrors }; a column that is empty, None or that the line does not have is left out. `next`: go on there
+-- after budgetMs; `more`: the first cue beyond limit; `beyond`: which of `cues` are there beyond it. A cue that cannot be read is named with `unread`.
+ops["cue.sheet"] = function(args)
+  local seq = resolve(args.ref)
+  if safeCall(seq, "GetClass") ~= "Sequence" then raise("[bad-args] " .. tostring(args.ref) .. " is not a sequence") end
+  local from, to, limit = tonumber(args.from), tonumber(args.to), tonumber(args.limit) or 200
+  local budget = math.max(1, math.min(tonumber(args.budgetMs) or 60, 1000)) / 1000
+  local want
+  if type(args.cues) == "table" then
+    want = {}
+    for _, no in ipairs(args.cues) do want[math.floor((tonumber(no) or -1) + 0.5)] = true end
+  end
+  local okK, kids = pcall(seq.Children, seq)
+  if not okK or type(kids) ~= "table" then raise("[unreadable] the cues of " .. tostring(args.ref) .. " could not be listed") end
+  local role = roleEdit()
+  -- As getProp, for plain texts; everything else goes there.
+  local function column(h, get, name)
+    local ok, v
+    if role then ok, v = pcall(get, h, name, role) else ok, v = pcall(get, h, name) end
+    if ok and type(v) == "string" and v:sub(1, 1) ~= "#" then return (v:gsub("^%s+", ""):gsub("%s+$", "")) end
+    return getProp(h, name, true)
+  end
+  -- The same group, preset or MAtricks is named by many lines: described once per answer, known by its handle.
+  local known = {}
+  local function field(h, get, name)
+    local ok, v = pcall(get, h, name)
+    if not ok or not isHandle(v) then return getProp(h, name, false) end
+    local okI, id = pcall(function() return HandleToInt(v) end)
+    if not okI or type(id) ~= "number" then return handleSummary(v) end
+    if not known[id] then known[id] = handleSummary(v) end
+    return known[id]
+  end
+  local function lineOf(r, class)
+    local line = { class = class, index = safeCall(r, "Index"), name = safeProp(r, "name"), fields = {} }
+    local get = r.Get
+    local function put(name, v, err)
+      if err ~= nil then line.fieldErrors = line.fieldErrors or {}; line.fieldErrors[name] = err else line.fields[name] = v end
+    end
+    for _, name in ipairs(type(args.fields) == "table" and args.fields or {}) do put(name, field(r, get, name)) end
+    for _, name in ipairs(type(args.columns) == "table" and args.columns or {}) do
+      local v, err = column(r, get, name)
+      if v ~= nil and v ~= "" and v ~= "None" then line.fields[name] = v
+      -- These choose a part of the group: without them the line would read as the whole of it.
+      elseif err ~= nil and (name == "X" or name == "Y" or name == "Z") then put(name, nil, err) end
+    end
+    -- Converted here: this deep in the answer it would be cut at the depth limit.
+    return setmetatable(toJsonSafe(line), { __jsonsafe = true })
+  end
+  local function cueOf(c, no)
+    local cue = { no = no, name = safeProp(c, "name"), parts = {}, props = {
+      trigType = textProp(c, "TrigType"), trigTime = textProp(c, "TrigTime"), release = textProp(c, "Release"), ["break"] = textProp(c, "Break"), note = textProp(c, "Note") } }
+    local okP, parts = pcall(c.Children, c)
+    if not okP or type(parts) ~= "table" then cue.unread = "its parts could not be listed"; parts = {} end
+    for _, p in ipairs(parts) do
+      local part = { part = numProp(p, "Part"), lines = {},
+        timing = { cueInFade = textProp(p, "CueInFade"), cueInDelay = textProp(p, "CueInDelay"), cueOutFade = textProp(p, "CueOutFade"), cueOutDelay = textProp(p, "CueOutDelay"),
+          snapDelay = textProp(p, "SnapDelay"), transition = textProp(p, "Transition"), trackingDistance = textProp(p, "TrackingDistance") },
+        command = { text = textProp(p, "Command"), delay = textProp(p, "CommandDelay"), enabled = yesNo(textProp(p, "CommandEnabled")) } }
+      local okL, lines = pcall(p.Children, p)
+      if not okL or type(lines) ~= "table" then part.unread = "its recipe lines could not be listed"; lines = {} end
+      for _, r in ipairs(lines) do
+        local class = safeCall(r, "GetClass")
+        if class == "StandardRecipe" or class == "PhaserRecipe" then part.lines[#part.lines + 1] = lineOf(r, class) end
+      end
+      emptyArray(part.lines)
+      cue.parts[#cue.parts + 1] = part
+    end
+    emptyArray(cue.parts)
+    return cue
+  end
+  local out = { cues = {}, unnumbered = 0, total = #kids }
+  local started, held = now(), tonumber(args.held) or 0
+  local i = math.max(1, tonumber(args.resume) or 1)
+  while i <= #kids do
+    local c = kids[i]
+    local okV, valid = pcall(IsObjectValid, c)
+    local no, noError
+    if okV and valid == false then noError = "invalid" elseif (safeCall(c, "GetClass") or "Cue") == "Cue" then
+      no, noError = getProp(c, "No")
+      no = tonumber(no)
+    end
+    if not no and noError and not tostring(safeProp(c, "name")):lower():match("^offcue$") and not tostring(safeProp(c, "name")):lower():match("^cuezero$") then out.unnumbered = out.unnumbered + 1 end
+    if no and no > 0 and (not from or no >= from) and (not to or no <= to) and (not want or want[math.floor(no + 0.5)]) then
+      if held >= limit then
+        out.more = out.more or no
+        if want then out.beyond = out.beyond or emptyArray({}); out.beyond[#out.beyond + 1] = no end
+        goto continue
+      end
+      held = held + 1
+      local okC, cue = pcall(cueOf, c, no)
+      if not okC then cue = { no = no, name = safeProp(c, "name"), unread = tostring(cue), parts = emptyArray({}) } end
+      out.cues[#out.cues + 1] = cue
+    end
+    ::continue::
+    i = i + 1
+    if i <= #kids and now() - started >= budget then out.next = i; break end
+  end
+  out.held = held
+  emptyArray(out.cues)
   return out
 end
 
@@ -8097,9 +8507,13 @@ local function tcShow(n)
 end
 
 -- The children of h of one class, in order (a TrackGroup's MarkerTrack is not a Track).
+-- Reads of the current timecode.read that failed (0.61.0): without the count, a target or a child list that could not be
+-- read looks like one that is not there. Kept in `state`: the main chunk is at Lua's limit of 200 locals.
+
 local function tcChildren(h, class)
   local out = {}
   local okC, count = pcall(h.Count, h)
+  if not okC then state.tcReadErrors = (state.tcReadErrors or 0) + 1 end
   for i = 1, (okC and count or 0) do
     local c = h:Ptr(i)
     if isHandle(c) and (class == nil or safeCall(c, "GetClass") == class) then out[#out + 1] = c end
@@ -8116,7 +8530,8 @@ local function tcNth(h, class, index, what)
 end
 
 local function tcTarget(h)
-  local t = safeCall(h, "Get", "Target")
+  local okT, t = pcall(h.Get, h, "Target")
+  if not okT then state.tcReadErrors = (state.tcReadErrors or 0) + 1; return nil end
   if not isHandle(t) then return nil end
   local okV, valid = pcall(IsObjectValid, t)
   if okV and valid == false then return { invalid = true } end
@@ -8124,7 +8539,8 @@ local function tcTarget(h)
 end
 
 local function tcCue(e)
-  local c = safeCall(e, "Get", "CueDestination")
+  local okC, c = pcall(e.Get, e, "CueDestination")
+  if not okC then state.tcReadErrors = (state.tcReadErrors or 0) + 1; return nil end
   if not isHandle(c) then return nil end
   local okV, valid = pcall(IsObjectValid, c)
   if okV and valid == false then return { invalid = true } end
@@ -8141,12 +8557,63 @@ local function tcEvent(e, index)
   }
 end
 
+-- packed (0.64.0): what tells one event from another, in a sixth of the console calls and as one text instead of a table per
+-- event: lines "group,track,range,subtrack:index,raw,token code,status,cue;..." with every token text and cue named once.
+-- An event without a readable time or token is not packed. Status "~": there is none; cue 0: none.
+-- execute (0.65.0): also `noExecute`, the "group,track,range,subtrack,index" of every event whose ExecuteCommand is No.
+local function tcPacker(execute)
+  local p = { tokens = {}, cues = {}, lines = {}, noExecute = {} }
+  local cueNo, texts, byHandle = {}, {}, {}
+  return {
+    result = function() return { tokens = p.tokens, cues = emptyArray(p.cues), text = table.concat(p.lines, "\n"), noExecute = execute and emptyArray(p.noExecute) or nil } end,
+    line = function(gi, ti, ri, si) p.at = string.format("%d,%d,%d,%d:", gi, ti, ri, si); p.now = {} end,
+    close = function() if #p.now > 0 then p.lines[#p.lines + 1] = p.at .. table.concat(p.now, ";") end end,
+    add = function(e, ei)
+      local raw, code = tonumber(safeCall(e, "Get", "RawTime")), tonumber(safeCall(e, "Get", "Token"))
+      if raw == nil or code == nil or raw ~= math.floor(raw) or code ~= math.floor(code) then return false end
+      local key = string.format("%d", code)
+      if texts[key] == nil then texts[key] = getProp(e, "Token", true) or false end
+      if type(texts[key]) ~= "string" then return false end
+      local status = getProp(e, "Status", true)
+      if status ~= nil and (type(status) ~= "string" or status:find("[,;:\n~]")) then return false end
+      local okC, c = pcall(e.Get, e, "CueDestination")
+      if not okC then return false end
+      local at = 0
+      -- The same cue again, known by its handle: its address, a text the console builds, is asked for once.
+      local okI, id = pcall(function() return isHandle(c) and HandleToInt(c) or nil end)
+      if not okI or type(id) ~= "number" then id = nil end
+      if id and byHandle[id] then at = byHandle[id]
+      elseif isHandle(c) then
+        local okV, valid = pcall(IsObjectValid, c)
+        local addr = not (okV and valid == false) and safeCall(c, "Addr") or nil
+        if addr == nil and not (okV and valid == false) then return false end
+        local k = addr or "invalid"
+        if not cueNo[k] then p.cues[#p.cues + 1] = tcCue(e); cueNo[k] = #p.cues end
+        at = cueNo[k]
+        if id and addr then byHandle[id] = at end
+      end
+      p.tokens[key] = texts[key]
+      if execute then
+        local ex = getProp(e, "ExecuteCommand", true)
+        if ex ~= nil and tostring(ex):lower() == "no" then p.noExecute[#p.noExecute + 1] = p.at:sub(1, -2) .. "," .. string.format("%d", ei) end
+      end
+      p.now[#p.now + 1] = string.format("%d,%d,%s,%s,%d", ei, raw, key, status or "~", at)
+      return true
+    end,
+  }
+end
+
 local TC_SHOW_FIELDS = { "Name", "Cursor", "Duration", "LoopMode", "LoopCount", "TCSlot", "OffsetTCSlot", "AutoStart", "AutoStop", "SwitchOff", "Goto",
   "AssertPrevEvents", "PlaybackAndRecord", "RestartOption", "FrameReadout", "TimeDisplayFormat", "Lock" }
 
 -- Flat lists (the reply encoder nests at most 6 levels): every track, range, subtrack and event names its path.
 ops["timecode.read"] = function(args)
+  state.tcReadErrors = 0
   local tc = tcShow(args.timecode)
+  local pack = args.packed == true and tcPacker(args.execute == true) or nil
+  local packedCount = 0
+  -- only (0.64.0): with packed, only these events are read: { ["group.track.range.subtrack"] = { index... } }; the rest is counted.
+  local only = pack and type(args.only) == "table" and args.only or nil
   local maxEvents = math.min(tonumber(args.maxEvents) or TC_MAX_EVENTS, TC_MAX_EVENTS)
   local out = { no = safeProp(tc, "no"), addr = safeCall(tc, "Addr"), settings = {}, groups = {}, tracks = {}, ranges = {}, subtracks = {}, events = {}, eventCount = 0, truncated = false }
   for _, f in ipairs(TC_SHOW_FIELDS) do out.settings[f] = getProp(tc, f, true) end
@@ -8164,27 +8631,125 @@ ops["timecode.read"] = function(args)
         for si, st in ipairs(tcChildren(r, nil)) do
           local okN, n = pcall(st.Count, st)
           out.subtracks[#out.subtracks + 1] = { group = gi, track = ti, range = ri, subtrack = si, class = safeCall(st, "GetClass"), name = safeProp(st, "name"), count = okN and n or nil }
-          for ei, e in ipairs(tcChildren(st, nil)) do
+          -- Without the events their number is enough: no handle per event.
+          if only and okN then
+            out.eventCount = out.eventCount + n
+            pack.line(gi, ti, ri, si)
+            for _, i in ipairs(only[string.format("%d.%d.%d.%d", gi, ti, ri, si)] or {}) do
+              local okP, e = pcall(st.Ptr, st, i)
+              if okP and isHandle(e) and not pack.add(e, i) then
+                local ev = tcEvent(e, i)
+                ev.group, ev.track, ev.range, ev.subtrack = gi, ti, ri, si
+                out.events[#out.events + 1] = ev
+              end
+            end
+            pack.close()
+            okN = nil
+          elseif maxEvents <= 0 and okN then
+            out.eventCount = out.eventCount + n
+            if n > 0 then out.truncated = true end
+          end
+          if pack and okN ~= nil then pack.line(gi, ti, ri, si) end
+          for ei, e in ipairs(okN ~= nil and (maxEvents > 0 or not okN) and tcChildren(st, nil) or {}) do
             out.eventCount = out.eventCount + 1
-            if #out.events >= maxEvents then out.truncated = true
+            if #out.events + packedCount >= maxEvents then out.truncated = true
+            elseif pack and pack.add(e, ei) then packedCount = packedCount + 1
             else
               local ev = tcEvent(e, ei)
               ev.group, ev.track, ev.range, ev.subtrack = gi, ti, ri, si
               out.events[#out.events + 1] = ev
             end
           end
+          if pack and okN ~= nil then pack.close() end
         end
       end
     end
   end
   for _, k in ipairs({ "groups", "tracks", "ranges", "subtracks", "events" }) do out[k] = emptyArray(out[k]) end
+  if pack then out.packed = pack.result() end
+  if only then out.only = true end
+  if state.tcReadErrors > 0 then out.readErrors = state.tcReadErrors end
   return out
+end
+
+-- edit_events (0.62.0): move events, give them another cue, or remove them, and leave every other event as it is.
+-- args: { range?, subtrack, count, changes? = [ { index, was = { raw, token, status?, cue }, raw?, cue? } ], removes? = [ { index, was } ],
+-- check? }. index is the storage position; `count` and `was` say what the caller read there: anything else means that
+-- the track changed since, and nothing is touched. check = true validates only. Everything is checked before the first
+-- write (was.cue: the address of its cue, "" without one, "invalid"); removals run last and from the end, so that no index moves under a later one.
+local function tcCueKey(c)
+  if not c then return "" end
+  return c.invalid and "invalid" or tostring(c.addr or "")
+end
+
+local function tcEditEvents(args, t)
+  local r = tcNth(t, "TimeRange", args.range or 1, "time range")
+  local st = tcNth(r, nil, args.subtrack, "subtrack")
+  if safeCall(st, "GetClass") ~= "CmdSubTrack" then raise("[unsupported] subtrack " .. tostring(args.subtrack) .. " is a " .. tostring(safeCall(st, "GetClass")) .. ", not a command subtrack") end
+  local changes, removes = args.changes or {}, args.removes or {}
+  if type(changes) ~= "table" or type(removes) ~= "table" or #changes + #removes == 0 then raise("[bad-args] changes or removes must be a non-empty list") end
+  local before = st:Count()
+  if tonumber(args.count) ~= before then raise(string.format("[changed] the subtrack has %d events, %s expected", before, tostring(args.count))) end
+  local used, extras = {}, {}
+  local function at(what, i, x)
+    local index = type(x) == "table" and tonumber(x.index)
+    if not index or index ~= math.floor(index) or index < 1 or index > before then raise(string.format("[bad-args] %s[%d].index must be 1 to %d", what, i, before)) end
+    if used[index] then raise(string.format("[bad-args] %s[%d]: event %d is named twice", what, i, index)) end
+    used[index] = true
+    local e = st:Ptr(index)
+    if not isHandle(e) or safeCall(e, "GetClass") ~= "CmdEvent" then raise(string.format("[not-found] event %d is not a command event", index)) end
+    local now = tcEvent(e, index)
+    if type(x.was) ~= "table" or now.raw == nil or now.raw ~= tonumber(x.was.raw) or now.token ~= x.was.token or now.status ~= x.was.status or tcCueKey(now.cue) ~= x.was.cue then
+      raise(string.format("[changed] event %d is %s at %s (cue %s), not what was read before", index, tostring(now.token), tostring(now.raw), tcCueKey(now.cue)))
+    end
+    -- 0.64.0: what the packed read leaves out, for the caller to name before the event goes.
+    if args.check == true then extras[#extras + 1] = { index = index, executeCommand = now.executeCommand, fadeOverride = now.fadeOverride, note = now.note } end
+    return e, index
+  end
+  local plan, drop = {}, {}
+  for i, x in ipairs(changes) do
+    local e, index = at("changes", i, x)
+    local raw, cue
+    if x.raw ~= nil then
+      raw = tonumber(x.raw)
+      if not raw or raw ~= math.floor(raw) or raw < 0 then raise(string.format("[bad-args] changes[%d].raw must be a non-negative integer", i)) end
+    end
+    if x.cue ~= nil then
+      local list = objectList(tostring(x.cue))
+      cue = list and list[1]
+      if not isHandle(cue) or safeCall(cue, "GetClass") ~= "Cue" then raise(string.format("[not-found] changes[%d].cue %s is not a cue", i, tostring(x.cue))) end
+    end
+    if raw == nil and cue == nil then raise(string.format("[bad-args] changes[%d] needs raw or cue", i)) end
+    plan[i] = { event = e, index = index, raw = raw, cue = cue }
+  end
+  for i, x in ipairs(removes) do
+    local _, index = at("removes", i, x)
+    drop[i] = index
+  end
+  table.sort(drop, function(a, b) return a > b end)
+  if args.check == true then return { action = "edit_events", checked = #plan + #drop, extras = emptyArray(extras) } end
+  for i, p in ipairs(plan) do
+    local okS, err = pcall(function()
+      if p.raw then p.event:Set("RawTime", p.raw) end
+      if p.cue then p.event:Set("CueDestination", p.cue) end
+    end)
+    if not okS then raise({ code = "partial", message = string.format("event %d could not be changed: %s", p.index, tostring(err)), changed = i - 1, removed = 0 }) end
+  end
+  for i, index in ipairs(drop) do
+    local okR, err = pcall(st.Delete, st, index)
+    -- The count, not the return value, says whether the event went. No second try: it could take the next event.
+    local left = st:Count()
+    if not okR or left ~= before - i then
+      raise({ code = "partial", message = string.format("event %d was not removed (%d events, %d expected)%s", index, left, before - i, okR and "" or ": " .. tostring(err)), changed = #plan, removed = i - 1 })
+    end
+  end
+  return { action = "edit_events", changed = #plan, removed = #drop, count = st:Count() }
 end
 
 -- One structural step per request (see above). Every argument is checked before anything is appended.
 ops["timecode.edit"] = function(args)
   local action = args.action
-  if action ~= "add_group" and action ~= "add_track" and action ~= "set_target" and action ~= "add_events" then raise("[bad-args] action must be add_group, add_track, set_target or add_events") end
+  if action ~= "add_group" and action ~= "add_track" and action ~= "set_target" and action ~= "add_events" and action ~= "edit_events" then raise("[bad-args] action must be add_group, add_track, set_target, add_events or edit_events") end
   local tc = tcShow(args.timecode)
   if action == "add_group" then
     local g = tc:Append("TrackGroup")
@@ -8245,7 +8810,7 @@ ops["timecode.edit"] = function(args)
     end
     return { action = action, added = added }
   end
-  raise("[bad-args] action must be add_group, add_track, set_target or add_events")
+  return tcEditEvents(args, t)
 end
 end
 
@@ -8291,6 +8856,74 @@ local function errorReply(id, opName, err)
   return encode({ id = id, ok = false, error = firstLine, code = code, detail = detail })
 end
 
+function state._busyError(guard, busy)
+  return { code = "busy", message = string.format("%s is refused while input ownership is active: %s. Reads stay available; the owner ends its interaction (input.end), releases its keys, or the sequence finishes first",
+                                                   guard, tostring(busy.description)), reason = busy.reason, owner = busy.owner, interaction = busy.interaction, sequence = busy.sequence, hold = busy.hold, remainingMs = busy.remainingMs,
+            module = busy.module, device = busy.device, control = busy.control }
+end
+
+-- batch (0.63.0): small requests one after the other within one frame, each exactly as if it had been sent alone (the same
+-- admission, too). A client that waits for every reply pays a console frame per request; a recipe line is about five.
+-- args: { steps = [{ op, args, expect? }] (at most 200), stopOnError? (default true), budgetMs? (default 100) }
+-- -> { replies = [{ ok, result | error, code, detail }] }: as many as were run. It ends early once budgetMs are used, and
+-- with stopOnError after the first step that did not go through: an error, a command the console did not answer with OK,
+-- or a set that does not read back as `expect`. The steps after it were not run; the client decides whether to go on.
+do -- (a block: the 200-locals limit)
+local BATCH_OPS = { cmd = true, set = true, objects = true, children = true }
+local function readsAs(expect, got)
+  local a, b = tostring(expect):lower(), tostring(got == nil and "" or got):lower()
+  if a == b then return true end
+  local x, y = tonumber(a), tonumber(b)
+  return x ~= nil and y ~= nil and math.abs(x - y) < 1e-3
+end
+ops.batch = function(args, ctx)
+  local steps = args.steps
+  if type(steps) ~= "table" or #steps == 0 or #steps > 200 then raise("[bad-args] args.steps (1 to 200) is required") end
+  for i, s in ipairs(steps) do
+    if type(s) ~= "table" or not BATCH_OPS[s.op or ""] then raise("[bad-args] step " .. i .. ": op must be cmd, set, objects or children") end
+  end
+  local budget = math.max(1, math.min(tonumber(args.budgetMs) or 100, 1000)) / 1000
+  local stop = args.stopOnError ~= false
+  local replies, started = {}, now()
+  for i, s in ipairs(steps) do
+    local reply, clean
+    local busy = GUARDED_OPS[s.op] and inputBusy()
+    if busy then
+      local e = state._busyError(GUARDED_OPS[s.op], busy)
+      reply = { ok = false, error = "[busy] " .. e.message, code = "busy", detail = e }
+    else
+      local okR, result = xpcall(function() return ops[s.op](s.args or {}, ctx) end, debug.traceback)
+      if okR then
+        reply = { ok = true, result = result }
+        if s.op == "cmd" then clean = tostring(result.feedback):upper() == "OK"
+        elseif s.op == "set" and s.expect ~= nil then clean = result.readOk ~= false and readsAs(s.expect, result.value)
+        else clean = true end
+      else
+        -- As errorReply: one line, its [code], and the module's table when the op raised one.
+        local isTable = type(result) == "table"
+        local msg = tostring(isTable and (result.message or result.code) or result):match("^([^\n]*)")
+        local code = isTable and result.code or msg:match("^%[([%w%-%.]+)%]")
+        if isTable and code then msg = "[" .. tostring(code) .. "] " .. msg end
+        reply = { ok = false, error = msg, code = code, detail = isTable and result or nil }
+      end
+    end
+    replies[i] = reply
+    -- Converted here: inside the list of replies an answer would be cut at the depth limit it fits alone.
+    if reply.result ~= nil then
+      local safe = toJsonSafe(reply.result)
+      if type(safe) == "table" then
+        local mt = getmetatable(safe)
+        setmetatable(safe, { __jsonsafe = true, __jsontype = type(mt) == "table" and mt.__jsontype or nil })
+      end
+      reply.result = safe
+    end
+    if stop and not clean then break end
+    if now() - started >= budget then break end
+  end
+  return { replies = emptyArray(replies) }
+end
+end
+
 local function handleLine(client, line)
   state.requests = state.requests + 1
   local okD, req = pcall(json.decode, line)
@@ -8309,9 +8942,7 @@ local function handleLine(client, line)
   if guard then
     local busy = inputBusy()
     if busy then
-      local e = { code = "busy", message = string.format("%s is refused while input ownership is active: %s. Reads stay available; the owner ends its interaction (input.end), releases its keys, or the sequence finishes first",
-                                                         guard, tostring(busy.description)), reason = busy.reason, owner = busy.owner, interaction = busy.interaction, sequence = busy.sequence, hold = busy.hold, remainingMs = busy.remainingMs,
-                  module = busy.module, device = busy.device, control = busy.control }
+      local e = state._busyError(guard, busy)
       return errorReply(id, req.op, e)
     end
   end
@@ -8320,6 +8951,17 @@ local function handleLine(client, line)
     return encode({ id = id, ok = true, result = toJsonSafe(result) })
   end
   return errorReply(id, req.op, result)
+end
+
+-- Whether a request only read: the next one may be answered in the same frame (serviceClients).
+state._onlyReads = function(line)
+  local ok, req = pcall(json.decode, line)
+  if not ok or type(req) ~= "table" then return false end
+  if req.op == "batch" and type(req.args) == "table" and type(req.args.steps) == "table" then
+    for _, s in ipairs(req.args.steps) do if type(s) ~= "table" or state._opClass[s.op or ""] ~= "read" then return false end end
+    return true
+  end
+  return state._opClass[req.op or ""] == "read"
 end
 
 state._handleLine = handleLine  -- exposed for local testing
@@ -8338,7 +8980,7 @@ state._opClass = {
   -- Core & inspection reads
   ping = "read", modules = "read", api = "read",
   object = "read", children = "read", objects = "read", dump = "read",
-  getfader = "read", executor = "read", executors = "read",
+  getfader = "read", ["cue.sheet"] = "read", executor = "read", executors = "read", ["executor.references"] = "read",
   fixtureAttributes = "read", programmer = "read", fixtureOutput = "read", dmx = "read", cueContents = "read",
   ["feedback.describe"] = "read", ["feedback.read"] = "read", ["feedback.context"] = "read", ["feedback.watch"] = "read", ["feedback.unwatch"] = "read",
   ["undo.list"] = "read",
@@ -8349,12 +8991,12 @@ state._opClass = {
   ["bitmap.list"] = "read", ["dmx.output"] = "read", ["vars.get"] = "read",
   tags = "read", ["tags.of"] = "read", ["show.files"] = "read", ["dialog.read"] = "read",
   ["recipe.editState"] = "read", ["osc.read"] = "read",
-  ["group.read"] = "read", ["selection.grid"] = "read", ["preset.read"] = "read", ["preset.context"] = "read", ["timecode.read"] = "read",
+  ["group.read"] = "read", ["selection.grid"] = "read", ["preset.read"] = "read", ["cue.values"] = "read", ["preset.context"] = "read", ["timecode.read"] = "read",
   -- Cleanup & disk-only file I/O (intentionally unguarded)
   stop = "cleanup", ["undo.close"] = "cleanup",
   ["patch.libraryAdd"] = "file-io",
-  -- Conditional guard (inline inputBusy() when not previewing)
-  ["undo.undo"] = "conditional",
+  -- Conditional guard (inline inputBusy(): undo.undo when not previewing, batch per step)
+  ["undo.undo"] = "conditional", batch = "conditional",
   -- Input & continuous-control modules (own admission)
   ["input.open"] = "input", ["input.renew"] = "input", ["input.close"] = "input",
   ["input.begin"] = "input", ["input.extend"] = "input", ["input.end"] = "input",
@@ -8434,11 +9076,37 @@ local function lineOp(line)
   local ok, req = pcall(json.decode, line)
   return ok and type(req) == "table" and type(req.op) == "string" and req.op or nil
 end
+-- Read after read (0.64.0): a client that waits for each reply would get one per frame. After a frame in which requests only
+-- read, the loop waits LINGER_WAIT for the next line and answers it in the same frame, LINGER_FRAME in all. After anything
+-- else the frame ends as before, because the console applies some changes a frame later. Off while keys or controls are held.
+local LINGER_WAIT, LINGER_FRAME = 0.003, 0.012
+local serviceOnce
 serviceClients = function()
+  local started = now()
+  local wrote, served = serviceOnce()
+  while served > 0 and not wrote and socket.select and not state.stopRequested do
+    local left = LINGER_FRAME - (now() - started)
+    if left <= 0 or #state.clients == 0 or inputBusy() then return end
+    local socks = {}
+    for i, c in ipairs(state.clients) do
+      if c.pending then return end
+      socks[i] = c.sock
+    end
+    local ok, ready = pcall(socket.select, socks, nil, math.min(LINGER_WAIT, left))
+    if not ok or type(ready) ~= "table" or #ready == 0 then return end
+    wrote, served = serviceOnce(true)
+  end
+end
+-- more: another round in the same frame; the frame's key gate stays as it is. Returns whether a request did more than read,
+-- and how many were answered.
+serviceOnce = function(more)
+  local wrote, served = false, 0
+  if not more then
   state.keyFrame = state.serviceKeyFrame or false
   state.serviceKeyFrame = false
+  end
   local n = #state.clients
-  if n == 0 then return end
+  if n == 0 then return wrote, served end
   state.clientCursor = ((state.clientCursor or 0) % n) + 1
   local order = {}
   for k = 0, n - 1 do order[#order + 1] = state.clients[((state.clientCursor - 1 + k) % n) + 1] end
@@ -8454,6 +9122,8 @@ serviceClients = function()
         if full ~= "" then
           if state.keyFrame and KEY_OPS[lineOp(full) or ""] then cl.pending = full; break end
           local response = handleLine(cl, full)
+          served = served + 1
+          if not wrote and not state._onlyReads(full) then wrote = true end
           if not sendAll(cl.sock, response .. "\n") then closed = true; break end
         end
       else
@@ -8469,6 +9139,7 @@ serviceClients = function()
       if state.clients[i] == cl then closeClient(i); log("client disconnected (%d total)", #state.clients) end
     end
   end
+  return wrote, served
 end
 end
 state._serviceClients = serviceClients  -- exposed for local testing

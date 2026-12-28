@@ -74,6 +74,36 @@ export class FakeBridge {
     return this;
   }
 
+  /**
+   * Answer `batch` like bridge 0.63.0: the steps run through their own handlers, in order, and it ends after the first
+   * that did not go through (stopOnError), or after `perRequest` steps (a used up budget). Each step is recorded in
+   * `requests` too, with the id of its batch.
+   */
+  withBatch(perRequest = 1000): this {
+    this.batchSteps = perRequest;
+    return this.on("batch", async (args, req) => {
+      const replies: unknown[] = [];
+      for (const s of (args.steps as Array<{ op: string; args: Record<string, unknown>; expect?: string }>).slice(0, perRequest)) {
+        const one = { id: `${req.id}+`, op: s.op, args: s.args };
+        this.requests.push(one);
+        let clean = false;
+        try {
+          const handler = this.handlers.get(s.op) ?? this.handlers.get("*");
+          if (!handler) throw new Error(`unknown op '${s.op}'`);
+          const result = (await handler(s.args, one)) as { feedback?: unknown; value?: unknown } | typeof SILENT;
+          if (result === SILENT) return SILENT;
+          replies.push({ ok: true, result });
+          const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase() || Math.abs(Number(a) - Number(b)) < 1e-3;
+          clean = s.op === "cmd" ? result.feedback === "OK" : s.op !== "set" || s.expect === undefined || ((result as { readOk?: boolean }).readOk !== false && same(s.expect, String(result.value ?? "")));
+        } catch (err) {
+          replies.push({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+        if (!clean && args.stopOnError !== false) break;
+      }
+      return { replies };
+    });
+  }
+
   /** Convenience: answer "cmd" requests with a feedback string chosen per command. */
   onCommand(feedback: (command: string) => string | typeof SILENT): this {
     return this.on("cmd", (args) => {
@@ -85,7 +115,11 @@ export class FakeBridge {
   reset(): void {
     this.requests.length = 0;
     this.handlers.clear();
+    if (this.batchSteps) this.withBatch(this.batchSteps);
   }
+
+  /** withBatch survives a reset. */
+  private batchSteps = 0;
 
   /** Commands sent through "cmd", in order. */
   get commands(): string[] {

@@ -71,6 +71,7 @@ async function startServer(extraEnv: Record<string, string> = {}): Promise<Clien
     GMA3_BRIDGE_HOST: "127.0.0.1",
     GMA3_BRIDGE_PORT: String(bridgePort),
     GMA3_BRIDGE_TIMEOUT_MS: "300",
+    GMA3_CHANGE_LOG: "0",
     GMA3_OSC_HOST: "127.0.0.1",
     GMA3_OSC_PORT: String(oscPort),
     GMA3_HELP_DIR: path.join(root, "test", "no-such-manual"),

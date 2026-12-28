@@ -111,7 +111,14 @@ the same, as presets they are preset 20 and preset 2. A string with quotes insid
 
 ## `gma3_store_recipe_cues`
 
-`{sequence, mode: "replace" | "append", cues: [{cue, part?, name?, note?, lines: [line, ...]}], cook?, replace_uncooked?,
+Per cue it also takes `fade`, `delay`, `out_fade`, `out_delay`, `snap_delay`, `transition` (part 0) and `at`, the time of the cue in
+the timecode show named by the call's `timecode` (with `fps` for a frame count). The lines are written first; then the times go
+through `gma3_edit_cues` and the timecode events through `gma3_edit_timecode` (the cue's one event is moved and keeps its action, or a new one is added as go or
+goto, whichever fits: see [timecode](timecode.md#the-things-to-know-first)),
+each with its own checks and read-back. The timecode show is checked before anything is sent, and neither step runs when the
+lines did not arrive.
+
+`{sequence, mode: "replace" | "append", cues: [{cue, part?, name?, note?, lines: [line, ...]}], create_missing?, cook?, replace_uncooked?,
 verify_cook?, preview?, stop_on_failure?, detail?}`. A line is `{selection, values, matricks?, name?, enabled?,
 selection_mode?, x?, y?, z?}` with the fields of `gma3_edit_recipe` add. `x`, `y`, `z` are the line's own MAtricks columns:
 the axis settings of [`gma3_configure_matricks`](groups.md#gma3_matricks-and-gma3_configure_matricks) (`wings`, `blocks`,
@@ -155,24 +162,42 @@ and a cook at the end. This tool checks the references once, writes per cue part
      lines that were there before unchanged (append), the name and the note (exactly). The item's line has the count and
      only the mismatches.
 
+   With bridge 0.63.0 a part's steps go out together (`batch`): one request up to each new or deleted line, one for the rest
+   of it, each ending at the first step that does not go through.
    A part's steps stop at its first failure; what was sent stays (nothing is undone or retried) and its summary says
    which step stopped it. Other parts go on unless `stop_on_failure: true`; a request without a reply stops the rest
    of the call.
-5. `cook` (a `gma3_cook_recipes` mode), only when every part was written and matched: each part is cooked with
-   `gma3_cook_recipes` (its inspection, its `replace_uncooked` refusal and, unless `verify_cook: false`, its read-back),
-   one after the other. A cook that does not succeed leaves the call `partial`; the parts stay written.
+5. `cook` (a `gma3_cook_recipes` mode), only when every part was written and matched: the `Cook` commands go out together,
+   then one small read per part takes the console's own word for it: each line's FailedCookedPart (a mismatch, but GroupPartlyCooked, usual with mixed fixture types, is a warning) and
+   EmptyLastCooking (a warning; a mismatch when no line gave values), whether the part holds data and, after overwrite, no data that no recipe made. No preset
+   and no value is read; `remove`, and a part that holds other values besides, get the full check. With `replace_uncooked: true` the values that are
+   replaced or deleted are not listed. What could not be read makes the cook `unavailable`, never matched. `verify_cook: true` cooks part by part with `gma3_cook_recipes` instead and compares every value
+   with the prediction (slow). So does a merge or overwrite of an existing cue without `replace_uncooked: true`, which is
+   refused while the part holds uncooked values. `verify_cook: false` reads nothing. A cook that does not succeed leaves the call `partial`; the parts stay written.
 
 `preview: true` runs steps 1–3 and returns the plan per part (lines before, deletions, lines, requests, `alreadyDone`;
 `detail: true` every command and write). The call sends progress notifications when the client asks for them: one
 unit per part written, then one per part cooked ([reference](../reference.md#long-calls-progress-and-client-timeouts)). No `exclusive`: like `gma3_edit_recipe`, nothing goes through the programmer, the selection
 or Preview. Phaser recipe lines (`PhaserRecipe`, e.g. in the Show Start's phaser presets) are out of scope.
 
+**New cues.** `create_missing: true` creates the cues that do not exist yet with one `Store Sequence S Cue a + b
+/NoConfirmation` (which also creates the sequence) before any line is written, and checks that each is there without
+lines. Store writes the programmer into a cue, so the call is refused unless the programmer was read completely, is empty
+and the console is in Normal, and unless the store preferences take only the programmer's active values (StoreSource
+Programmer, ChannelFilter not All, StoreLook off). A new cue that holds values after the Store stops the call. Only cues are created, not parts above 0. If a cue does not appear, no line is written; the
+cues that were created stay. The result lists them in `createdCues`; when their lines then fail, the outcome is `partial`. Verified on a console (onPC 2.5.1): three new
+cues with lines in one call, each cooked and read back.
+
 ## `gma3_cook_recipes`
 
-`{target: {preset} | {sequence, cue?, part?}, mode, replace_uncooked?, preview?, verify?}`.
+`{target: {preset} | {sequence, cue?, part?}, mode, replace_uncooked?, preview?, verify?, detail?}`.
+
+With 20 or more targets each one is listed in short (counts, and the uncooked values it would replace or delete), and
+warnings that differ only in their target are listed once; `detail: true` returns everything. The `Cook` command's reply
+timeout is the request timeout plus 50 ms per target.
 
 1. `find_targets`: the presets or cue parts the scope reaches that hold recipe lines (a sequence: every cue part with
-   lines, at most 200). For each target:
+   lines, at most 2000). For each target:
    - the lines with their members and problems;
    - the coverage before;
    - the predicted cooked coverage: each enabled standard line with a group and a preset gives the group's fixtures
@@ -187,7 +212,7 @@ or Preview. Phaser recipe lines (`PhaserRecipe`, e.g. in the Show Start's phaser
      fixture type could not be read, a values preset read only in part (its group's fixtures), and a group with
      unreadable or unread members (every uncooked value of the target). These are named in `warnings`.
 2. `check_complete`: the cook is refused, whatever `replace_uncooked` says, when the inspection did not see everything
-   the command reaches: more than 200 cue parts with recipes, a sequence or cue whose cues or parts could not all be
+   the command reaches: more than 2000 cue parts with recipes, a sequence or cue whose cues or parts could not all be
    listed, a target whose lines or data were read only in part. The reasons are listed in `incomplete`; cook a smaller
    scope. A preview still returns the plan.
 3. `check_uncooked`: merge and overwrite are refused while they would replace or delete uncooked values, unless
@@ -388,3 +413,13 @@ read-back tells cooked values apart by their step presets.
 bridge 0.24.0. It uses Sequence 906, Groups 910–911, Presets 23.931 and 4.931, the fixtures 401–404
 (`GMA3_LIVE_RECIPE_FIXTURES`) and the presets 4.4 and 1.11 (`GMA3_LIVE_RECIPE_COLOR`, `_DIMMER`), refuses to run when
 those objects exist, and deletes them at the end.
+
+## `gma3_swap_preset`
+
+`{sequence, preset: "6.1", with: "6.3", cues | from / to | all_cues, groups?, preview?}`: every standard recipe line of
+the chosen cues whose values are `preset` gets `with`, each through `gma3_edit_recipe` (`set`), read back, stopping at the
+first failure. All cues are read before anything is sent; an unreadable or missing cue refuses the call. The console cooks
+an edited line itself a moment later, so the cues' stored values are read for up to about 3 s until they come from the new
+preset. A cue that keeps old ones is named and the outcome is `partial`; one without new values is named and the verification
+is `unavailable`. Phaser recipe lines are not looked at; cues that hold some are named. Values that hold the old preset outside a
+recipe line are not changed and are named. Presets of two pools are refused without `other_pool: true`.

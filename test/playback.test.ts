@@ -2,6 +2,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
 import { SILENT } from "./helpers/fake-bridge.ts";
+import { registerExecutorTools } from "../src/tools/executors.ts";
 import { registerPlaybackTools, functionName, lockState, EXECUTOR_FUNCTIONS } from "../src/tools/playback.ts";
 import { ValidationError } from "../src/validate.ts";
 
@@ -179,7 +180,7 @@ function pick(all: Record<string, unknown>, fields: string[]): Record<string, un
 let h: Harness;
 let con: Console;
 before(async () => {
-  h = await startHarness(registerPlaybackTools);
+  h = await startHarness((server, ctx) => { registerPlaybackTools(server, ctx); registerExecutorTools(server, ctx); });
 });
 after(async () => {
   await h.close();
@@ -195,6 +196,58 @@ const sets = () => h.fake.requests.filter((r) => r.op === "set").map((r) => `${r
 // ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
+
+test("configure_executor executors: one call for many; defaults, a misspelt setting and a double are checked first", async () => {
+  const { result, isError } = await h.callJson("gma3_configure_executor", { page: 1, key_press: "Toggle", executors: [{ executor: 201 }, { executor: 202, key_press: "Flash" }, { page: 2, executor: 305 }] });
+  assert.equal(isError, false, JSON.stringify(result));
+  assert.deepEqual(sets(), ["Page 1.201 KeyPress=Toggle", "Page 1.202 KeyPress=Flash", "Page 2.305 KeyPress=Toggle"]);
+  h.fake.requests.length = 0;
+  for (const [args, re] of [
+    [{ page: 1, executors: [{ executor: 201, key: "Flash" }] }, /unrecognized.*key/i],
+    [{ page: 1, key_press: "Go+", executors: [{ executor: 201 }, { executor: 201 }] }, /listed more than once/],
+    [{ page: 1, executor: 201, executors: [{ executor: 202 }] }, /give executor in each item/],
+    [{ page: 1, executors: [{ executor: 201, key_press: "Flash", preview: "true" }] }, /preview/],
+  ] as const) {
+    const bad = await h.callJson("gma3_configure_executor", args);
+    assert.equal(bad.isError, true);
+    assert.match(JSON.stringify(bad.result), re);
+  }
+  assert.equal(h.fake.requests.length, 0);
+});
+
+test("assign_to_executor sets the functions given with it, in one operation", async () => {
+  const assign = () => h.fake.on("cmd", (args) => {
+    const m = String(args.command).match(/^Assign Sequence (\d+) At Page (\d+)\.(\d+)$/)!;
+    con.exec(Number(m[2]), Number(m[3]), Number(m[1]));
+    return { command: args.command, feedback: "OK" };
+  });
+  assign();
+  con.exec(2, 110, 5);
+  con.pages.get(2)!.execs.delete(110);
+  const { result, isError } = await h.callJson("gma3_assign_to_executor", { page: 2, key_press: "Toggle", assignments: [{ sequence: 5, executor: 110 }, { sequence: 7, executor: 111, key_press: "Flash", fader: "Speed" }], detail: true });
+  assert.equal(isError, false, JSON.stringify(result));
+  assert.equal(result.verification.status, "matched", JSON.stringify(result.verification));
+  assert.deepEqual(sets(), ["Page 2.110 KeyPress=Toggle", "Page 2.111 KeyPress=Flash", "Page 2.111 Fader=Speed"]);
+
+  // Already assigned and already set: nothing is sent.
+  h.fake.requests.length = 0;
+  const again = await h.callJson("gma3_assign_to_executor", { page: 2, sequence: 5, executor: 110, key_press: "toggle" });
+  assert.equal(again.result.outcome, "succeeded", JSON.stringify(again.result));
+  assert.equal(again.result.verification.status, "matched");
+  assert.deepEqual([sets(), h.fake.commands], [[], []]);
+
+  // A function that is none, or one for a macro: refused before the assignment.
+  for (const args of [{ sequence: 5, key_press: "Bogus" }, { macro: 3, key_press: "Go+" }]) assert.ok((await h.callJson("gma3_assign_to_executor", { page: 2, executor: 112, ...args })).result.validationErrors?.length);
+  assert.deepEqual(h.fake.commands, []);
+
+  // The console keeps the old function: assigned, but not a success.
+  con.refuse = { KeyPress: ["Black"] };
+  const kept = await h.callJson("gma3_assign_to_executor", { page: 2, sequence: 5, executor: 113, key_press: "Black" });
+  assert.equal(kept.isError, true);
+  assert.equal(kept.result.outcome, "partial");
+  assert.notEqual(kept.result.verification.status, "matched");
+  assert.match(kept.result.summary, /functions were NOT set/);
+});
 
 test("functionName matches case-insensitively and refuses functions that do not apply to the element", () => {
   assert.equal(functionName("key_press", "temp", EXECUTOR_FUNCTIONS.key_press.allowed), "Temp");
@@ -687,4 +740,24 @@ test("configure_executor watches the playback of the sequence the executor actua
   assert.deepEqual(result.playback, { activeBefore: true, activeAfter: true });
   const playbackReads = h.fake.requests.filter((r) => r.op === "object").map((r) => r.args.ref);
   assert.deepEqual(playbackReads, ["14.14.2.7.5", "14.14.2.7.5"]);
+});
+
+test("findReferencesWhere: one request with bridge 0.64.0, resumed; a problem makes only the strict scan incomplete", async () => {
+  const { findReferencesWhere } = await import("../src/tools/playback.ts");
+  h.fake.on("executor.references", (a) => (a.resume === 3 ? { refs: [[4, 201, "a.1"]], problems: ["page 5 has no readable number"], pages: 1, total: 3 } : { refs: [[1, 101, "a.1"], [2, 102, "b.2"]], problems: [], pages: 2, total: 3, next: 3 }));
+  const loose = await findReferencesWhere(h.bridge, (a) => a === "a.1", 500);
+  assert.deepEqual(loose.executors.map((x) => [x.page, x.executor]), [[1, 101], [4, 201]]);
+  assert.deepEqual([loose.complete, loose.requests, loose.pagesScanned], [true, 2, 3]);
+  const strict = await findReferencesWhere(h.bridge, () => true, 500, { failClosed: true });
+  assert.equal(strict.complete, false);
+  assert.match(strict.error!, /page 5/);
+  // In another data pool the scan is about the pages of that pool.
+  const { scopedBridge } = await import("../src/tools/datapool.ts");
+  const kids = h.fake.handlerFor("children")!;
+  h.fake.on("children", (a, req) => (a.ref === "DataPool 2" ? { total: 1, items: [{ name: "Pages", addr: "14.14.2.13" }] } : kids(a, req)));
+  h.fake.on("executor.references", (a) => ({ refs: a.ref === "14.14.2.13" ? [[1, 201, "a.1"]] : [], problems: [], pages: 1, total: 1 }));
+  assert.deepEqual((await findReferencesWhere(scopedBridge(h.bridge, 2), () => true, 500, { failClosed: true })).executors.map((x) => x.executor), [201]);
+  assert.deepEqual((await findReferencesWhere(h.bridge, () => true, 500)).executors, []);
+  h.fake.on("executor.references", () => { throw new Error("gone"); });
+  assert.deepEqual([(await findReferencesWhere(h.bridge, () => true, 500)).complete], [false]);
 });

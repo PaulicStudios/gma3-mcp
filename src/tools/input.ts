@@ -40,6 +40,7 @@ import {
   type StepResult,
   type Verification,
 } from "../results.js";
+import { errText, sleep } from "../util.js";
 
 // ---------------------------------------------------------------------------
 // Shared schema pieces
@@ -213,7 +214,6 @@ interface SequenceReport {
   [k: string]: unknown;
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Start a sequence and poll it until it is no longer running or `waitMs` elapsed. A timeout does not
@@ -628,7 +628,7 @@ export const registerInputTools: RegisterTools = (server, ctx) => {
 // ---------------------------------------------------------------------------
 
 function errorJson(err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
+  const message = errText(err);
   const detail = err instanceof BridgeError ? { code: err.code, dispatched: err.dispatched, detail: err.detail } : undefined;
   return { content: [{ type: "text" as const, text: detail ? JSON.stringify({ error: message, ...detail }) : message }], isError: true };
 }

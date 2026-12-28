@@ -55,6 +55,8 @@ const WORKFLOW_TOOLS = [
   "gma3_set_cue_trigger",
   "gma3_goto_cue",
   "gma3_delete_cue",
+  "gma3_swap_preset",
+  "gma3_change_log",
   "gma3_assign_to_executor",
   "gma3_label_executor",
   "gma3_fixture_attributes",
@@ -78,6 +80,7 @@ const WORKFLOW_TOOLS = [
   "gma3_patch_add",
   "gma3_patch_set",
   "gma3_patch_remove",
+  "gma3_patch_batch",
   // Grouping fixtures, retype and dialogs (bridge 0.42.0)
   "gma3_patch_move",
   "gma3_patch_retype",
@@ -126,6 +129,7 @@ const WORKFLOW_TOOLS = [
   // SB-03 presets
   "gma3_preset",
   "gma3_store_preset",
+  "gma3_clone_fixtures",
   // SB-04 phasers
   "gma3_build_phaser",
   "gma3_phaser_release",
@@ -144,7 +148,9 @@ const WORKFLOW_TOOLS = [
   "gma3_run_macro",
   "gma3_timecodes",
   "gma3_build_timecode",
+  "gma3_edit_timecode",
   "gma3_timecode_transport",
+  "gma3_stored_values",
   // Show analysis (read-only)
   "gma3_preset_usage",
   "gma3_cue_diff",
@@ -177,7 +183,7 @@ test("gma3_status reports the server build, and a server run from source carries
   assert.equal(status.bridge.connected, true);
   // SU-10: instructions on every start, without the stale warning on a current build.
   const instructions = client.getInstructions() ?? "";
-  assert.match(instructions, /Map from task to tools/);
+  assert.match(instructions, /Tools by task/);
   assert.doesNotMatch(instructions, /WARNING: this gma3-mcp server build is out of date/);
 });
 

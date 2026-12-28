@@ -20,7 +20,34 @@ import { prepareStorePreset, type PoolNames, type StorePresetArgs } from "./pres
 const OP = "store_preset";
 
 /** Fields of a preset item that describe its content rather than the store. */
-const CONTENT_KEYS = ["fixtures", "presets", "intensity", "values", "looks"] as const;
+const CONTENT_KEYS = ["fixtures", "presets", "intensity", "values", "looks", "table"] as const;
+/** Looks of one preset: positions mostly differ from lamp to lamp. */
+export const MAX_PRESET_LOOKS = 64;
+
+/** {attributes, unit?, rows: [[fixture, value, ...]]} as looks: one per set of values, null leaves an attribute out. */
+export function tableLooks(v: Validator, path: string, table: unknown): Array<Record<string, unknown>> {
+  const t = (table && typeof table === "object" && !Array.isArray(table) ? table : {}) as { attributes?: unknown; unit?: unknown; rows?: unknown };
+  const attributes = Array.isArray(t.attributes) ? t.attributes : [];
+  const extra = Object.keys(t).filter((k) => !["attributes", "unit", "rows"].includes(k));
+  if (extra.length) v.fail(`${path}: ${extra.join(", ")} not known (attributes, unit, rows)`);
+  if (!attributes.length || !Array.isArray(t.rows) || !t.rows.length) return v.fail(`${path} must be {attributes: ["Pan", "Tilt"], unit?, rows: [[fixture, value, value], ...]}`), [];
+  if (new Set(attributes.map((a) => String(a).toLowerCase())).size !== attributes.length) v.fail(`${path}.attributes: an attribute is listed twice`);
+  const looks = new Map<string, { fixtures: unknown[]; values: Array<Record<string, unknown>> }>();
+  const seen = new Set<string>();
+  t.rows.forEach((r, i) => {
+    const p = `${path}.rows[${i}]`;
+    if (!Array.isArray(r) || r.length !== attributes.length + 1) return void v.fail(`${p} must be [fixture, ${attributes.join(", ")}]`);
+    if (r.slice(1).some((x) => x !== null && typeof x !== "number")) return void v.fail(`${p}: values must be numbers (null leaves the attribute out)`);
+    for (const id of v.check(() => expandFixtures(`${p}[0]`, r[0])) ?? []) seen.has(id) ? v.fail(`${p}: fixture ${id} is in the table twice`) : seen.add(id);
+    const values = attributes.flatMap((attribute, j) => (r[j + 1] === null ? [] : [{ attribute, value: r[j + 1], ...(t.unit !== undefined ? { unit: t.unit } : {}) }]));
+    if (!values.length) return void v.fail(`${p} has no value`);
+    const key = JSON.stringify(r.slice(1));
+    const same = looks.get(key);
+    if (same) same.fixtures.push(r[0]);
+    else looks.set(key, { fixtures: [r[0]], values });
+  });
+  return [...looks.values()];
+}
 
 interface PresetItem {
   preset: string;
@@ -67,10 +94,22 @@ export function validatePresetItems(items: Array<Record<string, unknown>>): { it
       ids?.forEach((id) => scope.add(id));
       return { ...l, fixtures: ids ? selectionOf(list as unknown[]) : undefined };
     };
+    if (raw.table !== undefined) {
+      if (raw.looks !== undefined || raw.presets !== undefined || raw.intensity !== undefined || raw.values !== undefined) v.fail(`${path}: give table (its rows name the fixtures), or looks / fixtures / presets / intensity / values, not both`);
+      const listed = raw.fixtures === undefined ? undefined : idsOf(v, `${path}.fixtures`, raw.fixtures);
+      raw = { ...raw, looks: tableLooks(v, `${path}.table`, raw.table), fixtures: undefined, table: undefined };
+      if (!(raw.looks as unknown[]).length) return;
+      // fixtures next to a table says the same thing twice; accepted when it does.
+      if (listed) {
+        const rows = new Set((raw.looks as Array<{ fixtures?: unknown[] }>).flatMap((l) => (l.fixtures ?? []).flatMap((f) => { try { return expandFixtures("table", f); } catch { return []; } })));
+        const odd = [...new Set([...listed.filter((x) => !rows.has(x)), ...[...rows].filter((x) => !listed.includes(x))])];
+        if (odd.length) v.fail(`${path}: fixtures and the table's rows name different fixtures (${odd.slice(0, 8).join(", ")}${odd.length > 8 ? ", ..." : ""}); the rows are enough, leave fixtures out`);
+      }
+    }
     const content: Record<string, unknown> = Object.fromEntries(CONTENT_KEYS.filter((k) => raw[k] !== undefined).map((k) => [k, raw[k]]));
     if (Array.isArray(raw.looks)) content.looks = (raw.looks as Array<Record<string, unknown>>).map((l, j) => toLook(l ?? {}, `${path}.looks[${j}]`, raw.fixtures));
     else if (raw.fixtures !== undefined || content.presets !== undefined || content.intensity !== undefined || content.values !== undefined) Object.assign(content, toLook(content, path, raw.fixtures));
-    const looks = validateLooks(v, content, path, undefined);
+    const looks = validateLooks(v, content, path, undefined, false, MAX_PRESET_LOOKS);
     const store: StorePresetArgs = {
       ...(Object.fromEntries(Object.entries(raw).filter(([k]) => !(CONTENT_KEYS as readonly string[]).includes(k))) as unknown as StorePresetArgs),
       fixtures: [...scope],

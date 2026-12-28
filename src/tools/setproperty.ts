@@ -16,7 +16,11 @@
  *   typed tool that checks it.
  */
 import type { Gma3Bridge } from "../bridge.js";
-import { readFields } from "./common.js";
+import { stepFromError } from "../results.js";
+import { answeredBy, sendMany, type Reply, type SmallRequest } from "../requestmany.js";
+import { isNotFoundError, readFields } from "./common.js";
+import { fixtureRuns } from "./groups.js";
+import { errText } from "../util.js";
 
 const LOCK_FIELDS = ["Lock", "SystemLocked"];
 
@@ -59,7 +63,8 @@ export function comparePlain(got: unknown, want: string | number | boolean, prop
   const w = String(want).trim();
   if (typeof want === "number" || /^-?\d+(\.\d+)?$/.test(w)) {
     const n = Number(w);
-    if (typeof raw === "number") return Math.abs(raw - n) < 1e-6 ? "match" : "differs";
+    // A time reads "2.000000" and is stored as 2 x 2^24 (a timecode range's Offset).
+    if (typeof raw === "number") return Math.abs(raw - n) < 1e-6 || (raw === Math.round(n * 16777216) && Number(a) === n) ? "match" : "differs";
     // "2.500" for 2.5, "60.00 BPM" for 60.
     const m = a.trim().match(/^(-?\d+(?:\.\d+)?)\s*([a-z%°]*)$/i);
     if (!m) return "reformatted";
@@ -81,8 +86,8 @@ export interface SetPropertyArgs {
   value: string | number | boolean;
 }
 
-/** Set, read back, compare. failed: the read-back is not the requested value (kept, another value, or unknown). */
-export async function setPropertyChecked(bridge: Gma3Bridge, args: SetPropertyArgs): Promise<{ result: Record<string, unknown>; failed: boolean }> {
+/** Set, read back, compare. failed: the read-back is not the requested value (kept, another value, or unknown); uncertain: there was no read-back. */
+export async function setPropertyChecked(bridge: Gma3Bridge, args: SetPropertyArgs): Promise<{ result: Record<string, unknown>; failed: boolean; uncertain?: true }> {
   const { ref, property, value } = args;
   // Setting a lock itself: that field is not what blocks the write, and Lock reads "" when unlocked.
   const lockField = LOCK_FIELDS.find((f) => f.toLowerCase() === property.toLowerCase());
@@ -113,7 +118,7 @@ export async function setPropertyChecked(bridge: Gma3Bridge, args: SetPropertyAr
   if (got === undefined || got === null) {
     // No value with readOk: the property is empty (a cleared reference reads nil). Without readOk the read failed.
     if (res.readOk === true) return unverified(`${property} of ${ref} reads nothing after the write (an empty property, such as a cleared reference); this tool does not judge it`, REFERENCE_HINT);
-    return { result: { ...base, verification: "failed", verified: false, error: `${property} of ${ref} could not be read back after the write${typeof res.readError === "string" ? ` (${res.readError})` : ""}; whether the console applied ${JSON.stringify(value)} is unknown` }, failed: true };
+    return { result: { ...base, verification: "failed", verified: false, error: `${property} of ${ref} could not be read back after the write${typeof res.readError === "string" ? ` (${res.readError})` : ""}; whether the console applied ${JSON.stringify(value)} is unknown` }, failed: true, uncertain: true };
   }
   const reformatted = REFORMATTED.find(([re]) => re.test(property));
   if (reformatted) return unverified(`the console stores ${property} in its own form, which this tool does not judge: it reads ${JSON.stringify(got)}`, reformatted[1]);
@@ -153,4 +158,144 @@ export async function setPropertyChecked(bridge: Gma3Bridge, args: SetPropertyAr
       ? `${property} of ${ref} reads ${JSON.stringify(got)} after the write (it was ${JSON.stringify(old)}), not ${JSON.stringify(value)}: the console put its own value in place of one it does not accept`
       : `${property} of ${ref} reads ${JSON.stringify(got)} after the write, not ${JSON.stringify(value)}; the value before could not be read, so whether the console applied it is unknown`;
   return { result: { ...base, verification: "failed", verified: false, error }, failed: true };
+}
+
+const MAX_WRITES = 300;
+
+/** "Fixture 101 Thru 104" as its objects; anything else is one object. The range is only read where the last word is a number. */
+export function expandRefs(refs: unknown): string[] {
+  if (!Array.isArray(refs) || !refs.length) throw new Error('refs must be a non-empty list ("Fixture 101 Thru 106", "Page 1.113")');
+  const out: string[] = [];
+  for (const r of refs) {
+    if (typeof r !== "string" || !r.trim() || /[+;\u0000-\u001f]/.test(r)) throw new Error(`refs: ${JSON.stringify(r)} is not one object or "<object> a Thru b"`);
+    const s = r.trim();
+    const m = s.match(/^((?:.*\s)?[A-Za-z]+\s+(?:\d+\.)?)(\d+)\s+thru\s+(\d+)$/i);
+    if (!m) {
+      if (/\bthru\b/i.test(s)) throw new Error(`refs: ${JSON.stringify(r)}: a range needs whole numbers ("Fixture 101 Thru 106")`);
+      out.push(s);
+      continue;
+    }
+    if (/\bcue\s+\d+\.$/i.test(m[1])) throw new Error(`refs: ${JSON.stringify(r)}: name the cues one by one; a cue number's decimals are no count`);
+    const [a, b] = [Number(m[2]), Number(m[3])];
+    if (b < a || b - a >= MAX_WRITES) throw new Error(`refs: ${JSON.stringify(r)} is not a range of 1 to ${MAX_WRITES} objects`);
+    for (let n = a; n <= b; n++) out.push(`${m[1]}${n}`);
+  }
+  return [...new Set(out)];
+}
+
+/** The reverse of expandRefs: "Fixture 107 Thru 112 + 301". */
+function compactRefs(refs: string[]): string {
+  const by = new Map<string, string[]>();
+  for (const r of refs) { const m = r.match(/^(.*\D)(\d+)$/); by.set(m ? m[1] : r, [...(by.get(m ? m[1] : r) ?? []), ...(m ? [m[2]] : [])]); }
+  return [...by].map(([p, ns]) => (ns.length ? `${p}${fixtureRuns(ns)}` : p)).join("; ");
+}
+
+/**
+ * The same properties on many objects: every object is read first (a missing one refuses the call), then each write runs
+ * and is checked as in the single form. Independent writes go on after a refused one; an unknown outcome stops the rest.
+ */
+export async function setPropertyMany(bridge: Gma3Bridge, raw: { refs?: unknown; property?: string; value?: string | number | boolean; properties?: Record<string, string | number | boolean>; detail?: boolean }): Promise<{ result: Record<string, unknown>; failed: boolean }> {
+  const refs = expandRefs(raw.refs);
+  if (raw.properties !== undefined && (raw.property !== undefined || raw.value !== undefined)) throw new Error("give property and value, or properties, not both");
+  const props = raw.properties ? Object.entries(raw.properties) : raw.property !== undefined && raw.value !== undefined ? [[raw.property, raw.value] as [string, string | number | boolean]] : [];
+  if (!props.length) throw new Error("give property and value, or properties {name: value}");
+  if (refs.length * props.length > MAX_WRITES) throw new Error(`${refs.length * props.length} writes; at most ${MAX_WRITES} per call`);
+  const missing: string[] = [];
+  let unreadable: unknown;
+  await sendMany(bridge, refs.map((ref) => ({ op: "objects" as const, args: { ref, fields: ["Name"], limit: 1 } })), (i, r) => {
+    if (!r.ok && !isNotFoundError(r.error)) { unreadable = r.error; return false; }
+    const item = r.ok ? (r.result as { items?: Array<{ invalid?: boolean }> } | null)?.items?.[0] : undefined;
+    if (!item || item.invalid) missing.push(refs[i]);
+    return true;
+  }, { stopOnError: false });
+  if (unreadable) throw unreadable;
+  if (missing.length) return { result: { verification: "failed", error: `not in the show: ${missing.join(", ")}; nothing was written` }, failed: true };
+  const problems: Array<Record<string, unknown>> = [];
+  let verified = 0;
+  let already = 0;
+  let unverified = 0;
+  let sent = 0;
+  const all: Array<Record<string, unknown>> = [];
+  let stopped: string | undefined;
+  const was = new Map<string, string[]>();
+  /** Already judged after its write, so the raw read that follows says nothing more. */
+  let judgedEarly: SetPropertyArgs | undefined;
+  let lastError: string | undefined;
+  const writes = props.flatMap(([property, value]) => refs.map((ref) => ({ ref, property, value })));
+  // As setPropertyChecked sends them for one write: the values before, the write, and the raw value.
+  const requests = writes.flatMap(({ ref, property, value }): SmallRequest[] => {
+    const lock = LOCK_FIELDS.some((f) => f.toLowerCase() === property.toLowerCase());
+    return [
+      { op: "objects", args: { ref, fields: lock ? LOCK_FIELDS : [property, ...LOCK_FIELDS], limit: 1 } },
+      { op: "set", args: { ref, property, value }, expect: String(value) },
+      { op: "objects", args: { ref, fields: [property], limit: 1, asText: false } },
+    ];
+  });
+  let replies: Reply[] = [];
+  const judge = async ({ ref, property, value }: SetPropertyArgs): Promise<boolean> => {
+    sent++;
+    try {
+      const { result: r, failed, uncertain } = await setPropertyChecked(answeredBy(bridge, ...replies), { ref, property, value });
+      if (raw.detail === true) all.push({ ref, property, before: r.before ?? null, reads: r.value ?? null, verification: r.verification });
+      if (failed) problems.push({ ref, property, reads: r.value ?? null, error: r.error });
+      if (uncertain) { stopped = `${ref} ${property} could not be read back, so whether it was applied is unknown; the writes after it were not sent`; return false; }
+      if (failed) return true;
+      if (r.verified === true) {
+        verified++;
+        const b = String(r.before ?? "");
+        if (text(r.before) === text(r.value)) already++;
+        else was.set(`${property}: ${JSON.stringify(b)}`, [...(was.get(`${property}: ${JSON.stringify(b)}`) ?? []), ref]);
+      } else {
+        unverified++;
+        problems.push({ ref, property, reads: r.value ?? null, unverified: r.note, ...(r.hint ? { hint: r.hint } : {}) });
+      }
+      return true;
+    } catch (err) {
+      const step = stepFromError("set", err, { op: "set" });
+      problems.push({ ref, property, error: step.error, outcome: step.status });
+      if (step.status !== "unknown") return true;
+      stopped = `${ref} ${property}: no answer, so whether it was applied is unknown; the writes after it were not sent`;
+      return false;
+    }
+  };
+  // The bridge ends a batch after a write that does not read back as asked, so nothing follows one that is judged unknown.
+  const done = await sendMany(bridge, requests, async (i, r) => {
+    replies.push(r);
+    // A write that raised, or without a value read back, is judged at once.
+    const w = writes[Math.floor(i / 3)];
+    const blind = i % 3 === 1 && (!r.ok || (r.result as { value?: unknown } | null)?.value === undefined || (r.result as { value?: unknown }).value === null);
+    if (!r.ok) lastError = errText(r.error);
+    if (i % 3 !== 2 && !blind) return true;
+    if (i % 3 === 2 && judgedEarly === w) { replies = []; return true; }
+    const go = await judge(w);
+    replies = [];
+    if (i % 3 === 1) judgedEarly = w;
+    return go;
+  });
+  if (done.lost) {
+    // The writes among the lost requests: each is the second of its three.
+    const from = Math.ceil((done.lost.from - 2) / 3);
+    const end = Math.floor((done.lost.to - 2) / 3);
+    if (end >= from) {
+      const first = writes[from];
+      sent = end + 1;
+      stopped = `no answer (${lastError}): whether the writes from ${first.ref} ${first.property} to ${writes[end].ref} ${writes[end].property}, sent together, were applied is unknown; nothing was sent after them`;
+    }
+  }
+  if (sent < writes.length && !stopped) stopped = `${lastError ?? "the bridge stopped answering"}; the writes after it were not sent`;
+  const total = refs.length * props.length;
+  const bad = problems.length - unverified;
+  return {
+    result: {
+      verification: bad || stopped ? "failed" : unverified ? "unverified" : "verified",
+      summary: `${verified} of ${total} write(s) read back as requested${already ? ` (${already} had the value before)` : ""}${unverified ? `, ${unverified} not judged` : ""}${bad ? `, ${bad} failed` : ""}${sent < total ? `, ${total - sent} not sent` : ""}.`,
+      // What was there before, so that a change can be taken back.
+      ...(was.size ? { before: Object.fromEntries([...was].map(([k, r]) => [k, compactRefs(r)])) } : {}),
+      ...(problems.length ? { problems: problems.slice(0, 40) } : {}),
+      ...(problems.length > 40 ? { notShown: problems.length - 40 } : {}),
+      ...(stopped ? { stopped } : {}),
+      ...(all.length ? { writes: all } : {}),
+    },
+    failed: bad > 0 || stopped !== undefined,
+  };
 }

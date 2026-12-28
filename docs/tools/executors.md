@@ -61,6 +61,7 @@ same call.
 | `executor` | integer | yes | Executor number on that page (see numbering above). |
 | `replace` | boolean, default `false` | no | Replace an executor that holds a different object. |
 | `label` | string | no | New name for the assigned sequence (see Names above). |
+| `key_press`, `key_unpress`, `ma_key_press`, `ma_key_unpress`, `fader`, `encoder`, `encoder_left`, `encoder_right` | string | no | Functions of the executor, set right after the assignment as [`gma3_configure_executor`](playback.md) does (sequences only). A name that is no function is refused before the assignment; one the console does not take makes the result `partial`. |
 | `verify` | boolean, default `true` | no | Read the executor (and the sequence, when labelled) back and compare. |
 
 Requests, in order (each is one step in the result):
@@ -94,6 +95,8 @@ current page.
 
 Result extras: `previous` and `resulting` (`{ empty, name, object: { name, class, addr, index } }`),
 `alreadyAssigned`, `replaced`, `command`, `sequenceName` (before), `sequenceNameAfter` (with label).
+
+`macro: <n>` instead of `sequence` assigns a macro (`Assign Macro <n> At Page <p>.<e>`), also per item of the batch form.
 
 ### Batch form (SU-12)
 

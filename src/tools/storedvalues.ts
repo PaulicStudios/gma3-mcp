@@ -10,13 +10,13 @@
  */
 import type { Gma3Bridge } from "../bridge.js";
 import type { ObjectRefInfo, PresetRead, PresetRow } from "./presets.js";
+import { errText } from "../util.js";
 
 type Row = Record<string, unknown>;
 
 /** The bridge that reads a cue Part with preset.read (GetPresetData on a Part, sb-05). */
 export const PART_DATA_BRIDGE = "0.24.0";
 
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** A failed preset.read on a Part, with what an older bridge needs. */
 export function partReadError(err: unknown): string {

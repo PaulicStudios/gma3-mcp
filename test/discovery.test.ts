@@ -85,5 +85,5 @@ test("SU-12: the instructions and gma3_lua name every batch form, and each of th
 test("a stale build's warning comes before the map", () => {
   const text = serverInstructions("WARNING: stale");
   assert.ok(text.startsWith("WARNING: stale\n"));
-  assert.match(text, /Map from task to tools/);
+  assert.match(text, /Tools by task/);
 });

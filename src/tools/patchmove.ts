@@ -28,15 +28,15 @@ import { asRead, compactItems, stepFromError, unavailable, validationFailure, ty
 import { Validator } from "../validate.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { DETAIL_DESC, EXCLUSIVE_DESC, SESSION_DESC, VERIFY_DESC, fidNumber, listFids, requireExclusive, runSession, type FixtureRow } from "./patch.js";
-import { readPoses, type FixturePose, type Quat } from "./positions.js";
+import { readPoses, type FixturePose, type Quat, quatMul } from "./positions.js";
 import { assignCellLayout } from "./celllayout.js";
 import { describeDialog, type DialogRow } from "./dialog.js";
+import { errText, sleep } from "../util.js";
 
 const MAX_MOVE = 256;
 const POLL_TRIES = 30;
 const POLL_MS = 100;
 const TOLERANCE_M = 0.001;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export type MovePosition = "absolute" | "relative";
 const BUTTON: Record<MovePosition, string> = { absolute: "Absolute", relative: "Relative" };
@@ -65,12 +65,6 @@ interface MoveState {
 // ---------------------------------------------------------------------------
 // Poses (pure)
 // ---------------------------------------------------------------------------
-
-function quatMul(a: Quat, b: Quat): Quat {
-  const [ax, ay, az, aw] = a;
-  const [bx, by, bz, bw] = b;
-  return [aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz];
-}
 
 function rotate(q: Quat, v: { x: number; y: number; z: number }): { x: number; y: number; z: number } {
   const [x, y, z] = quatMul(quatMul(q, [v.x, v.y, v.z, 0]), [-q[0], -q[1], -q[2], q[3]]);
@@ -241,7 +235,7 @@ export async function patchMove(ctx: ToolContext, raw: MoveArgs): Promise<Operat
         if (s.modalKnown === false) unreadable = "GetTopModal failed";
         open = s.moveDialog;
       } catch (err) {
-        unreadable = err instanceof Error ? err.message : String(err);
+        unreadable = errText(err);
       }
       if (unreadable) {
         // Never taken for "no dialog": the copy is left open and the result says why.
@@ -318,7 +312,7 @@ export async function patchMove(ctx: ToolContext, raw: MoveArgs): Promise<Operat
       else if (g.unreadable.length) groupsError = `groups ${g.unreadable.join(", ")} could not be read`;
       else groups = g.groups;
     } catch (err) {
-      groupsError = err instanceof Error ? err.message : String(err);
+      groupsError = errText(err);
     }
     return { rows, poses, groups, groupsError };
   }
@@ -340,7 +334,7 @@ export async function patchMove(ctx: ToolContext, raw: MoveArgs): Promise<Operat
       if (verify) try {
         before = await readBefore();
       } catch (err) {
-        return asRead({ ...stepFromError("check_move", err, { op: "objects" }), error: `the fixtures' state before the move could not be read: ${err instanceof Error ? err.message : String(err)}` });
+        return asRead({ ...stepFromError("check_move", err, { op: "objects" }), error: `the fixtures' state before the move could not be read: ${errText(err)}` });
       }
       return asRead({ name: "check_move", status: "succeeded", op: "patch.moveCheck", detail: { stage: check.stage, source: check.source, target: check.target, fixtures: check.fixtures.length } });
     },

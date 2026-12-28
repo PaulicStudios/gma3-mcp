@@ -136,7 +136,7 @@ local function request(op, args)
 end
 
 local r = request("ping")
-check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.59.0", J(r))
+check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.65.0", J(r))
 
 r = request("preset.read", { ref = "Preset 23.3" })
 local res = r.ok and r.result or {}
@@ -166,6 +166,123 @@ check("preset.read: a cue part is read like a preset, rows say what was cooked",
 check("preset.read: a preset's rows are not cooked unless the channel says so", row("401", "ColorRGB_R").cooked == false, J(rows))
 r = request("preset.read", { ref = "Sequence 1" })
 check("preset.read: a non-preset is refused", r.ok == false and r.code == "not-preset", J(r))
+
+-- cue.values (0.63.0)
+local function cuePart(no, data, props) local p = H({ name = "Part " .. no, class = "Part", no = no, props = {} }); for k, v in pairs(props or {}) do registry[p].props[k:lower()] = v end; registry[p].props.part = no; presetData[p] = data; return p end
+local function cueOf(no, name, parts, props) local c = H({ name = name, class = "Cue", no = no, children = parts, props = props or {} }); registry[c].props.no = no * 1000; return c end
+local broken = cuePart(1, nil, { OwnDataPresent = "Yes" })
+registry[seq].children = {
+  H({ name = "OffCue", class = "Cue", props = {} }), cueOf(0, "CueZero", {}),
+  cueOf(1, "One", { cuePart(0, presetData[part], { OwnDataPresent = "Yes" }) }),
+  cueOf(2.5, "Two", { cuePart(0, embeddedData, { OwnDataPresent = "Yes", TrackingDistance = "2" }), broken }, { Release = "Yes" }),
+  cueOf(3, "Empty", { cuePart(0, nil, { OwnDataPresent = "No" }) }),
+}
+registry[seq].props.tracking = "Yes"
+r = request("cue.values", { sequence = 1, fixtures = { "501", 401 }, budgetMs = 1000 })
+local cv = r.ok and r.result.cues or {}
+check("cue.values: every numbered cue, the chosen fixtures and their cells only", r.ok and #cv == 3 and cv[1].no == 1000 and cv[2].no == 2500 and cv[2].release == "Yes" and #cv[1].parts[1].rows == 2 and #cv[2].parts[1].rows == 3 and r.result.next == nil and r.result.tracking == "Yes", J(r))
+local cellRow = cv[2] and cv[2].parts[1].rows[3]
+check("cue.values: a slim row has value, layers and preset, no type", cellRow and cellRow.fixture == "501.2" and cellRow.stepCount == 2 and cellRow.steps[2].integrated.no == 902 and cellRow.steps[2].integrated.addr == nil and cellRow.fixtureType == nil and cv[2].parts[1].rows[1].absPreset.pool == 4, J(cv[2]))
+check("cue.values: global values are flagged, also of fixtures not asked for; distance and unread parts named", cv[2].parts[1].wide == true and cv[1].parts[1].wide == nil and cv[2].parts[1].trackingDistance == "2" and cv[2].parts[2].unread ~= nil and cv[3].parts[1].ownData == false and cv[3].parts[1].unread == nil, J(cv))
+do
+  -- Cue 1 and cue 2.5 store 401 ColorRGB_R and Dimmer: with only cue 3 listed the values of cue 1 are not needed.
+  local n = function(listed) local x = request("cue.values", { sequence = 1, budgetMs = 1000, listed = listed }).result.cues; return #x[1].parts[1].rows, #x[2].parts[1].rows end
+  local a, b = n({ 3000 })
+  local c, d = n({ 1000, 3000 })
+  check("cue.values: listed leaves out what is stored again before the next listed cue", a == 0 and b == 4 and c == 2 and d == 4, a .. "," .. b .. "," .. c .. "," .. d)
+end
+do
+  local sock = require("socket")
+  local real, t = sock.gettime, 0
+  sock.gettime = function() t = t + 1; return t end
+  local seen, from, rounds = {}, nil, 0
+  repeat
+    r = request("cue.values", { sequence = 1, resume = from, to = 2500, budgetMs = 1 })
+    for _, c in ipairs(r.result.cues) do seen[#seen + 1] = c.no end
+    from = r.result.next; rounds = rounds + 1
+  until not from or rounds > 20
+  sock.gettime = real
+  check("cue.values: a used up budget says where to go on; to is the last cue", table.concat(seen, ",") == "1000,2500" and rounds > 1, table.concat(seen, ",") .. " in " .. rounds)
+end
+
+-- cue.sheet (0.65.0)
+do
+  local group = H({ name = "Wash", class = "Group", no = 31, addr = "14.14.1.6.31", props = {} })
+  local function line(class, props) return H({ name = "Recipe", class = class, props = props }) end
+  local gone = H({ name = "Old", class = "Cue", props = {} })
+  local p0 = cuePart(0, nil, { CueInFade = "2.00", Command = "Off Sequence 9", CommandEnabled = "No" })
+  registry[p0].children = {
+    line("StandardRecipe", { Enabled = true, Selection = group, Values = source, XBlock = "2", XWings = "None", FadeFromX = "" }),
+    line("PhaserRecipe", { Enabled = false, Selection = group }), line("Other", {}),
+  }
+  local p1 = cuePart(1, nil, {})
+  registry[p1].children = { line("StandardRecipe", { Enabled = true, Selection = group, Values = deleted }) }
+  registry[seq].children = {
+    H({ name = "OffCue", class = "Cue", props = {} }), cueOf(0, "CueZero", {}), cueOf(1, "One", { p0, p1 }, { TrigType = "Follow", Note = "hi" }),
+    cueOf(2.5, "Two", {}), cueOf(3, "Three", { cuePart(0, nil, {}) }), cueOf(4, "Four", {}),
+  }
+  local ask = function(x)
+    x.ref = x.ref or "Sequence 1"; x.budgetMs = x.budgetMs or 1000
+    x.fields = { "Enabled", "Selection", "Values" }; x.columns = { "XBlock", "XWings", "FadeFromX", "NotThere" }
+    return request("cue.sheet", x)
+  end
+  local nos = function(res) local t = {}; for _, c in ipairs(res.result.cues) do t[#t + 1] = string.format("%d", c.no) end; return table.concat(t, ",") end
+  local q = ask({})
+  local one = q.ok and q.result.cues[1]
+  local l = one and one.parts[1].lines
+  check("cue.sheet: the numbered cues with settings, times and command", q.ok and nos(q) == "1000,2500,3000,4000" and q.result.unnumbered == 0 and q.result.next == nil and q.result.more == nil
+    and one.name == "One" and one.props.trigType == "Follow" and one.props.note == "hi" and one.parts[1].timing.cueInFade == "2.00" and one.parts[1].command.text == "Off Sequence 9" and one.parts[1].command.enabled == false, J(q))
+  check("cue.sheet: recipe lines of both kinds and every part; only columns that are set", l and #l == 2 and l[1].class == "StandardRecipe" and l[1].fields.Selection.class == "Group" and l[1].fields.Values.addr == "14.14.1.5.4.902"
+    and l[1].fields.XBlock == "2" and l[1].fields.XWings == nil and l[1].fields.FadeFromX == nil and l[1].fieldErrors == nil and l[2].class == "PhaserRecipe" and l[2].fields.Enabled == false and one.parts[2].part == 1 and #one.parts[2].lines == 1, J(l))
+  check("cue.sheet: a deleted preset is not named as a preset", one and one.parts[2].lines[1].fields.Values.invalid == true and one.parts[2].lines[1].fields.Values.class == nil, J(one))
+  check("cue.sheet: from, to, cues and limit", nos(ask({ from = 2500, to = 3000 })) == "2500,3000" and nos(ask({ cues = { 1000, 4000, 9000 } })) == "1000,4000" and nos(ask({ limit = 2 })) == "1000,2500" and ask({ limit = 2 }).result.more == 3000 and ask({ limit = 4 }).result.more == nil)
+  -- The same group and preset are described once per answer.
+  local plain, reads = J(q.result.cues), 0
+  local addr = methods.Addr
+  methods.Addr = function(u) if u == group then reads = reads + 1 end; return addr(u) end
+  local ids, n = {}, 0
+  HandleToInt = function(h) if not ids[h] then n = n + 1; ids[h] = n end; return ids[h] end
+  local again = ask({})
+  methods.Addr = addr; HandleToInt = nil
+  check("cue.sheet: known by its handle, a group is described once, with the same answer", reads == 1 and again.ok and #J(again.result.cues) == #plain and again.result.cues[1].parts[2].lines[1].fields.Selection.name == "Wash", reads)
+  local kids = registry[seq].children
+  invalid[gone] = true
+  registry[seq].children = { kids[3], gone, kids[4] }
+  check("cue.sheet: a cue without a readable number is counted", ask({}).result.unnumbered == 1 and nos(ask({})) == "1000,2500")
+  registry[seq].children = kids
+  check("cue.sheet: which of the asked cues are there beyond the limit", J(ask({ cues = { 1000, 3000, 4000, 9000 }, limit = 1 }).result.beyond) == "[3000,4000]" and ask({ limit = 1 }).result.beyond == nil)
+  do -- One cue, line column or class that cannot be read does not hide itself or take the others along.
+    local children, class = methods.Children, methods.GetClass
+    methods.Children = function(u) if u == kids[4] then return { setmetatable({}, { __index = function() error("dead") end }) } end; return children(u) end
+    local x = ask({})
+    methods.Children = children
+    check("cue.sheet: a cue that cannot be read is named, the others are read", x.ok and nos(x) == "1000,2500,3000,4000" and x.result.cues[2].unread ~= nil and x.result.cues[3].unread == nil, J(x))
+    methods.GetClass = function(u) if u == kids[4] then return nil end; return class(u) end
+    x = ask({})
+    methods.GetClass = class
+    check("cue.sheet: a cue whose class cannot be read stays", nos(x) == "1000,2500,3000,4000", J(x))
+    registry[registry[p0].children[1]].props.x = function() error("busy") end
+    registry[registry[p0].children[1]].props.selection = function() error("busy") end
+    x = request("cue.sheet", { ref = "Sequence 1", budgetMs = 1000, to = 1000, fields = { "Selection" }, columns = { "X", "XBlock" } })
+    registry[registry[p0].children[1]].props.x = nil
+    registry[registry[p0].children[1]].props.selection = group
+    local e = x.ok and x.result.cues[1].parts[1].lines[1].fieldErrors
+    check("cue.sheet: unread fields and axis columns are named", e and e.X ~= nil and e.Selection ~= nil and x.result.cues[1].parts[1].lines[1].fields.XBlock == "2", J(x))
+  end
+  local bad = ask({ ref = "Preset 23.3" })
+  check("cue.sheet: only a sequence", bad.ok == false and tostring(bad.error):find("not a sequence") ~= nil, J(bad))
+  local sock = require("socket")
+  local real, t = sock.gettime, 0
+  sock.gettime = function() t = t + 1; return t end
+  local seen, from, held, rounds, more = {}, nil, 0, 0, nil
+  repeat
+    local x = ask({ resume = from, held = held, limit = 3, budgetMs = 1 }).result
+    for _, c in ipairs(x.cues) do seen[#seen + 1] = string.format("%d", c.no) end
+    from, held, more, rounds = x.next, x.held, x.more, rounds + 1
+  until not from or rounds > 20
+  sock.gettime = real
+  check("cue.sheet: resumed with the limit counted over all answers", table.concat(seen, ",") == "1000,2500,3000" and more == 4000 and rounds > 1, table.concat(seen, ",") .. " in " .. rounds)
+end
 
 r = request("preset.context", { pool = 4 })
 check("preset.context: store preferences and the pool's defaults", r.ok and r.result.preferencesReadable == true and r.result.preferences.StoreMode == "Ask" and r.result.preferences.StoreEmbedded == "No" and r.result.pool.exists == true and r.result.pool.presetMode == "Universal" and r.result.pool.name == "Color", J(r))

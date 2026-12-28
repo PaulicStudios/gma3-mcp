@@ -1,7 +1,7 @@
 /**
  * Live console test for SB-08 (gma3_timecodes, gma3_build_timecode, gma3_timecode_transport).
  *
- * NOT run by `npm test`. Run on purpose against a disposable show with an EMPTY programmer and bridge 0.25.0:
+ * NOT run by `npm test`. Run on purpose against a disposable show with an EMPTY programmer and bridge 0.62.0:
  *   GMA3_LIVE=1 node --import tsx --test test/live/timecode.live.ts
  *
  * Show objects this file creates and deletes (reserved ranges, see README.md):
@@ -127,6 +127,41 @@ liveTest(`SB-08: a timed cue show built, read back and played (Timecode ${TC}, S
   const stopped = (await call("gma3_timecodes", { timecode: TC })).result;
   assert.equal(stopped.playing, false);
   assert.ok(stopped.cursorSeconds > 1 && stopped.cursorSeconds < 2.5, `the cursor stayed where it stopped (${stopped.cursorSeconds})`);
+
+  // 3b. Single events: moved, given another cue, added and removed; the rest untouched (bridge 0.62.0).
+  const eventsOf = async (i: number) => (await call("gma3_timecodes", { timecode: TC })).result.tracks[i].events.map((e: any) => [e.seconds, e.action, e.cue?.cue ?? null]);
+  const [was, other] = [await eventsOf(0), await eventsOf(1)];
+  const goto = was.find((e: any) => e[1] === "goto");
+  const away = await call("gma3_edit_timecode", { timecode: TC, sequence: CUES, edits: [{ op: "move", action: "goto", by: 0.125 }, { op: "change", action: "goto", new_cue: 3 }, { op: "add", at: 3.75, action: "go" }] });
+  ok(away, "edit: move, change, add");
+  assert.deepEqual((await eventsOf(0)).filter((e: any) => e[1] === "goto"), [[goto[0] + 0.125, "goto", 3]]);
+  const back = await call("gma3_edit_timecode", { timecode: TC, sequence: CUES, edits: [{ op: "move", action: "goto", to: goto[0] }, { op: "change", action: "goto", new_cue: goto[2] }, { op: "remove", at: 3.75 }] });
+  ok(back, "edit: back, with a removal");
+  assert.deepEqual([await eventsOf(0), await eventsOf(1)], [was, other], "every event reads as before");
+  // An event removed from the middle and one moved past its neighbour, in a show with a length of its own.
+  await run(`Set Timecode ${TC} Property "Duration" "20"`);
+  await new Promise((r) => setTimeout(r, 200));
+  const first = was[0][0];
+  const middle = await call("gma3_edit_timecode", { timecode: TC, sequence: CUES, edits: [{ op: "remove", action: "goto" }, { op: "move", at: first, to: was[1][0] + 0.125 }] });
+  ok(middle, "edit: a middle event removed, one moved past its neighbour, the length kept");
+  assert.equal((await call("gma3_timecodes", { timecode: TC })).result.durationSeconds, 20);
+  const restore = await call("gma3_edit_timecode", { timecode: TC, sequence: CUES, edits: [{ op: "move", at: was[1][0] + 0.125, to: first }, { op: "add", at: goto[0], action: "goto", cue: goto[2] }] });
+  ok(restore, "edit: put back");
+  assert.deepEqual([await eventsOf(0), await eventsOf(1)], [was, other], "the same events in time order");
+  // The edited show plays, and its events do what they say.
+  ok(await transport("rewind"), "rewind after the edits");
+  ok(await transport("play", { observe_seconds: 4.5 }), "play after the edits");
+  ok(await transport("stop"), "stop after the edits");
+
+  // Go and Goto: chosen for a new event, switched on an existing one, and what a start in the middle shows.
+  const auto = await call("gma3_edit_timecode", { timecode: TC, sequence: CUES, edits: [{ op: "change", from: 0, until: 60, new_action: "auto" }] });
+  ok(auto, "edit: go or goto chosen for the show's cue events");
+  t.diagnostic(`auto: ${JSON.stringify(auto.result.edits)}`);
+  const setGo = await call("gma3_edit_timecode", { timecode: TC, sequence: CUES, edits: [{ op: "change", action: "goto", new_action: "go" }] });
+  ok(setGo, "edit: goto to go, cue and time kept");
+  ok(await transport("rewind"), "rewind before the go events");
+  ok(await transport("play", { observe_seconds: 4.5 }), "play with a go event that names its cue");
+  ok(await transport("stop"), "stop after the go events");
 
   // 4. A deleted target; replace mode.
   await run(`Off Sequence ${FLASH}`, `Delete Sequence ${FLASH} /NoConfirmation`);

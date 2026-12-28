@@ -25,6 +25,7 @@ import { asRead, buildResult, commandStep, stepFromError, unavailable, validatio
 import { readObjects } from "./common.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { decodeBase64, uploadChunks } from "./patchlibrary.js";
+import { errText } from "../util.js";
 
 /** The Images pool's limit per object (POOLOBJECTCONTENTSIZELIMITATION, 10485760 bytes). */
 export const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
@@ -245,7 +246,7 @@ export async function imageAdd(ctx: ToolContext, raw: ImageAddArgs): Promise<Ope
     }
 
     if (taken) {
-      warnings.push(`Image 3.${raw.image} was replaced: appearances and bitmaps that used the old image lose it`);
+      warnings.push(`Image 3.${raw.image}${slot.image?.name ? ` ${JSON.stringify(slot.image.name)}` : ""}${slot.image?.fileName ? ` (file ${slot.image.fileName})` : ""} was replaced: appearances and bitmaps that used the old image lose it`);
       const del = await commandStep(ctx.bridge, "delete_old", `Delete Image 3.${raw.image} /NoConfirmation`, t);
       steps.push(del);
       if (del.status !== "succeeded") return buildResult({ operation: op, target, steps, verification: unavailable("the old image could not be deleted; nothing was imported"), warnings });
@@ -488,6 +489,7 @@ export async function buildBitmap(ctx: ToolContext, a: BuildArgs): Promise<Opera
       const del = await commandStep(ctx.bridge, "delete_old", `Delete Bitmap ${a.bitmap} /NoConfirmation`, t);
       steps.push(del);
       if (del.status !== "succeeded") return buildResult({ operation: op, target, steps, verification: unavailable("the old bitmap could not be deleted; nothing was stored"), warnings });
+      warnings.push(`Bitmap ${a.bitmap}${slot.bitmap?.name ? ` ${JSON.stringify(slot.bitmap.name)}` : ""} was replaced: the old one is deleted`);
     }
     const store = await commandStep(ctx.bridge, "store", `Store Bitmap ${a.bitmap} /NoConfirmation`, t);
     steps.push(store);
@@ -615,7 +617,7 @@ export const registerBitmapTools: RegisterTools = (server, ctx) => {
         const res = await ctx.bridge.request("bitmap.list", { ...(args.bitmap !== undefined ? { bitmap: args.bitmap } : {}), ...(args.images ? { images: true } : {}) });
         return json(res);
       } catch (err) {
-        const message = unknownOp(err) ? NEEDS_BRIDGE : err instanceof Error ? err.message : String(err);
+        const message = unknownOp(err) ? NEEDS_BRIDGE : errText(err);
         return { content: [{ type: "text", text: message }], isError: true };
       }
     },
