@@ -284,6 +284,11 @@ test("content analysis refuses everything that was not requested", () => {
   assert.match(p([row(63, "Dimmer", 1, { phaser: { fade: 2 } }), row(64, "Dimmer", 1)]), /layers that were not requested \(fade\)/);
   assert.match(analyzeContent({ ...base, rows: [row(63, "Dimmer", 1), row(64, "Dimmer", 2)], mode: "universal" }).problems.join(), /universal data keeps one value per attribute.*Dimmer/);
   assert.deepEqual(analyzeContent({ ...base, rows: [row(63, "Dimmer", 1), row(64, "Dimmer", 1)], mode: "universal" }).problems, []);
+  // One fixture holds universal data: what it does not have is lost, so one of them must have everything.
+  const mixed = [row(63, "ColorRGB_R", 1), row(63, "Color1", 0), row(64, "ColorRGB_R", 1), row(64, "ColorRGB_W", 0)];
+  for (const how of [{ mode: "universal" as const }, { force: "universal" as const }]) assert.match(analyzeContent({ ...base, rows: mixed, ...how }).problems.join(), /drop some of Color1, ColorRGB_W; use mode "global"/);
+  assert.deepEqual(analyzeContent({ ...base, rows: mixed, mode: "global" }).problems, []);
+  assert.deepEqual(analyzeContent({ ...base, rows: [...mixed, row(64, "Color1", 0)], mode: "universal" }).problems, []);
   assert.match(analyzeContent({ ...base, rows: [row(63, "Dimmer", 1), row(64, "Dimmer", 1)], mode: "selective", embed: true }).problems.join(), /no programmer value references a preset/);
   const refRows = [row(63, "Dimmer", 1, { absPreset: { addrNative: "P.4.1" } }), row(64, "Dimmer", 1)];
   assert.match(analyzeContent({ ...base, rows: refRows, mode: "selective" }).warnings.join(), /reference P\.4\.1.*plain values/);

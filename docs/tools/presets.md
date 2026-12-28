@@ -32,7 +32,10 @@ The tool only stores. Prepare the programmer first with the fixture tools (`gma3
   - *universal*: one row per attribute, valid for every fixture that has it (held by one fixture or the Universal
     fixture). Values that differ between fixtures cannot survive, so the tool refuses them. Multi-step (phaser) values
     are refused in universal mode too, also for a forced conversion: their equivalence (every step and step parameter)
-    cannot be compared yet, and a wrong guess would discard a fixture's phaser.
+    cannot be compared yet, and a wrong guess would discard a fixture's phaser. Attributes the holder does not have
+    are lost as well: four lamp types stored together kept only what the holder had, without the `Color1` of the others
+    (onPC 2.5.1, feedback "OK"). So one of the fixtures must have every attribute, or the tool refuses; `global`
+    keeps them all. New shows have had no Universal fixture since grandMA3 2.4.
 - **Feature-group pools filter silently.** With the input filter on (store preference `PresetInputFilter`, or
   `/InputFilter`), pools 1–20 keep only their feature group: Dimmer stored into the Color pool is dropped, the value
   stays active in the programmer, the feedback is "OK". The All pools 21–25 have no filter. The tool predicts the drop
@@ -97,7 +100,7 @@ Requests, in order:
    - an attribute outside `attributes`, or a requested attribute without a value;
    - a layer outside `layers`;
    - universal mode (or a forced universal conversion) with values that differ between fixtures (value, relative,
-     fade, delay, step count, references) or with any multi-step value;
+     fade, delay, step count, references), with any multi-step value, or where no fixture has all of the attributes;
    - `embed` without a preset reference in the programmer;
    - an attribute the pool's input filter would drop.
 

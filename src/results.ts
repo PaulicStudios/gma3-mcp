@@ -393,7 +393,7 @@ export function buildResult(o: BuildResultOptions): OperationResult {
   const outcome = outcomeOf(o.steps);
   const verification = o.verification ?? notRequested();
   const summary = o.summary ?? defaultSummary(o.operation, outcome, verification, o.steps);
-  return { operation: o.operation, target: o.target, outcome, verification, steps: o.steps, summary, ...(o.warnings?.length ? { warnings: o.warnings } : {}), ...(o.extra ?? {}) };
+  return { operation: o.operation, target: o.target, outcome, verification, steps: o.steps, summary, ...(o.warnings?.length ? { warnings: [...new Set(o.warnings)] } : {}), ...(o.extra ?? {}) };
 }
 
 export function validationFailure(operation: string, target: Record<string, unknown>, errors: string[]): OperationResult {
