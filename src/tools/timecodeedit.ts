@@ -10,7 +10,7 @@ import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { asRead, buildResult, commandStep, notRequested, requestStep, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { ValidationError, Validator, finiteNumber } from "../validate.js";
-import { exists } from "./common.js";
+import { existsMany } from "./common.js";
 import type { ToolContext } from "./context.js";
 import { ASSERT_WARNING, decideFlow, type FlowSlot } from "./cueflow.js";
 import {
@@ -390,11 +390,9 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     }
     const refs = [...new Set([...added.filter((a) => a.cue !== undefined).map((a) => `Sequence ${a.sequence} Cue ${a.cue}`), ...work.filter((p) => p.newCue !== undefined).map((p) => `Sequence ${b.tracks.find((x) => x.group === p.event.group && x.track === p.event.track)!.target!.no} Cue ${p.newCue}`)])];
     const missing: string[] = [];
-    for (const r of refs) {
-      if (raw.preview === true && around.coming?.has(r)) continue;
-      const e = await exists(bridge, r);
-      if (e.exists === "unknown") return refuse("check_cues", `${r} could not be checked: ${e.error}`);
-      if (!e.exists) missing.push(r);
+    for (const { ref: r, found } of await existsMany(bridge, refs.filter((r) => !(raw.preview === true && around.coming?.has(r))), t)) {
+      if (found.exists === "unknown") return refuse("check_cues", `${r} could not be checked: ${found.error}`);
+      if (!found.exists) missing.push(r);
     }
     if (missing.length) return refuse("check_cues", `not in the show: ${missing.join(", ")}`);
 
@@ -473,18 +471,18 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
       if (raw.verify !== false || !ok || keep !== undefined) await sleep(150);
       // After a failed step too: the part that is stored may have moved the end.
       if (keep !== undefined) {
-        after = await readTimecode(bridge, n, t);
-        const got = after?.settings.RawDuration;
-        if (after && last(after.events) <= keep && (typeof got !== "number" || Math.abs(fromRaw(got) - fromRaw(keep)) > 0.01)) {
+        // Without the events: every stored time, old or new, is within the length that is kept.
+        const now = await readTimecode(bridge, n, t, true);
+        const got = now?.settings.RawDuration;
+        if (now && (typeof got !== "number" || Math.abs(fromRaw(got) - fromRaw(keep)) > 0.01)) {
           const set = await commandStep(bridge, "duration", `Set ${ref} Property "Duration" "${durationText(fromRaw(keep))}"`, t);
           steps.push(set);
           if (set.status !== "succeeded") ok = false;
           await sleep(150);
-          after = null;
         }
       }
       if (raw.verify !== false || !ok) {
-        after ??= await readTimecode(bridge, n, t);
+        after = await readTimecode(bridge, n, t);
         steps.push(asRead({ name: "read_back", status: "succeeded", op: "timecode.read" }));
         const addedPer = new Map<string, number>();
         for (const a of added) { const k = `${a.group}.${a.track}.1.${expectedSubtrack(b, a.group, a.track)}`; addedPer.set(k, (addedPer.get(k) ?? 0) + 1); }

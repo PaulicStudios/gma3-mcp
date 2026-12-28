@@ -83,8 +83,8 @@ export const EXECUTOR_FUNCTIONS = {
   encoder_left: { property: "EncoderLeft", allowed: SEQUENCE_BUTTON_FUNCTIONS },
   encoder_right: { property: "EncoderRight", allowed: SEQUENCE_BUTTON_FUNCTIONS },
 } as const;
-type FunctionKey = keyof typeof EXECUTOR_FUNCTIONS;
-const FUNCTION_KEYS = Object.keys(EXECUTOR_FUNCTIONS) as FunctionKey[];
+export type FunctionKey = keyof typeof EXECUTOR_FUNCTIONS;
+export const FUNCTION_KEYS = Object.keys(EXECUTOR_FUNCTIONS) as FunctionKey[];
 
 type SettingDef =
   | { property: string; kind: "bool" }
@@ -981,8 +981,9 @@ export const registerPlaybackTools: RegisterTools = (server, ctx) => {
         "Executor settings belong to this executor only; sequence settings (Wrap Around, priority, ...) are configured with gma3_configure_sequence. lock: true/false sets the executor's own Lock. A page lock also blocks executor changes. " +
         COMMON,
       inputSchema: {
-        page: z.number().describe("Executor page number (1-9999); the page must exist."),
-        executor: z.number().describe(EXECUTOR_DESC),
+        page: z.number().optional().describe("Executor page number (1-9999); the page must exist. With executors: a default for every item."),
+        executor: z.number().optional().describe(`${EXECUTOR_DESC} Not with executors.`),
+        executors: z.array(z.object({ page: z.number().optional(), executor: z.number() }).passthrough()).optional().describe("Batch form: several executors, each {page?, executor, and any of the settings below}; settings given for the whole call are defaults for every item."),
         key_press: fnSchema("key_press"),
         key_unpress: fnSchema("key_unpress"),
         ma_key_press: fnSchema("ma_key_press"),
@@ -998,7 +999,25 @@ export const registerPlaybackTools: RegisterTools = (server, ctx) => {
         verify: z.boolean().optional().describe("Read the changed properties back and compare (default true)."),
       },
     },
-    async (args) => operation(() => configureExecutor(ctx, args as ConfigureExecutorArgs)),
+    async (args) =>
+      operation(() =>
+        (args as Record<string, unknown>).executors !== undefined
+          ? runBatchCall(args as Record<string, unknown>, {
+              ctx,
+              operation: "configure_executor",
+              listKey: "executors",
+              identityKeys: ["executor"],
+              label: (it) => `Page ${String(it.page)}.${String(it.executor)}`,
+              key: (it) => `Page ${String(it.page)}.${String(it.executor)}`,
+              check: (items) => [
+                ...duplicates(items.map((it) => `Page ${String(it.page)}.${String(it.executor)}`)).map((x) => `${x} is listed more than once in executors`),
+                // The items are open objects: a misspelt setting must not pass as nothing.
+                ...items.flatMap((it, i) => Object.keys(it).filter((k) => !["page", "executor", ...FUNCTION_KEYS, "fix", "lock", "unlock", "preview", "verify"].includes(k)).map((k) => `executors[${i}].${k} is not a setting of an executor`)),
+              ],
+              run: (it, c) => configureExecutor(c, it as unknown as ConfigureExecutorArgs),
+            })
+          : configureExecutor(ctx, args as ConfigureExecutorArgs),
+      ),
   );
 
   const settingSchema: Record<string, z.ZodTypeAny> = {};

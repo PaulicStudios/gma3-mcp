@@ -3,6 +3,7 @@
  * existing `objects` bridge op. None of these mutate anything.
  */
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
+import { answeredBy, sendMany } from "../requestmany.js";
 
 export interface ObjectSummary {
   name?: string;
@@ -70,6 +71,18 @@ export async function exists(bridge: Gma3Bridge, ref: string): Promise<Existence
   } catch (err) {
     return { exists: "unknown", error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/** `exists` for many references, sent together. The first one that could not be answered is "unknown" and ends the list. */
+export async function existsMany(bridge: Gma3Bridge, refs: string[], timeoutMs?: number): Promise<Array<{ ref: string; found: Existence }>> {
+  const out: Array<{ ref: string; found: Existence }> = [];
+  await sendMany(bridge, refs.map((ref) => ({ op: "objects" as const, args: { ref, fields: [], limit: 1 } })), async (i, reply) => {
+    const found = await exists(answeredBy(bridge, reply), refs[i]);
+    // Not there is an answer; the replies after an unanswered one mean nothing.
+    if (out.at(-1)?.found.exists !== "unknown") out.push({ ref: refs[i], found });
+    return found.exists !== "unknown";
+  }, { timeoutMs, stopOnError: false });
+  return out;
 }
 
 /** Command-line reference for a sequence given by number or name (names are quoted). */

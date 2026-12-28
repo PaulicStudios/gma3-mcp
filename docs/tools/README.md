@@ -89,7 +89,8 @@ is a default for each item, and an item's own fields win.
 | `gma3_store_preset` | `presets` | `{preset, name, mode, existing, fixtures, presets, intensity, values \| looks, ...}`, built in Preview |
 | `gma3_store_macro` | `macros` | `{macro, mode, lines, name, note, cli}` |
 | `gma3_edit_macro_line` | `edits` | `{macro, action, line, ...}`, in order |
-| `gma3_assign_to_executor` | `assignments` | `{sequence, page, executor, replace, label}` |
+| `gma3_assign_to_executor` | `assignments` | `{sequence, page, executor, replace, label, key_press, fader, ...}` |
+| `gma3_configure_executor` | `executors` | `{page, executor, key_press, fader, ...}` |
 | `gma3_configure_sequence` | `sequences` | numbers and `"a Thru b"` ranges; the same settings on each |
 | `gma3_store_cues` | `sequences` | `{sequence, sequence_name, mode, fixtures, cues}` |
 | `gma3_set_variable` | `variables` | `{scope, name, value, type}` or `{scope, name, delete: true}` (SU-15) |

@@ -45,7 +45,8 @@
  */
 import { z } from "zod";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
-import { readObjects } from "./common.js";
+import { existsMany, readObjects } from "./common.js";
+import { answeredBy, runPlanned, sendMany } from "../requestmany.js";
 import { resolveCellLists } from "./cellorder.js";
 import { aheadTimeout, mapAhead } from "../ahead.js";
 import { HeldLock } from "../mutations.js";
@@ -507,18 +508,18 @@ interface StoreGroupArgs {
   verify?: boolean;
 }
 
-/** Grid + Fixture per item, one command each, stopping at the first that is not a confirmed success. */
+/** Grid + Fixture per item, sent together, stopping at the first that is not a confirmed success. */
 async function buildSelection(bridge: Gma3Bridge, items: GridItem[], t: number): Promise<StepResult> {
+  const commands = items.flatMap((it) => [`Grid ${it.x}/${it.y}/${it.z}`, `Fixture ${it.fixture}`]);
   let sent = 0;
-  for (const it of items) {
-    for (const command of [`Grid ${it.x}/${it.y}/${it.z}`, `Fixture ${it.fixture}`]) {
-      const s = await commandStep(bridge, "build_selection", command, t);
-      if (s.status !== "succeeded") {
-        return { ...s, name: "build_selection", detail: { commandsSent: sent, commandsPlanned: items.length * 2, failedCommand: command }, error: `${command}: ${s.error}` };
-      }
-      sent++;
-    }
-  }
+  let bad: StepResult | undefined;
+  await sendMany(bridge, commands.map((command) => ({ op: "cmd" as const, args: { command } })), async (i, reply) => {
+    const s = await commandStep(answeredBy(bridge, reply), "build_selection", commands[i], t);
+    if (s.status === "succeeded") sent++;
+    else bad ??= { ...s, name: "build_selection", detail: { commandsSent: sent, commandsPlanned: commands.length, failedCommand: commands[i] }, error: `${commands[i]}: ${s.error}` };
+    return s.status === "succeeded";
+  }, { timeoutMs: t });
+  if (bad) return bad;
   return { name: "build_selection", status: "succeeded", op: "cmd", detail: { commandsSent: sent, items: items.length } };
 }
 
@@ -661,10 +662,11 @@ async function storeGroupResolved(ctx: ToolContext, raw: StoreGroupArgs, shared:
         run: async () => {
           try {
             const byAddr = new Map<string, string>();
-            for (const it of items) {
-              const res = await readObjects(bridge, `Fixture ${it.fixture}`, [], 1);
-              const item = res?.items?.[0];
-              if (!item || item.invalid || (item.class !== "Fixture" && item.class !== "SubFixture")) { missing.push(it.fixture); continue; }
+            for (const [i, { found }] of (await existsMany(bridge, items.map((it) => `Fixture ${it.fixture}`), t)).entries()) {
+              const it = items[i];
+              if (found.exists === "unknown") return asRead({ name: "check_fixtures", status: "failed", op: "objects", error: `Fixture ${it.fixture} could not be checked: ${found.error}` });
+              const item = found.exists ? found.object : undefined;
+              if (!item || (item.class !== "Fixture" && item.class !== "SubFixture")) { missing.push(it.fixture); continue; }
               if (!item.addr) continue;
               addrs.set(it.fixture, item.addr);
               // Two ids for one object ("501.1" and its own FID 9001): the console would ignore the second selection.
@@ -742,14 +744,10 @@ async function storeGroupResolved(ctx: ToolContext, raw: StoreGroupArgs, shared:
       // fixture comes back at the cursor, so only the fixture is compared).
       const single = items.length === 1;
       const recallCells = preserve && !single;
-      const recall = await runSteps([
-        { name: "recall_clear", run: () => commandStep(bridge, "recall_clear", "ClearSelection", t) },
-        { name: "recall_cursor", run: () => commandStep(bridge, "recall_cursor", "Grid 0/0/0", t) },
-        { name: "recall_group", run: () => commandStep(bridge, "recall_group", `Group ${group}`, t) },
-        { name: "recall_check", run: selectionCheck("recall_check", bridge, items, recallCells, t, addrs) },
-      ]);
-      steps.push(...recall.steps);
-      const rc = recall.steps.find((s) => s.name === "recall_check");
+      const recall = await runPlanned(bridge, ([["recall_clear", "ClearSelection"], ["recall_cursor", "Grid 0/0/0"], ["recall_group", `Group ${group}`]] as const).map(([step, command]) => ({ name: step, request: { op: "cmd" as const, args: { command } }, run: (b: Gma3Bridge) => commandStep(b, step, command, t) })), t);
+      // The selection is read in a frame of its own.
+      const rc = recall.outcome === "succeeded" ? await selectionCheck("recall_check", bridge, items, recallCells, t, addrs)() : undefined;
+      steps.push(...recall.steps, ...(rc ? [rc] : []));
       if (rc?.status === "failed" && rc.op === "selection.grid" && rc.error?.startsWith("the selection")) checks.push(`recalled: ${rc.error}`);
       const recallOk = rc?.status === "succeeded";
       if (checks.length) verification = { status: "mismatched", checked: `fixtures and grid cells of ${ref}, stored and recalled at 0/0/0`, detail: checks.join("; ") };

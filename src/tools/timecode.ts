@@ -25,7 +25,7 @@
 import { progressSteps } from "../progress.js";
 import { z } from "zod";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
-import { exists } from "./common.js";
+import { existsMany } from "./common.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import {
   asRead,
@@ -183,6 +183,8 @@ export interface EventSpec {
 
 export interface TrackSpec {
   sequence: number;
+  /** false: the track is switched off (its events do nothing until it is switched on). */
+  play?: boolean;
   events: EventSpec[];
 }
 
@@ -191,24 +193,52 @@ function cueNumber(field: string, v: unknown): number {
   return finiteNumber(field, n, { min: 0.001, max: 9999.999 })!;
 }
 
+/** What a press or a cue with `for` ends with. */
+const HELD = { flash: "flash", flash_press: "flash", temp: "temp", temp_press: "temp" } as const;
+
+/**
+ * Events in their short form: "<time> <cue or action>[ go|goto][ for <seconds>]", one per line or separated by ";". The
+ * same as {at, cue, action, for}.
+ */
+function readEvent(field: string, text: string): Record<string, unknown> {
+  const m = text.trim().match(/^(\S+)\s+(?:cue\s+)?(\S+?)(?:\s+(auto|go|goto))?(?:\s+for\s+(\S+))?$/i);
+  if (!m) throw new ValidationError(`${field} ${JSON.stringify(text)} must read "<time> <cue or action>", with go or goto after a cue and "for <seconds>" at the end if wanted`, field);
+  const at = /^\d+(\.\d+)?$/.test(m[1]) ? Number(m[1]) : m[1];
+  const isCue = /^\d+(\.\d+)?$/.test(m[2]);
+  if (!isCue && (m[3] || /\scue\s/i.test(text))) throw new ValidationError(`${field} ${JSON.stringify(text)}: ${JSON.stringify(m[2])} is not a cue number`, field);
+  const held = m[4] === undefined ? {} : { for: /^\d+(\.\d+)?$/.test(m[4]) ? Number(m[4]) : m[4] };
+  return { at, ...(isCue ? { cue: m[2], ...(m[3] ? { action: m[3].toLowerCase() } : {}) } : { action: m[2].toLowerCase() }), ...held };
+}
+
 export function parseTrack(field: string, raw: unknown, fps: Fps | undefined): TrackSpec {
-  if (!raw || typeof raw !== "object") throw new ValidationError(`${field} must be {sequence, events}`, field);
+  if (!raw || typeof raw !== "object") throw new ValidationError(`${field} must be {sequence, events, play?}`, field);
   const r = raw as Record<string, unknown>;
-  for (const k of Object.keys(r)) if (!["sequence", "events"].includes(k)) throw new ValidationError(`${field}.${k} is not a track field (sequence tracks only in this release)`, `${field}.${k}`);
+  for (const k of Object.keys(r)) if (!["sequence", "events", "play"].includes(k)) throw new ValidationError(`${field}.${k} is not a track field (sequence tracks only in this release)`, `${field}.${k}`);
   const sequence = finiteNumber(`${field}.sequence`, r.sequence, { integer: true, min: 1, max: 99999 })!;
-  if (!Array.isArray(r.events) || !r.events.length) throw new ValidationError(`${field}.events must be a non-empty list`, field);
-  const events = r.events.map((e, i): EventSpec => {
+  if (r.play !== undefined && typeof r.play !== "boolean") throw new ValidationError(`${field}.play must be true or false`, `${field}.play`);
+  const lines = (x: string) => x.split(/[;\n]/).filter((y) => y.trim());
+  const list = typeof r.events === "string" ? lines(r.events) : Array.isArray(r.events) ? r.events.flatMap((e): unknown[] => (typeof e === "string" ? lines(e) : [e])) : [];
+  if (!list.length) throw new ValidationError(`${field}.events must be a non-empty list`, field);
+  const events = list.flatMap((e, i): EventSpec[] => {
     const f = `${field}.events[${i}]`;
-    if (!e || typeof e !== "object") throw new ValidationError(`${f} must be {at, action, cue?}`, f);
-    const o = e as Record<string, unknown>;
-    for (const k of Object.keys(o)) if (!["at", "action", "cue"].includes(k)) throw new ValidationError(`${f}.${k} is not an event field`, `${f}.${k}`);
+    if (!e || (typeof e !== "object" && typeof e !== "string")) throw new ValidationError(`${f} must be {at, action, cue?, for?}`, f);
+    const o = typeof e === "string" ? readEvent(f, e) : { ...(e as Record<string, unknown>) };
+    for (const k of Object.keys(o)) if (!["at", "action", "cue", "for"].includes(k)) throw new ValidationError(`${f}.${k} is not an event field`, `${f}.${k}`);
+    const held = Object.hasOwn(HELD, String(o.action)) ? HELD[o.action as keyof typeof HELD] : undefined;
+    if (o.for === undefined && (o.action === "flash" || o.action === "temp")) throw new ValidationError(`${f}: ${o.action} needs for (how long it is held); ${o.action}_press and ${o.action}_release are single events`, f);
+    if (o.for !== undefined && held) o.action = `${held}_press`;
     const asked = askedAction(f, o.action, o.cue);
     const action: Action = asked === "auto" ? "goto" : asked;
+    if (o.for !== undefined && !held && !["go", "goto", "on"].includes(action)) throw new ValidationError(`${f}: for goes with a cue, go, on, flash or temp, not with ${action}`, f);
     const t = parseTime(`${f}.at`, o.at, fps);
+    const length = o.for === undefined ? undefined : parseTime(`${f}.for`, o.for, fps);
+    if (length && length.raw === 0) throw new ValidationError(`${f}.for must be longer than 0`, `${f}.for`);
     const cueNo = o.cue !== undefined && o.cue !== null ? cueNumber(`${f}.cue`, o.cue) : undefined;
-    return { action, ...(asked === "auto" ? { auto: true } : {}), raw: t.raw, seconds: t.seconds, ...(cueNo !== undefined ? { cue: `Sequence ${sequence} Cue ${cueNo}`, cueNo } : {}), order: i };
+    const first: EventSpec = { action, ...(asked === "auto" ? { auto: true } : {}), raw: t.raw, seconds: t.seconds, ...(cueNo !== undefined ? { cue: `Sequence ${sequence} Cue ${cueNo}`, cueNo } : {}), order: i };
+    // The end comes before anything else at its time: the next press or cue can start right there.
+    return length ? [first, { action: held ? `${held}_release` : "off", raw: t.raw + length.raw, seconds: t.seconds + length.seconds, order: i - list.length }] : [first];
   });
-  return { sequence, events };
+  return { sequence, events, ...(r.play !== undefined ? { play: r.play as boolean } : {}) };
 }
 
 /** Time order; events at the same time keep the order they were given in (the console runs them in storage order). */
@@ -276,10 +306,10 @@ const NEEDS_BRIDGE = "the console runs an older bridge plugin (bridge 0.25.0 rea
 const notFound = (err: unknown) => err instanceof BridgeError && /not-found|no objects? found/i.test(err.message);
 const unknownOp = (err: unknown) => err instanceof BridgeError && /unknown op|not supported|no such op/i.test(err.message);
 
-/** One show through `timecode.read`; null when it does not exist. */
-export async function readTimecode(bridge: Gma3Bridge, n: number, t: number): Promise<TimecodeRead | null> {
+/** One show through `timecode.read`; null when it does not exist. structureOnly: without the events, which are most of the work. */
+export async function readTimecode(bridge: Gma3Bridge, n: number, t: number, structureOnly = false): Promise<TimecodeRead | null> {
   try {
-    return (await bridge.request("timecode.read", { timecode: n }, t)) as TimecodeRead;
+    return (await bridge.request("timecode.read", { timecode: n, ...(structureOnly ? { maxEvents: 0 } : {}) }, t)) as TimecodeRead;
   } catch (err) {
     if (unknownOp(err)) throw new Error(NEEDS_BRIDGE);
     if (notFound(err)) return null;
@@ -316,6 +346,9 @@ export const shiftedTracks = (r: TimecodeRead): Set<string> =>
   }));
 export const sequenceAddresses = (r: TimecodeRead): Map<number, string> => new Map(r.tracks.flatMap((x) => (x.target?.class === "Sequence" && typeof x.target.no === "number" && x.target.addr ? [[x.target.no, x.target.addr] as const] : [])));
 
+/** A track's Play reads "No" when it is switched off, and nothing otherwise. */
+const isOff = (play: unknown) => /^no$/i.test(String(play ?? "").trim());
+
 /** The show as a tool presents it: times in seconds and as timecode, actions by name, problems named. */
 export function presentShow(r: TimecodeRead, fps?: Fps) {
   const problems: string[] = [];
@@ -346,7 +379,7 @@ export function presentShow(r: TimecodeRead, fps?: Fps) {
         };
       })
       .sort((a, b) => (a.raw ?? 0) - (b.raw ?? 0) || a.subtrack - b.subtrack || a.index - b.index);
-    return { group: tr.group, track: tr.track, name: tr.name, target: tr.target ?? null, sequence: tr.target?.class === "Sequence" ? tr.target.no ?? null : null, ranges: r.ranges.filter((x) => x.group === tr.group && x.track === tr.track).length, events };
+    return { group: tr.group, track: tr.track, name: tr.name, target: tr.target ?? null, sequence: tr.target?.class === "Sequence" ? tr.target.no ?? null : null, ...(isOff(tr.play) ? { play: false } : {}), ranges: r.ranges.filter((x) => x.group === tr.group && x.track === tr.track).length, events };
   });
   if (r.truncated) problems.push(`only ${r.events.length} of ${r.eventCount} events were read`);
   const s = r.settings;
@@ -508,11 +541,11 @@ export async function edit(bridge: Gma3Bridge, args: Record<string, unknown>, t:
   }
 }
 
-/** Waits until the read shows `ok` (children appear a frame later). */
+/** Waits until the read, without events, shows `ok` (children appear a frame later). */
 async function waitFor(bridge: Gma3Bridge, n: number, t: number, ok: (r: TimecodeRead) => boolean): Promise<TimecodeRead | null> {
   let r: TimecodeRead | null = null;
   for (let i = 0; i < 8; i++) {
-    r = await readTimecode(bridge, n, t);
+    r = await readTimecode(bridge, n, t, true);
     if (r && ok(r)) return r;
     await sleep(60 * (i + 1));
   }
@@ -570,6 +603,8 @@ interface BuildArgs {
   sound?: unknown;
   duration?: unknown;
   mode: unknown;
+  group?: unknown;
+  group_name?: unknown;
   name?: unknown;
   fps?: unknown;
   settings?: unknown;
@@ -583,11 +618,15 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
   const op = "build_timecode";
   const v = new Validator();
   const n = v.check(() => finiteNumber("timecode", raw.timecode, { integer: true, min: 1, max: 99999 }));
-  const mode = (["create", "replace", "append"] as const).find((m) => m === raw.mode);
-  if (!mode) v.fail("mode must be create (refuses an existing show), replace (removes its track groups first) or append (adds a track group)");
+  const mode = (["create", "replace", "append", "replace_group"] as const).find((m) => m === raw.mode);
+  if (!mode) v.fail("mode must be create (refuses an existing show), replace (removes its track groups first), append (adds a track group) or replace_group (builds one track group again)");
+  const givenGroup = raw.group === undefined ? undefined : v.check(() => finiteNumber("group", raw.group, { integer: true, min: 1, max: 999 }));
+  if (raw.group !== undefined && mode !== "replace_group") v.fail("group goes with mode replace_group");
   const fps = v.check(() => fpsOf("fps", raw.fps));
   const settings = v.check(() => parseSettings(raw.settings)) ?? {};
-  const name = raw.name === undefined ? undefined : typeof raw.name === "string" && raw.name.trim() && !/["\r\n]/.test(raw.name) ? raw.name : (v.fail("name must be a one-line string without quotes"), undefined);
+  const oneLine = (x: unknown): x is string => typeof x === "string" && !!x.trim() && !/["\r\n]/.test(x);
+  const name = raw.name === undefined ? undefined : oneLine(raw.name) ? raw.name : (v.fail("name must be a one-line string without quotes"), undefined);
+  let groupName = raw.group_name === undefined ? undefined : oneLine(raw.group_name) ? raw.group_name : (v.fail("group_name must be a one-line string without quotes"), undefined);
   const tracks = Array.isArray(raw.tracks) && raw.tracks.length ? raw.tracks.map((tr, i) => v.check(() => parseTrack(`tracks[${i}]`, tr, fps))).filter((x): x is TrackSpec => !!x) : (v.fail("tracks must be a non-empty list"), []);
   if (Array.isArray(raw.tracks) && raw.tracks.length > 32) v.fail("at most 32 tracks per call");
   // sound: a number attaches that sound, false leaves sound out, absent keeps the replaced show's sound tracks.
@@ -604,9 +643,13 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
   const t = ctx.requestTimeoutMs;
   const preview = raw.preview === true;
   const ordered = tracks.map((tr) => ({ ...tr, events: orderEvents(tr.events) }));
+  // The track groups that go, and what is left of the show after that.
+  const goes = (b: TimecodeRead, g: number) => mode === "replace" || (mode === "replace_group" && g === (givenGroup ?? b.groups.length));
+  const only = (b: TimecodeRead, keep: (g: number) => boolean): TimecodeRead => ({ ...b, groups: b.groups.filter((x) => keep(x.group)), tracks: b.tracks.filter((x) => keep(x.group)), ranges: b.ranges.filter((x) => keep(x.group)), subtracks: b.subtracks.filter((x) => keep(x.group)), events: b.events.filter((x) => keep(x.group)) });
 
   const body = async (): Promise<OperationResult> => {
     let before: TimecodeRead | null = null;
+    const warnings: string[] = [];
     const missing: string[] = [];
     const sounds: SoundTrack[] = typeof sound === "number" ? [{ sound }] : [];
     const inspect = await runSteps([
@@ -619,15 +662,34 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
             return asRead(err instanceof Error && err.message === NEEDS_BRIDGE ? { name: "read_timecode", status: "failed", error: NEEDS_BRIDGE } : stepFromError("read_timecode", err, { op: "timecode.read" }));
           }
           const b = before as TimecodeRead | null;
-          if (mode === "create" && b) return asRead({ name: "read_timecode", status: "failed", error: `${ref} already exists (${b.groups.length} track group(s), ${b.eventCount} event(s)); use mode replace or append` });
+          if (mode === "create" && b) return asRead({ name: "read_timecode", status: "failed", error: `${ref} already exists (${b.groups.length} track group(s), ${b.eventCount} event(s)); use mode replace or append (or replace_group for its last track group)` });
           if (mode !== "create" && !b) return asRead({ name: "read_timecode", status: "failed", error: `${ref} does not exist; use mode create` });
           if (b) {
             const refusal = changeRefusal(b, ref);
             if (refusal) return asRead({ name: "read_timecode", status: "failed", error: refusal });
-            if (mode === "replace" && sound === undefined) {
+            // Groups are addressed by their position: only the last one can go without moving another.
+            if (mode === "replace_group" && !b.groups.length) return asRead({ name: "read_timecode", status: "failed", error: `${ref} has no track group; use mode append` });
+            if (mode === "replace_group" && givenGroup !== undefined && givenGroup !== b.groups.length) return asRead({ name: "read_timecode", status: "failed", error: givenGroup > b.groups.length ? `${ref} has no track group ${givenGroup} (it has ${b.groups.length})` : `only the last track group of ${ref} (${b.groups.length}) can be replaced, not group ${givenGroup}; use gma3_edit_timecode for events in it` });
+            if (mode === "replace_group") {
+              if (b.readErrors) return asRead({ name: "read_timecode", status: "failed", error: `${b.readErrors} target(s), cue(s) or child list(s) of ${ref} could not be read, so what the group holds is not known` });
+              // What the old group had stays unless the call says otherwise: its name, and which sequences are switched off.
+              const old = b.groups[b.groups.length - 1].name;
+              if (groupName === undefined && oneLine(old)) groupName = old;
+              // A sequence that is new in a group whose tracks were all off comes off too: such a group waits to be armed.
+              const had = b.tracks.filter((x) => x.group === b.groups.length && x.target?.class === "Sequence");
+              const allOff = had.length > 0 && had.every((x) => isOff(x.play));
+              const off: number[] = [];
+              for (const tr of ordered) {
+                if (tr.play !== undefined) continue;
+                const was = had.filter((x) => x.target!.no === tr.sequence);
+                if (was.length ? was.some((x) => isOff(x.play)) : allOff) { tr.play = false; off.push(tr.sequence); }
+              }
+              if (off.length) warnings.push(`switched off as the track group was before: Sequence ${off.join(", ")} (play: true builds a track switched on)`);
+            }
+            if ((mode === "replace" || mode === "replace_group") && sound === undefined) {
               // Unreadable targets could be sounds: they would be deleted with their group and not come back.
               if (b.readErrors) return asRead({ name: "read_timecode", status: "failed", error: `${b.readErrors} target(s) or child list(s) of ${ref} could not be read, so a sound track cannot be ruled out; replace would remove it. Give sound (its number, or false for none)` });
-              const kept = soundTracksOf(b);
+              const kept = soundTracksOf(only(b, (g) => goes(b, g)));
               if (kept.problems.length) return asRead({ name: "read_timecode", status: "failed", error: `${kept.problems.join("; ")}: replace cannot put it back as it is; nothing was sent. Give sound (its number: attached from the start of the show; or false to leave it out)` });
               if (kept.tracks.length && !duration && typeof b.settings.RawDuration !== "number") return asRead({ name: "read_timecode", status: "failed", error: `the length of ${ref} could not be read, so replace could not keep it; nothing was sent. Give duration (the length of the song)` });
               sounds.push(...kept.tracks);
@@ -645,61 +707,61 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
             for (const e of tr.events) if (e.cue) refs.add(e.cue);
           }
           for (const x of sounds) refs.add(`Sound ${x.sound}`);
-          for (const r of refs) {
-            const e = await exists(bridge, r);
-            if (e.exists === "unknown") return asRead({ name: "check_targets", status: "failed", error: `${r} could not be checked: ${e.error}` });
-            if (!e.exists) missing.push(r);
+          for (const { ref: r, found } of await existsMany(bridge, [...refs], t)) {
+            if (found.exists === "unknown") return asRead({ name: "check_targets", status: "failed", error: `${r} could not be checked: ${found.error}` });
+            if (!found.exists) missing.push(r);
           }
           return asRead(missing.length ? { name: "check_targets", status: "failed", error: `not in the show: ${missing.join(", ")}` } : { name: "check_targets", status: "succeeded", detail: [...refs] });
         },
       },
     ]);
-    const warnings: string[] = [];
     // Go or Goto per cue event; where it cannot be decided Goto (as parsed), which always gives the whole look.
     if (inspect.outcome === "succeeded") {
-      const old = before as TimecodeRead | null;
-      const there = old ? flowSlots(old) : [];
-      const stays = mode === "append" ? there : [];
-      const first = (old && mode === "append" ? old.groups.length : 0) + 1;
+      const show = before as TimecodeRead | null;
+      const old = show && only(show, (g) => !goes(show, g));
+      const stays = old ? flowSlots(old) : [];
+      const first = (old?.groups.length ?? 0) + 1;
       const made = ordered.flatMap((tr, i) => tr.events.map((e): FlowSlot => ({ raw: e.raw, lane: `${first}.${i + 1}`, sequence: tr.sequence, action: e.auto ? "auto" : e.action, cue: e.cueNo ?? null, own: true, changed: true, ...(e.auto ? { put: (a: "go" | "goto") => void (e.action = a) } : {}) })));
-      const flow = await decideFlow(bridge, { slots: [...stays, ...made], before: stays, shifted: old && mode === "append" ? shiftedTracks(old) : new Set(), addresses: old && mode === "append" ? sequenceAddresses(old) : new Map() }, t);
+      const flow = await decideFlow(bridge, { slots: [...stays, ...made], before: stays, shifted: old ? shiftedTracks(old) : new Set(), addresses: old ? sequenceAddresses(old) : new Map() }, t);
       warnings.push(...flow.warnings, ...flow.undecided.map((x) => `${x}: auto became goto`));
     }
-    const plan = ordered.map((tr, i) => ({ track: i + 1, sequence: tr.sequence, events: tr.events.map((e) => ({ at: formatTime(e.raw, fps), seconds: fromRaw(e.raw), action: e.action, ...(e.cueNo !== undefined ? { cue: e.cueNo } : {}) })) }));
+    const plan = ordered.map((tr, i) => ({ track: i + 1, sequence: tr.sequence, ...(tr.play === false ? { play: false } : {}), events: tr.events.map((e) => ({ at: formatTime(e.raw, fps), seconds: fromRaw(e.raw), action: e.action, ...(e.cueNo !== undefined ? { cue: e.cueNo } : {}) })) }));
     const shared = sameTimeAcrossTracks(ordered);
     if (shared.length) warnings.push(`events of different tracks share a time (${shared.slice(0, 4).join("; ")}): the console's order across tracks is not defined by this tool`);
     if (unpaired.length) warnings.push(`unpaired press/release accepted: ${unpaired.join("; ")}`);
     const asserts = settings.AssertPrevEvents ?? (before as TimecodeRead | null)?.settings.AssertPrevEvents;
     if (asserts === "No" && ordered.some((tr) => tr.events.some((e) => e.action === "go" && e.cueNo !== undefined))) warnings.push(ASSERT_WARNING);
-    const lastRaw = Math.max(0, ...ordered.flatMap((tr) => tr.events.map((e) => e.raw)));
+    const staying = ((x: TimecodeRead | null) => (x ? only(x, (g) => !goes(x, g)).events : []))(before as TimecodeRead | null);
+    const lastRaw = Math.max(0, ...ordered.flatMap((tr) => tr.events.map((e) => e.raw)), ...(mode === "replace_group" ? staying.map((e) => e.raw ?? 0) : []));
     const extra: Record<string, unknown> = { plan, ...(sounds.length ? { sounds: sounds.map((x, i) => ({ track: ordered.length + i + 1, sound: x.sound, ...(x.kept ? { kept: true } : {}) })) } : {}), rounding: "times are rounded to the console's resolution, 1/16777216 s; events at the same time keep the order given" };
     if (inspect.outcome !== "succeeded") return buildResult({ operation: op, target, steps: inspect.steps, warnings, summary: `${op} was not performed; nothing was sent: ${inspect.steps.find((s) => s.status !== "succeeded")?.error}`, extra });
     const b = before as TimecodeRead | null;
-    const base = mode === "append" ? b!.groups.length : 0;
+    const replaces = mode === "replace" || mode === "replace_group";
+    const base = mode === "append" ? b!.groups.length : mode === "replace_group" ? b!.groups.length - 1 : 0;
     const group = base + 1;
     // Without a duration a show ends at its last event. A replaced show keeps a length of its own (longer than its last
     // event) unless its sound is taken out; a length that only followed the old events follows the new ones.
     const oldRaw = typeof b?.settings.RawDuration === "number" ? b.settings.RawDuration : 0;
     const oldLast = Math.max(0, ...(b?.events ?? []).map((e) => e.raw ?? 0));
-    const ownLength = mode === "replace" && fromRaw(oldRaw) - fromRaw(oldLast) > 0.01;
+    const ownLength = replaces && fromRaw(oldRaw) - fromRaw(oldLast) > 0.01;
     const keepLength = !duration && ownLength && sound !== false && oldRaw > lastRaw;
     const wantDuration = duration?.raw ?? (keepLength ? oldRaw : undefined);
     if (wantDuration !== undefined) extra.duration = { seconds: fromRaw(wantDuration), time: formatTime(wantDuration, fps), ...(keepLength ? { kept: true } : {}) };
     if (!duration && ownLength && sound === false) warnings.push(`the show was ${formatTime(oldRaw, fps)} long; the console keeps a length that was set, so it stays that long without its sound: give duration for another length`);
-    if (mode === "replace" && !duration && typeof b?.settings.RawDuration !== "number") warnings.push(`the length of ${ref} could not be read; a length that was set stays, otherwise the show ends at its last event`);
+    if (replaces && !duration && typeof b?.settings.RawDuration !== "number") warnings.push(`the length of ${ref} could not be read; a length that was set stays, otherwise the show ends at its last event`);
     if (duration && duration.raw < lastRaw) warnings.push(`the duration ${formatTime(duration.raw, fps)} is before the last event at ${formatTime(lastRaw, fps)}`);
     if (typeof sound === "number" && wantDuration === undefined) warnings.push("no duration given: the show may end at its last event, before the sound does; give duration (the length of the song)");
-    if (mode === "replace" && sound === false && b!.tracks.some((tr) => tr.target?.class === "Sound")) warnings.push("the sound track the show had is removed (sound: false)");
+    if (replaces && sound === false && b!.tracks.some((tr) => goes(b!, tr.group) && tr.target?.class === "Sound")) warnings.push("the sound track the show had is removed (sound: false)");
     if (preview) return buildResult({ operation: op, target, steps: inspect.steps, warnings, summary: `Preview only; nothing was sent. ${mode} ${ref}: track group ${group} with ${ordered.length} track(s)${sounds.length ? ` and ${sounds.length} sound track(s)` : ""}; the show is never played or recorded.`, extra: { ...extra, preview: true } });
 
     const steps: StepResult[] = [...inspect.steps];
     const push = (s: StepResult) => (steps.push(s), s.status === "succeeded");
     let ok = true;
     if (mode === "create") ok = push(await commandStep(bridge, "create", `Store ${ref} /NoConfirmation`, t));
-    if (ok && mode === "replace") for (let g = b!.groups.length; g >= 1 && ok; g--) ok = push(await commandStep(bridge, `remove_group_${g}`, `Delete ${ref}.${g} /NoConfirmation`, t));
-    if (ok && mode === "replace") {
-      const cleared = await waitFor(bridge, n, t, (r) => r.groups.length === 0);
-      ok = push(cleared && cleared.groups.length === 0 ? asRead({ name: "check_cleared", status: "succeeded" }) : asRead({ name: "check_cleared", status: "failed", error: `${ref} still has ${cleared?.groups.length ?? "?"} track group(s) after removing them` }));
+    if (ok && replaces) for (let g = b!.groups.length; g > base && ok; g--) ok = push(await commandStep(bridge, `remove_group_${g}`, `Delete ${ref}.${g} /NoConfirmation`, t));
+    if (ok && replaces) {
+      const cleared = await waitFor(bridge, n, t, (r) => r.groups.length === base);
+      ok = push(cleared && cleared.groups.length === base ? asRead({ name: "check_cleared", status: "succeeded" }) : asRead({ name: "check_cleared", status: "failed", error: `${ref} still has ${cleared?.groups.length ?? "?"} track group(s) after removing them` }));
     }
     if (ok && name !== undefined) ok = push(await setStep(ctx, "name", ref, "Name", name));
     for (const [prop, value] of Object.entries(settings)) if (ok) ok = push(await setStep(ctx, `setting_${prop}`, ref, prop, value));
@@ -708,6 +770,7 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
       const r = await waitFor(bridge, n, t, (x) => x.tracks.filter((tr) => tr.group === group).length >= 1);
       ok = push(r && r.tracks.some((tr) => tr.group === group) ? asRead({ name: "wait_group", status: "succeeded" }) : asRead({ name: "wait_group", status: "failed", error: `track group ${group} did not appear with its first track` }));
     }
+    if (ok && groupName !== undefined) ok = push(await setStep(ctx, "group_name", `${ref}.${group}`, "Name", groupName));
     for (let i = 2; i <= ordered.length + sounds.length && ok; i++) {
       ok = push(await edit(bridge, { timecode: n, action: "add_track", group }, t, `add_track_${i}`));
       if (ok) {
@@ -716,6 +779,8 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
       }
     }
     for (const [i, tr] of ordered.entries()) if (ok) ok = push(await edit(bridge, { timecode: n, action: "set_target", group, track: i + 1, target: `Sequence ${tr.sequence}` }, t, `target_${i + 1}`));
+    // Before the events: a track that is to stay off never holds events while it is on.
+    for (const [i, tr] of ordered.entries()) if (ok && tr.play === false) ok = push(await setStep(ctx, `play_off_${i + 1}`, `${ref}.${group}.${i + 1}`, "Play", "No"));
     // The bridge's set_target takes sequences only; Assign does it for a sound (tracks count from 1, the marker track aside).
     for (const [i, x] of sounds.entries()) if (ok) ok = push(await commandStep(bridge, `sound_${ordered.length + i + 1}`, `Assign Sound ${x.sound} At ${ref}.${group}.${ordered.length + i + 1}`, t));
     const progress = progressSteps(ordered.length);
@@ -765,11 +830,13 @@ export async function buildTimecode(ctx: ToolContext, raw: BuildArgs): Promise<O
         const problems = after ? compareShow(after, b, mode, group, ordered, sounds) : [`${ref} does not exist after the build`];
         if (after) warnings.push(...keptDifferences(after, group, ordered.length, sounds));
         if (name !== undefined && after && after.settings.Name !== name) problems.push(`the show is named ${JSON.stringify(after.settings.Name)}`);
+        const named = after?.groups.find((x) => x.group === group)?.name;
+        if (groupName !== undefined && after && named !== groupName) problems.push(`track group ${group} is named ${JSON.stringify(named ?? null)}, not ${JSON.stringify(groupName)}`);
         if (wantDuration !== undefined && after) {
           const got = after.settings.RawDuration;
           if (typeof got !== "number" || Math.abs(fromRaw(got) - fromRaw(wantDuration)) > 0.01) problems.push(`the duration reads ${typeof got === "number" ? formatTime(got, fps) : "nothing"}, not ${formatTime(wantDuration, fps)}`);
         }
-        const checked = `track group ${group} of ${ref}: every track's target and every event's time (exact), action, press/release state and cue, in time order${sounds.length ? ", the sound track(s)" : ""}${wantDuration !== undefined ? ", the duration" : ""}${mode === "append" ? ", and the earlier groups unchanged" : ""}`;
+        const checked = `track group ${group} of ${ref}: every track's target${ordered.some((x) => x.play === false) ? " (and that it is switched off where asked)" : ""} and every event's time (exact), action, press/release state and cue, in time order${sounds.length ? ", the sound track(s)" : ""}${wantDuration !== undefined ? ", the duration" : ""}${base ? ", and the earlier groups unchanged" : ""}`;
         verification = problems.length ? { status: "mismatched", checked, detail: problems.slice(0, 12).join("; ") } : { status: "matched", checked };
       } catch (err) {
         steps.push(asRead(stepFromError("read_back", err, { op: "timecode.read" })));
@@ -820,6 +887,7 @@ export function compareShow(after: TimecodeRead, before: TimecodeRead | null, mo
     const tr = built.find((x) => x.track === i + 1);
     if (!tr) return;
     if (tr.target?.class !== "Sequence" || tr.target.no !== want.sequence) out.push(`track ${i + 1} targets ${tr.target ? `${tr.target.class} ${tr.target.no}` : "nothing"}, not Sequence ${want.sequence}`);
+    if (want.play === false && !isOff(tr.play)) out.push(`track ${i + 1} (Sequence ${want.sequence}) is switched ON, it should be off`);
     const got = after.events.filter((e) => e.group === group && e.track === i + 1).sort((a, b) => a.subtrack - b.subtrack || a.index - b.index);
     if (got.length !== want.events.length) out.push(`track ${i + 1} has ${got.length} event(s), ${want.events.length} expected`);
     want.events.forEach((w, k) => {
@@ -832,9 +900,9 @@ export function compareShow(after: TimecodeRead, before: TimecodeRead | null, mo
       if (w.cueNo !== undefined && (!g.cue || g.cue.invalid || g.cue.sequence !== want.sequence || g.cue.no !== Math.round(w.cueNo * 1000))) out.push(`${L} goes to ${g.cue?.no !== undefined ? `cue ${g.cue.no / 1000} of sequence ${g.cue.sequence}` : "no cue"}, not cue ${w.cueNo}`);
     });
   });
-  if (mode === "append" && before) {
+  if ((mode === "append" || mode === "replace_group") && before) {
     const sig = (r: TimecodeRead, g: number) => JSON.stringify({ t: r.tracks.filter((x) => x.group === g).map((x) => [x.track, x.target?.addr ?? null]), e: r.events.filter((x) => x.group === g).map((x) => [x.track, x.range, x.subtrack, x.index, x.raw, x.token, x.status ?? null, x.cue?.addr ?? null]) });
-    for (const g of before.groups) if (sig(after, g.group) !== sig(before, g.group)) out.push(`track group ${g.group}, which existed before, changed`);
+    for (const g of before.groups) if (g.group < group && sig(after, g.group) !== sig(before, g.group)) out.push(`track group ${g.group}, which existed before, changed`);
   }
   return out;
 }
@@ -1149,16 +1217,22 @@ export const registerTimecodeTools: RegisterTools = (server, ctx) => {
     {
       title: "Build a timecode show from timed cue events (never plays or records)",
       description:
-        "mode (required): create (refuses an existing show), replace (removes its track groups, keeps the show) or append (adds a track group). tracks: [{sequence, events: [{at, action, cue?}]}]: at is seconds, \"H:MM:SS.sss\", \"H:MM:SS:FF\" (with fps 24, 25, 30 or 60) or {frames, fps}, rounded to the console's 1/16777216 s; a cue event needs only at and cue: action auto (the default with a cue) makes it go or goto. go with a cue (Go+ to that cue) lets effects that run since earlier cues run on; goto also sends all values that track into the cue again, so such an effect starts over and jumps, but it gives the whole look after an off, a jump or skipped cues. auto takes go where the cue directly before was called last, goto elsewhere. Other actions: go without a cue (the next cue, wherever the sequence is), go_back, on, off, toggle, top, pause, kill, flash_press / flash_release, temp_press / temp_release (pairs are checked: allow_unpaired to override). " +
+        "mode (required): create (refuses an existing show), replace (removes its track groups, keeps the show), append (adds a track group) or replace_group (builds the last track group again, group: its number as a check; the other groups, the group's name, its sound and which of its sequences are switched off stay). tracks: [{sequence, events, play?}]; play: false switches the track off before it gets events (effects that must not fire until somebody switches them on). events: a list of {at, action, cue?, for?} or, shorter, text with one event per line or separated by \";\": \"<time> <cue or action>\", as in \"12.5 3; 20 off; 31 flash for 0.3; 40 4 for 5\". for: seconds makes the end too: flash or temp press and release, a cue and its off. at is seconds, \"H:MM:SS.sss\", \"H:MM:SS:FF\" (with fps 24, 25, 30 or 60) or {frames, fps}, rounded to the console's 1/16777216 s; a cue event needs only at and cue: action auto (the default with a cue) makes it go or goto. go with a cue (Go+ to that cue) lets effects that run since earlier cues run on; goto also sends all values that track into the cue again, so such an effect starts over and jumps, but it gives the whole look after an off, a jump or skipped cues. auto takes go where the cue directly before was called last, goto elsewhere. Other actions: go without a cue (the next cue, wherever the sequence is), go_back, on, off, toggle, top, pause, kill, flash_press / flash_release, temp_press / temp_release (pairs are checked: allow_unpaired to override). " +
         "sound: N adds a track with Sound N of the show (from the start of the show); with replace and without sound, the sound tracks the show has are put back and its duration is kept (a sound track that starts later or is cut into ranges is refused); sound: false leaves it out. duration sets the show's length (the song's). " +
         "Events are stored in time order; events at the same time keep the order given (the console runs them in storage order). settings: loop_mode (loop, pause, off), loop_count, tc_slot (\"internal\" or 1-16: configures the source only), switch_off (keep, off), assert_previous_events. Sequences and cues are checked before anything is sent; a playing or locked show is refused. Every event is read back and compared exactly. Never sends Go, Record or anything that plays. Needs bridge 0.25.0.",
       inputSchema: {
         timecode: z.number(),
-        mode: z.enum(["create", "replace", "append"]),
+        mode: z.enum(["create", "replace", "append", "replace_group"]),
+        group: z.number().optional().describe("With replace_group: the track group's number; must be the last one (the default)."),
         name: z.string().optional(),
+        group_name: z.string().optional().describe("Name of the built track group."),
         fps: z.number().optional(),
         settings: z.object({ loop_mode: z.enum(["loop", "pause", "off"]).optional(), loop_count: z.number().optional(), tc_slot: z.union([z.literal("internal"), z.number()]).optional(), switch_off: z.enum(["keep", "off"]).optional(), assert_previous_events: z.boolean().optional() }).optional(),
-        tracks: z.array(z.object({ sequence: z.number(), events: z.array(z.object({ at: timeSchema, action: z.enum(ASKED_ACTIONS).optional(), cue: z.union([z.number(), z.string()]).optional() })) })),
+        tracks: z.array(z.object({
+          sequence: z.number(),
+          play: z.boolean().optional().describe("false: the track is switched off."),
+          events: z.union([z.string(), z.array(z.union([z.string(), z.object({ at: timeSchema, action: z.enum([...ASKED_ACTIONS, "flash", "temp"]).optional(), cue: z.union([z.number(), z.string()]).optional(), for: timeSchema.optional() })]))]).describe('Text "<time> <cue or action>[ go|goto][ for <seconds>]" per line or ";", or objects.'),
+        })),
         sound: z.union([z.number(), z.literal(false)]).optional().describe("Number of the sound to add as a track; false: no sound. Default with replace: keep the show's sound tracks."),
         duration: timeSchema.optional().describe("Length of the show (the song), as a time like at. Default: the last event; with a kept sound track the length the show had."),
         allow_unpaired: z.boolean().optional(),

@@ -29,7 +29,9 @@ import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { readObjects, type ObjectSummary } from "./common.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
-import { BATCH_NOTE, batchOptionShape, duplicates, runBatchCall } from "../batch.js";
+import { EXECUTOR_FUNCTIONS, FUNCTION_KEYS, configureExecutor, functionName, type FunctionKey } from "./playback.js";
+import { HeldLock } from "../mutations.js";
+import { BATCH_NOTE, batchOptionShape, duplicates, hasUncertainStep, runBatchCall } from "../batch.js";
 import {
   asRead,
   buildResult,
@@ -274,6 +276,40 @@ interface AssignArgs {
   replace?: boolean;
   label?: string;
   verify?: boolean;
+}
+
+/**
+ * Assign, then set the key, fader and encoder functions given with it (gma3_configure_executor's), as one operation. A
+ * function that is not one is refused before the assignment.
+ */
+export async function assignAndConfigure(ctx: ToolContext, raw: AssignArgs & Partial<Record<FunctionKey, string>>): Promise<OperationResult> {
+  const functions = Object.fromEntries(FUNCTION_KEYS.filter((k) => raw[k] !== undefined).map((k) => [k, raw[k]!]));
+  if (!Object.keys(functions).length) return assignToExecutor(ctx, raw);
+  const op = "assign_to_executor";
+  const v = new Validator();
+  for (const [k, x] of Object.entries(functions)) v.check(() => functionName(k, x, EXECUTOR_FUNCTIONS[k as FunctionKey].allowed));
+  if (raw.macro !== undefined) v.fail(`${Object.keys(functions).join(", ")} can be set for a sequence only, not for a macro`);
+  if (!v.ok) return validationFailure(op, { sequence: raw.sequence, macro: raw.macro, page: raw.page, executor: raw.executor }, v.errors);
+  return ctx.mutations.run(async () => {
+    const held: ToolContext = { ...ctx, mutations: new HeldLock() };
+    const a = await assignToExecutor(held, raw);
+    const good = a.outcome === "succeeded" && a.verification.status !== "mismatched";
+    if (!good) return { ...a, warnings: [...(a.warnings ?? []), `not set, because the assignment did not go through: ${Object.keys(functions).join(", ")}`] };
+    const c = await configureExecutor(held, { page: raw.page, executor: raw.executor, ...functions, verify: raw.verify });
+    const set = c.outcome === "succeeded";
+    // Nothing to change is a success of its own: every function already read as asked.
+    const verification: Verification = !set ? (c.verification.status === "mismatched" ? c.verification : unavailable("the functions were not all set")) : c.noop ? a.verification : c.verification.status === "matched" && a.verification.status === "matched" ? { ...a.verification, checked: `${a.verification.checked ?? "the assigned object"}; ${c.verification.checked ?? "the functions"}` } : c.verification;
+    const outcome = set ? a.outcome : hasUncertainStep(c) ? "unknown" : a.alreadyAssigned && c.outcome === "failed" ? "failed" : "partial";
+    return {
+      ...a,
+      outcome,
+      verification,
+      steps: [...a.steps, ...c.steps.map((s) => ({ ...s, name: `functions_${s.name}` }))],
+      summary: set ? `${a.summary} ${Object.entries(functions).map(([k, x]) => `${k} ${x}`).join(", ")}${c.noop ? " already set" : " set"}.` : `${a.summary} The functions were NOT set: ${c.summary}`,
+      ...(a.warnings?.length || c.warnings?.length ? { warnings: [...(a.warnings ?? []), ...(c.warnings ?? [])] } : {}),
+      functions,
+    } as OperationResult;
+  });
 }
 
 export async function assignToExecutor(ctx: ToolContext, raw: AssignArgs): Promise<OperationResult> {
@@ -528,6 +564,8 @@ const EXECUTOR_DESC = "Executor number on that page: 101-190 (keys), 201-290 (fa
 const NAME_DESC = "Names must not contain \\ \" $ & * ? , . ; ^ { } | ~ (the console strips them); leading/trailing spaces are trimmed.";
 
 export const registerExecutorTools: RegisterTools = (server, ctx) => {
+  // The values are listed once, in gma3_configure_executor (and in a refusal).
+  const functionShape = Object.fromEntries(FUNCTION_KEYS.map((k) => [k, z.string().optional()]));
   server.registerTool(
     "gma3_assign_to_executor",
     {
@@ -539,8 +577,9 @@ export const registerExecutorTools: RegisterTools = (server, ctx) => {
         "and an executor that already holds this object is left alone (alreadyAssigned: true, no command sent). " +
         "Optional label: sends 'Label Page <p>.<e> \"<label>\"' after assigning. On grandMA3 an executor has no label of its own: it shows its assigned object's name, so this RENAMES THE SEQUENCE OR MACRO itself, everywhere it appears (pools, other executors). " +
         "If labelling fails after the assignment the outcome is partial. " +
+        "key_press, key_unpress, ma_key_press, ma_key_unpress, fader, encoder, encoder_left and encoder_right set the executor's functions right after it (a sequence only; the values are gma3_configure_executor's); functions not given stay as the console sets them. " +
         "Does not change the fixture selection or the programmer and never sends Go/On/Off/Toggle or any playback keyword; whether the console changes the selected sequence on assignment is not controlled by this tool. " +
-        "verify (default true) reads the executor back and compares the assigned object (by name and class) and, when a label was given, the executor's displayed name and the sequence's own Name; executor configuration, fader/key functions and playback state are NOT verified. " +
+        "verify (default true) reads the executor back and compares the assigned object (by name and class) and, when a label was given, the executor's displayed name and the sequence's own Name; the functions given are read back too; the rest of the executor configuration and the playback state are NOT verified. " +
         "Mutations from this server are serialised, but another operator or client can still change the executor between the inspection and the assignment. " +
         "Batch form (assignments): each target executor is checked to be empty or to hold that sequence already, unless replace is given for that item (or for the whole call); a target listed twice is refused. " +
         BATCH_NOTE,
@@ -551,11 +590,12 @@ export const registerExecutorTools: RegisterTools = (server, ctx) => {
         executor: z.number().optional().describe(`${EXECUTOR_DESC} Required unless assignments is given.`),
         replace: z.boolean().optional().describe("Replace an executor that holds a different object (default false: fail and report the previous assignment)."),
         label: z.string().optional().describe(`Optional new name for the assigned sequence (an executor displays its assigned object's name). ${NAME_DESC}`),
+        ...functionShape,
         verify: z.boolean().optional().describe("Read the executor (and the sequence, when labelled) back and compare (default true)."),
         assignments: z
-          .array(z.object({ sequence: z.number().optional(), macro: z.number().optional(), page: z.number().optional(), executor: z.number(), replace: z.boolean().optional(), label: z.string().optional() }))
+          .array(z.object({ sequence: z.number().optional(), macro: z.number().optional(), page: z.number().optional(), executor: z.number(), replace: z.boolean().optional(), label: z.string().optional(), ...functionShape }))
           .optional()
-          .describe("Batch form: several assignments, each {sequence or macro, page, executor, replace, label}; page may be given once for all."),
+          .describe("Batch form: several assignments, each {sequence or macro, page, executor, replace, label, functions as above}; page and functions may be given once for all."),
         ...batchOptionShape,
       },
     },
@@ -570,9 +610,9 @@ export const registerExecutorTools: RegisterTools = (server, ctx) => {
               label: (it) => `${it.macro !== undefined ? `Macro ${String(it.macro)}` : `Sequence ${String(it.sequence)}`} -> Page ${String(it.page)}.${String(it.executor)}`,
               key: (it) => `Page ${String(it.page)}.${String(it.executor)}`,
               check: (items) => duplicates(items.map((it) => `Page ${String(it.page)}.${String(it.executor)}`)).map((x) => `${x} is a target more than once in assignments`),
-              run: (it, c) => assignToExecutor(c, it as unknown as AssignArgs),
+              run: (it, c) => assignAndConfigure(c, it as unknown as AssignArgs),
             })
-          : assignToExecutor(ctx, args as AssignArgs),
+          : assignAndConfigure(ctx, args as AssignArgs),
       ),
   );
 

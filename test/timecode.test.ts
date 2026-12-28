@@ -49,8 +49,8 @@ test("events: actions, cues, time order with the given order at the same time, p
 // ---------------------------------------------------------------------------
 
 interface FEvent { raw: number; token: string; status?: string; cue?: { seq: number; no: number } }
-interface FTrack { target: number | null; events: FEvent[]; sound?: number; rawStart?: number | null; offset?: string | null; speed?: string; rangeDuration?: string }
-interface FShow { name: string; groups: FTrack[][]; settings: Record<string, string>; cursor: number; playing?: { since: number; from: number }; applied: number; duration?: number }
+interface FTrack { target: number | null; events: FEvent[]; sound?: number; play?: string; rawStart?: number | null; offset?: string | null; speed?: string; rangeDuration?: string }
+interface FShow { name: string; groups: FTrack[][]; groupNames?: Record<number, string>; settings: Record<string, string>; cursor: number; playing?: { since: number; from: number }; applied: number; duration?: number }
 interface FSeq { cues: number[]; cue: number | null; active: boolean }
 
 class Console {
@@ -81,6 +81,8 @@ class Console {
   offCueTrigger = "";
   ignoreToken = false;
   failCueList = false;
+  /** A Play the console does not take. */
+  ignorePlay = false;
   /** Fields the read leaves out. */
   omit = new Set<string>();
   /** A delay on the show's playback-status read (ms). */
@@ -127,7 +129,7 @@ class Console {
     const subtracks: unknown[] = [];
     const events: unknown[] = [];
     s.groups.forEach((g, gi) => g.forEach((t, ti) => {
-      tracks.push({ group: gi + 1, track: ti + 1, name: t.target ? `<Sequence ${t.target}>` : `Track ${ti + 1}`, target: t.sound ? { class: "Sound", no: t.sound, addr: `snd.${t.sound}`, name: `Song ${t.sound}` } : t.target && this.seqs.has(t.target) ? { class: "Sequence", no: t.target, addr: `seq.${t.target}`, name: `Sequence ${t.target}` } : null });
+      tracks.push({ group: gi + 1, track: ti + 1, name: t.target ? `<Sequence ${t.target}>` : `Track ${ti + 1}`, target: t.sound ? { class: "Sound", no: t.sound, addr: `snd.${t.sound}`, name: `Song ${t.sound}` } : t.target && this.seqs.has(t.target) ? { class: "Sequence", no: t.target, addr: `seq.${t.target}`, name: `Sequence ${t.target}` } : null, play: t.play ?? "" });
       ranges.push({ group: gi + 1, track: ti + 1, range: 1, rawStart: t.rawStart === undefined ? 0 : t.rawStart ?? undefined, offset: t.offset === undefined ? "0.00" : t.offset ?? undefined, ...(t.sound && t.speed === undefined ? {} : { speedFactor: t.speed ?? "1.0000000000" }), ...(t.rangeDuration ? { duration: t.rangeDuration } : {}) });
       if (t.events.length) subtracks.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, class: "CmdSubTrack", count: t.events.length });
       if (!this.dropEvents) t.events.forEach((e, ei) => events.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, index: ei + 1, raw: e.raw, token: e.token, tokenCode: code(e.token), name: e.status === "Off" ? `${e.token}(Release)` : e.token, ...(e.status ? { status: e.status } : {}), cue: e.cue ? { sequence: e.cue.seq, no: e.cue.no * 1000, addr: `cue.${e.cue.seq}.${e.cue.no}` } : null }));
@@ -135,7 +137,7 @@ class Console {
     const settings: Record<string, unknown> = { Name: s.name, Cursor: s.cursor.toFixed(2), RawDuration: Math.round(this.duration(s) * RAW_PER_SECOND), ...s.settings };
     if (this.omit.has("RawDuration")) delete settings.RawDuration;
     for (const k of this.omit) delete settings[k];
-    return { no: n, settings, ...(this.omit.has("playing") ? {} : { playing: !!s.playing }), groups: s.groups.map((_, i) => ({ group: i + 1 })), tracks, ranges, subtracks, events, eventCount: events.length, truncated: false };
+    return { no: n, settings, ...(this.omit.has("playing") ? {} : { playing: !!s.playing }), groups: s.groups.map((_, i) => ({ group: i + 1, name: s.groupNames?.[i + 1] ?? `TrackGroup ${i + 1}` })), tracks, ranges, subtracks, events, eventCount: events.length, truncated: false };
   }
 
   install(h: Harness): void {
@@ -231,6 +233,18 @@ class Console {
         this.edits.push(`${args.property} ${ev[4]}=${args.value}`);
         if (!this.ignoreToken) e.token = String(args.value);
         return { value: e.token };
+      }
+      const part = String(args.ref).match(/^Timecode (\d+)\.(\d+)(?:\.(\d+))?$/);
+      if (part) {
+        const show = this.shows.get(Number(part[1]))!;
+        if (part[3]) {
+          this.edits.push(`${args.property} of track ${part[3]}=${args.value}`);
+          const tr = show.groups[Number(part[2]) - 1][Number(part[3]) - 1];
+          if (!this.ignorePlay) tr.play = String(args.value);
+          return { value: this.ignorePlay ? "" : tr.play };
+        }
+        (show.groupNames ??= {})[Number(part[2])] = String(args.value);
+        return { value: String(args.value) };
       }
       const s = this.shows.get(Number(String(args.ref).replace("Timecode ", "")))!;
       const p = String(args.property);
@@ -337,6 +351,80 @@ test("replace removes the groups and keeps the show; append keeps the earlier gr
   assert.equal(app.result.verification.status, "matched", JSON.stringify(app.result.verification));
   assert.equal(app.result.group, 2);
   assert.equal(con.shows.get(901)!.groups.length, 2);
+});
+
+test("events as text: a time and a cue or action, held for some seconds; the same events as objects", () => {
+  const text = parseTrack("t", { sequence: 9, events: "1 3; 2.5 off\n0:00:04.5 cue 2 go;  6 flash for 0.5 ; 6.5 flash for 0.5;8 4 for 2;10 1;" }, undefined);
+  const objects = parseTrack("t", { sequence: 9, events: [{ at: 1, cue: 3 }, { at: 2.5, action: "off" }, { at: 4.5, cue: 2, action: "go" }, { at: 6, action: "flash", for: 0.5 }, { at: 6.5, action: "flash_press", for: 0.5 }, { at: 8, cue: 4, for: 2 }, "10 1"] }, undefined);
+  assert.deepEqual(text, objects);
+  assert.deepEqual(orderEvents(text.events).map((e) => [e.seconds, e.action, e.cueNo ?? null, !!e.auto]), [
+    [1, "goto", 3, true], [2.5, "off", null, false], [4.5, "go", 2, false],
+    // An end comes before what starts at the same time.
+    [6, "flash_press", null, false], [6.5, "flash_release", null, false], [6.5, "flash_press", null, false], [7, "flash_release", null, false],
+    [8, "goto", 4, true], [10, "off", null, false], [10, "goto", 1, true],
+  ]);
+  assert.deepEqual(pairProblems(text.events), []);
+  for (const [events, re] of [["1", /must read/], ["1 flash", /needs for/], ["1 off for 2", /not with off/], ["1 3 off", /must read/], ["1 cue off", /not a cue number/], ["1 flash for 0", /longer than 0/], ["1 off go", /not a cue number/], ["1 bang", /action must be one of/], ["x 3", /must be seconds/], ["1 flash_release for 1", /not with flash_release/], [" ; ", /non-empty list/], ["", /non-empty list/]] as const) {
+    assert.throws(() => parseTrack("t", { sequence: 9, events }, undefined), (e: unknown) => e instanceof ValidationError && re.test(e.message), events);
+  }
+  assert.throws(() => parseTrack("t", { sequence: 9, events: [{ at: 1, cue: 1, until: 3 }] }, undefined), /until is not an event field/);
+  assert.throws(() => parseTrack("t", { sequence: 9, play: "no", events: "1 1" }, undefined), /play must be true or false/);
+});
+
+test("play: false switches a track off before it gets events; a track that stays on is a mismatch", async () => {
+  const tracks = [{ sequence: 908, events: "0.3 1; 1 off" }, { sequence: 909, play: false, events: "0.2 flash for 0.5" }];
+  const { result } = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", group_name: "Effects", tracks });
+  assert.equal(result.verification.status, "matched", JSON.stringify(result.verification));
+  assert.match(result.verification.checked, /switched off where asked/);
+  assert.deepEqual(con.edits, ["add_group", "add_track", "set_target", "set_target", "Play of track 2=No", "add_events", "add_events"]);
+  assert.deepEqual([con.shows.get(901)!.groupNames, con.shows.get(901)!.groups[0].map((t) => t.play)], [{ 1: "Effects" }, [undefined, "No"]]);
+  assert.deepEqual(result.show.tracks.map((t: any) => t.play), [undefined, false], "a track that is on says nothing");
+  const read = await h.callJson("gma3_timecodes", { timecode: 901, summary: true });
+  assert.deepEqual(read.result.tracks.map((t: any) => t.play), [undefined, false]);
+
+  con.edits = [];
+  con.ignorePlay = true;
+  const bad = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "append", tracks });
+  assert.equal(bad.isError, true);
+  assert.match(stepError(bad.result, "play_off_2"), /did not apply Play="No"/);
+  assert.ok(!con.edits.includes("add_events"), "no events on a track that should be off and is not");
+});
+
+test("replace_group builds the last group again: its name, switched off tracks and sound stay, the other groups too", async () => {
+  await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: [SHOW[0]], sound: 2, duration: 30 });
+  await h.callJson("gma3_build_timecode", { timecode: 901, mode: "append", group_name: "FX", tracks: [{ sequence: 909, play: false, events: "0.2 flash for 0.5" }] });
+  const main = structuredClone(con.shows.get(901)!.groups[0]);
+  con.commands = [];
+  const { result } = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace_group", tracks: [{ sequence: 909, events: "5 flash for 1; 7 1 for 1" }, { sequence: 908, events: "20 2 for 1" }] });
+  assert.equal(result.verification.status, "matched", JSON.stringify(result.verification));
+  const s = con.shows.get(901)!;
+  assert.deepEqual(con.commands.filter((c) => /^Delete/.test(c)), ["Delete Timecode 901.2 /NoConfirmation"]);
+  assert.deepEqual(s.groups[0], main, "the first group, with the song, is untouched");
+  assert.equal(s.groups.length, 2);
+  assert.equal(s.groupNames![2], "FX");
+  assert.deepEqual(s.groups[1].map((t) => t.play), ["No", "No"], "a sequence new in a group that was all off is off too");
+  assert.match(result.warnings.join(), /switched off as the track group was before: Sequence 909, 908/);
+  assert.equal(con.duration(s), 30, "the length of the song stays");
+  const armed = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace_group", group: 2, group_name: "FX armed", tracks: [{ sequence: 909, play: true, events: "5 flash for 1" }] });
+  assert.equal(armed.result.verification.status, "matched", JSON.stringify(armed.result.verification));
+  assert.deepEqual([s.groups[1].map((t) => t.play), s.groupNames![2]], [[undefined], "FX armed"]);
+
+  con.commands = [];
+  con.edits = [];
+  for (const [args, re] of [[{ group: 1 }, /only the last track group/], [{ group: 3 }, /has no track group 3/]] as const) {
+    const r = await h.callJson("gma3_build_timecode", { timecode: 901, mode: "replace_group", ...args, tracks: [SHOW[0]] });
+    assert.match(stepError(r.result, "read_timecode"), re);
+  }
+  con.show(902);
+  assert.match(stepError((await h.callJson("gma3_build_timecode", { timecode: 902, mode: "replace_group", tracks: [SHOW[0]] })).result, "read_timecode"), /no track group; use mode append/);
+  assert.match((await h.callJson("gma3_build_timecode", { timecode: 901, mode: "append", group: 2, tracks: [SHOW[0]] })).result.validationErrors.join(), /group goes with mode replace_group/);
+  assert.deepEqual([con.commands, con.edits], [[], []]);
+});
+
+test("while a build waits for the console the events are not read", async () => {
+  await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: SHOW });
+  const reads = h.fake.requests.filter((r) => r.op === "timecode.read").map((r) => r.args.maxEvents ?? "all");
+  assert.deepEqual(reads, ["all", 0, 0, "all"], "before, the group, the second track, the read-back");
 });
 
 test("a read-back that lost the target or the events is a mismatch", async () => {

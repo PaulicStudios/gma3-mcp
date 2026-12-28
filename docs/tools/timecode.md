@@ -85,13 +85,23 @@ Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
 
 ## `gma3_build_timecode`
 
-`{timecode, mode, name?, fps?, settings?, tracks, allow_unpaired?, preview?, verify?}`.
+`{timecode, mode, group?, name?, group_name?, fps?, settings?, tracks, sound?, duration?, allow_unpaired?, preview?, verify?}`.
 
 | `mode` | Requires | Does |
 | --- | --- | --- |
 | `create` | the show does not exist | `Store Timecode N /NoConfirmation`, then the group |
 | `replace` | the show exists, is not playing or locked | `Delete Timecode N.G /NoConfirmation` for every group (last first), then the group; the show's name and settings are kept, and its sound tracks and length are put back (below) |
 | `append` | the same | a new track group after the existing ones, which are verified unchanged |
+| `replace_group` | the same, and a track group | `Delete Timecode N.G /NoConfirmation` for the last group only, then builds it again; the other groups are verified unchanged |
+
+**One group of several.** `replace_group` is for a part of a show that is built again and again, such as effects beside the
+cues of the song. Groups are addressed by position, so only the last one can be replaced (`group`, its number, is a check).
+What it had stays unless the call says otherwise: its name (`group_name`), its sound, and which sequences are switched off.
+A sequence that is new in a group whose tracks were all off comes off too. The result names what came off.
+
+**Switched off tracks.** `play: false` on a track writes `Play` = `No` to it before it gets its events, so that a track that
+must not fire yet never holds events while it is on. The read-back checks it, and `gma3_timecodes` shows `play: false` on
+such a track. `group_name` names the track group.
 
 **Sound.** `sound: N` adds a track with Sound N after the sequence tracks (`Assign Sound N At Timecode T.G.K`), playing from
 the start of the show; `duration` (a time like `at`) sets the length of the show, which otherwise ends at its last event (a length that was set once stays, also with `sound: false`).
@@ -105,7 +115,10 @@ warns). The read-back checks the sound, the offset and speed factor of a kept tr
 range of a sound has no speed factor on the console (onPC 2.5.1: the property is not listed and a write to it is ignored),
 so a missing one counts as normal speed.
 
-- `tracks: [{sequence, events: [{at, action, cue?}]}]`. Each `action` maps to a token:
+- `tracks: [{sequence, events, play?}]`. `events` is a list of `{at, action, cue?, for?}`, or text with one event per line
+  or `;`: `"<time> <cue or action>[ go|goto][ for <seconds>]"`. Text and objects mean the same and can be mixed in a list:
+  `"12.5 3; 20 off; 31 flash for 0.3; 40 4 for 5"`. `for` adds the end: `flash` and `temp` become a press and its release, a
+  cue (or `go`, `on`) gets an `off` that much later. An end is stored before other events at the same time. Each `action` maps to a token:
 
   | `action` | Token |
   | --- | --- |

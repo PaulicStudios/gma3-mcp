@@ -2,6 +2,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
 import { SILENT } from "./helpers/fake-bridge.ts";
+import { registerExecutorTools } from "../src/tools/executors.ts";
 import { registerPlaybackTools, functionName, lockState, EXECUTOR_FUNCTIONS } from "../src/tools/playback.ts";
 import { ValidationError } from "../src/validate.ts";
 
@@ -179,7 +180,7 @@ function pick(all: Record<string, unknown>, fields: string[]): Record<string, un
 let h: Harness;
 let con: Console;
 before(async () => {
-  h = await startHarness(registerPlaybackTools);
+  h = await startHarness((server, ctx) => { registerPlaybackTools(server, ctx); registerExecutorTools(server, ctx); });
 });
 after(async () => {
   await h.close();
@@ -195,6 +196,57 @@ const sets = () => h.fake.requests.filter((r) => r.op === "set").map((r) => `${r
 // ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
+
+test("configure_executor executors: one call for many; defaults, a misspelt setting and a double are checked first", async () => {
+  const { result, isError } = await h.callJson("gma3_configure_executor", { page: 1, key_press: "Toggle", executors: [{ executor: 201 }, { executor: 202, key_press: "Flash" }, { page: 2, executor: 305 }] });
+  assert.equal(isError, false, JSON.stringify(result));
+  assert.deepEqual(sets(), ["Page 1.201 KeyPress=Toggle", "Page 1.202 KeyPress=Flash", "Page 2.305 KeyPress=Toggle"]);
+  h.fake.requests.length = 0;
+  for (const [args, re] of [
+    [{ page: 1, executors: [{ executor: 201, key: "Flash" }] }, /executors\[0\]\.key is not a setting/],
+    [{ page: 1, key_press: "Go+", executors: [{ executor: 201 }, { executor: 201 }] }, /listed more than once/],
+    [{ page: 1, executor: 201, executors: [{ executor: 202 }] }, /give executor in each item/],
+  ] as const) {
+    const bad = await h.callJson("gma3_configure_executor", args);
+    assert.equal(bad.isError, true);
+    assert.match(bad.result.validationErrors.join(), re);
+  }
+  assert.equal(h.fake.requests.length, 0);
+});
+
+test("assign_to_executor sets the functions given with it, in one operation", async () => {
+  const assign = () => h.fake.on("cmd", (args) => {
+    const m = String(args.command).match(/^Assign Sequence (\d+) At Page (\d+)\.(\d+)$/)!;
+    con.exec(Number(m[2]), Number(m[3]), Number(m[1]));
+    return { command: args.command, feedback: "OK" };
+  });
+  assign();
+  con.exec(2, 110, 5);
+  con.pages.get(2)!.execs.delete(110);
+  const { result, isError } = await h.callJson("gma3_assign_to_executor", { page: 2, key_press: "Toggle", assignments: [{ sequence: 5, executor: 110 }, { sequence: 7, executor: 111, key_press: "Flash", fader: "Speed" }], detail: true });
+  assert.equal(isError, false, JSON.stringify(result));
+  assert.equal(result.verification.status, "matched", JSON.stringify(result.verification));
+  assert.deepEqual(sets(), ["Page 2.110 KeyPress=Toggle", "Page 2.111 KeyPress=Flash", "Page 2.111 Fader=Speed"]);
+
+  // Already assigned and already set: nothing is sent.
+  h.fake.requests.length = 0;
+  const again = await h.callJson("gma3_assign_to_executor", { page: 2, sequence: 5, executor: 110, key_press: "toggle" });
+  assert.equal(again.result.outcome, "succeeded", JSON.stringify(again.result));
+  assert.equal(again.result.verification.status, "matched");
+  assert.deepEqual([sets(), h.fake.commands], [[], []]);
+
+  // A function that is none, or one for a macro: refused before the assignment.
+  for (const args of [{ sequence: 5, key_press: "Bogus" }, { macro: 3, key_press: "Go+" }]) assert.ok((await h.callJson("gma3_assign_to_executor", { page: 2, executor: 112, ...args })).result.validationErrors?.length);
+  assert.deepEqual(h.fake.commands, []);
+
+  // The console keeps the old function: assigned, but not a success.
+  con.refuse = { KeyPress: ["Black"] };
+  const kept = await h.callJson("gma3_assign_to_executor", { page: 2, sequence: 5, executor: 113, key_press: "Black" });
+  assert.equal(kept.isError, true);
+  assert.equal(kept.result.outcome, "partial");
+  assert.notEqual(kept.result.verification.status, "matched");
+  assert.match(kept.result.summary, /functions were NOT set/);
+});
 
 test("functionName matches case-insensitively and refuses functions that do not apply to the element", () => {
   assert.equal(functionName("key_press", "temp", EXECUTOR_FUNCTIONS.key_press.allowed), "Temp");
