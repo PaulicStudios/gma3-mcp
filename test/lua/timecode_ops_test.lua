@@ -164,7 +164,7 @@ end
 
 
 local r = request("ping")
-check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.64.0", J(r))
+check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.65.0", J(r))
 
 r = request("timecode.read", { timecode = 902 })
 check("a missing show is not found", not r.ok and r.code == "not-found", J(r))
@@ -250,6 +250,18 @@ do -- packed (0.64.0): the same events as one text; structure only counts them
     end
   end
   check("packed names every event as the full read does", same, J({ got.packed, full.events }))
+  do -- execute (0.65.0): the events that do not run their command
+    local first = tc
+    local function kid(h, class) for _, k in ipairs(registry[h].kids or {}) do if registry[k].class == class then return k end end end
+    local st = kid(kid(kid(kid(first, "TrackGroup"), "Track"), "TimeRange"), "CmdSubTrack")
+    local e = registry[st].kids[2]
+    local was = registry[e].props.executecommand
+    registry[e].props.executecommand = "No"
+    local ex = request("timecode.read", { timecode = 901, packed = true, execute = true }).result.packed
+    local slow = request("timecode.read", { timecode = 901 }).result.events[2].executeCommand
+    registry[e].props.executecommand = was
+    check("execute names the events that do not run their command", #ex.noExecute == 1 and ex.noExecute[1] == "1,1,1,1,2" and slow == "No" and ex.text == got.packed.text and got.packed.noExecute == nil, J(ex))
+  end
   local some = request("timecode.read", { timecode = 901, packed = true, only = { ["1.1.1.1"] = { 2, 99 } } }).result
   local idx = {}
   for ei in some.packed.text:gsub("^[%d,]+:", ""):gmatch("(%d+),%d+,%-?%d+,[^,]*,%d+") do idx[#idx + 1] = ei end

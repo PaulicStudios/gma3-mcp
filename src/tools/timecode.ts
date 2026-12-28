@@ -316,7 +316,7 @@ export interface TimecodeRead {
   truncated: boolean;
   /** Bridge 0.64.0, when asked for: the events as one text (plugin: tcPacker); unpackEvents puts them into `events`. */
   only?: boolean;
-  packed?: { tokens?: Record<string, string>; cues?: Array<NonNullable<RawEvent["cue"]>>; text?: string };
+  packed?: { tokens?: Record<string, string>; cues?: Array<NonNullable<RawEvent["cue"]>>; text?: string; noExecute?: string[] };
 }
 
 /** The packed events as events. A line that does not read as one is a failed read, never a missing event. */
@@ -324,6 +324,7 @@ export function unpackEvents(r: TimecodeRead): TimecodeRead {
   if (!r.packed) return r;
   const { packed, ...rest } = r;
   const events: RawEvent[] = [];
+  const off = new Set(packed.noExecute ?? []);
   for (const line of (packed.text ?? "").split("\n")) {
     if (!line) continue;
     const at = line.match(/^(\d+),(\d+),(\d+),(\d+):(.+)$/);
@@ -334,7 +335,7 @@ export function unpackEvents(r: TimecodeRead): TimecodeRead {
       const token = m ? packed.tokens?.[m[3]] : undefined;
       const cue = m && m[5] !== "0" ? packed.cues?.[Number(m[5]) - 1] : null;
       if (!m || token === undefined || cue === undefined) throw new Error("the bridge's packed events could not be read");
-      events.push({ group, track, range, subtrack, index: Number(m[1]), raw: Number(m[2]), token, tokenCode: Number(m[3]), ...(m[4] !== "~" ? { status: m[4] } : {}), cue });
+      events.push({ group, track, range, subtrack, index: Number(m[1]), raw: Number(m[2]), token, tokenCode: Number(m[3]), ...(m[4] !== "~" ? { status: m[4] } : {}), cue, ...(off.has(`${at.slice(1, 5).join(",")},${m[1]}`) ? { executeCommand: "No" } : {}) });
     }
   }
   const all = [...events, ...rest.events].sort((a, b) => a.group - b.group || a.track - b.track || a.range - b.range || a.subtrack - b.subtrack || a.index - b.index);
@@ -346,15 +347,23 @@ const NEEDS_BRIDGE = "the console runs an older bridge plugin (bridge 0.25.0 rea
 const notFound = (err: unknown) => err instanceof BridgeError && /not-found|no objects? found/i.test(err.message);
 const unknownOp = (err: unknown) => err instanceof BridgeError && /unknown op|not supported|no such op/i.test(err.message);
 
+/** Bridges that answered a "list" read without noExecute: the next one asks for everything at once. */
+const withoutExecute = new WeakSet<object>();
+
 /**
  * One show through `timecode.read`; null when it does not exist. "structure": without the events, which are most of the
  * work. "events": each event's time, action and cue only (not its ExecuteCommand, FadeOverride and Note), in a fraction of
  * the time; an older bridge gives everything. A record: only these events (place "group.track.range.subtrack": positions),
- * with `only: true` in the result; an older bridge gives everything, without `only`.
+ * with `only: true` in the result; an older bridge gives everything, without `only`. "list": as "events", and
+ * executeCommand "No" where an event has it (bridge 0.65.0; 0.64.0 is asked again for everything).
  */
-export async function readTimecode(bridge: Gma3Bridge, n: number, t: number, what: "all" | "events" | "structure" | Record<string, number[]> = "all"): Promise<TimecodeRead | null> {
+export async function readTimecode(bridge: Gma3Bridge, n: number, t: number, what: "all" | "list" | "events" | "structure" | Record<string, number[]> = "all"): Promise<TimecodeRead | null> {
+  if (what === "list" && withoutExecute.has(bridge)) what = "all";
   try {
-    return unpackEvents((await bridge.request("timecode.read", { timecode: n, ...(what === "structure" ? { maxEvents: 0 } : what === "events" ? { packed: true } : what === "all" ? {} : { packed: true, only: what }) }, t)) as TimecodeRead);
+    const r = (await bridge.request("timecode.read", { timecode: n, ...(what === "structure" ? { maxEvents: 0 } : what === "events" ? { packed: true } : what === "list" ? { packed: true, execute: true } : what === "all" ? {} : { packed: true, only: what }) }, t)) as TimecodeRead;
+    if (what !== "list" || !r.packed || r.packed.noExecute) return unpackEvents(r);
+    withoutExecute.add(bridge);
+    return await readTimecode(bridge, n, t);
   } catch (err) {
     if (unknownOp(err)) throw new Error(NEEDS_BRIDGE);
     if (notFound(err)) return null;
@@ -497,7 +506,7 @@ export async function readTimecodes(ctx: ToolContext, raw: { timecode?: unknown;
   } else {
     const n = finiteNumber("timecode", raw.timecode, { integer: true, min: 1, max: 99999 })!;
     // Every event's own settings are shown only where every event is.
-    const r = await readTimecode(bridge, n, t, raw.summary ? "events" : "all");
+    const r = await readTimecode(bridge, n, t, raw.summary ? "events" : "list");
     if (!r) return { timecode: n, exists: false };
     const show = presentShow(r, fps);
     const v = new Validator();

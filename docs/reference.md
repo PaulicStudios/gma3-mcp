@@ -577,12 +577,16 @@ is not a read ends the frame, because the console applies some changes one frame
 
 ### Preset reads (plugin v0.22.0, SB-03)
 
-Three read-only ops (not guarded, usable with Lua disabled):
+Read-only ops (not guarded, usable with Lua disabled):
 
 * `cue.values {ref: "Sequence N", sequence: N, to?, fixtures?, listed?, resume?, budgetMs?}` (0.63.0, read-only): what cues store, for a state with
   tracking counted in: `{tracking, total, cues: [{no, name, release, break, parts: [{part, ownData, trackingDistance, wide, rows, unread}]}], next?}`.
   Cue numbers are times 1000. With `listed` a value that a later cue of the same answer stores again before the next listed cue is left out.
   `next` is the `resume` of the next request.
+* `cue.sheet {ref: "Sequence N", from?, to?, cues?, limit?, held?, fields?, columns?, resume?, budgetMs?}` (0.65.0, read-only): what cues are made of, without
+  the stored values: `{total, held, unnumbered, cues: [{no, name, props, parts: [{part, timing, command, lines, unread}], unread}], next?, more?}`.
+  Cue numbers are times 1000, `cues` lists them. A line has the `fields` as stored and those `columns`, as displayed, that are not empty or None.
+  `next` is the `resume` of the next request (send `held` along), `more` the first cue beyond `limit` (200).
 * `preset.read {ref, typesFor?}` (a preset, e.g. `"Preset 4.12"`, or its numeric address): `{ref, addr, addrNative,
   no, name, pool: {no, name}, presetMode, storedData, featureGroup, lock, maxDepth, hasMAtricks, magic, inputFilter,
   referencedBy, dependencies, dependenciesReadable, rows, count, truncated, types?}`. Each row comes from
@@ -655,7 +659,7 @@ Timecode events have no command-line address, so two ops reach them (evidence:
   With `packed: true` (0.64.0; `only: {"group.track.range.subtrack": [index...]}` reads just these events and counts the others) the events come as one text, for about a third of the console calls:
   `packed: {tokens: {code: name}, cues: [cue...], text}` with a line `group,track,range,subtrack:` per subtrack, then
   `index,raw,token code,status,cue;...` (`~`: no status; `cue` counts from 1 in `cues`, 0: none). It has no `executeCommand`,
-  `fadeOverride` and `note`. An event that cannot be read this way is still in `events`. `maxEvents: 0` only counts the events.
+  `fadeOverride` and `note`; with `execute: true` (0.65.0) `noExecute` lists `"group,track,range,subtrack,index"` of every event whose ExecuteCommand is No. An event that cannot be read this way is still in `events`. `maxEvents: 0` only counts the events.
 
   `eventCount` and `truncated` (more than `maxEvents`, default and maximum 5000) report completeness. The lists are
   flat because replies nest at most six levels.

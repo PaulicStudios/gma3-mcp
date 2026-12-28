@@ -136,7 +136,7 @@ local function request(op, args)
 end
 
 local r = request("ping")
-check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.64.0", J(r))
+check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.65.0", J(r))
 
 r = request("preset.read", { ref = "Preset 23.3" })
 local res = r.ok and r.result or {}
@@ -203,6 +203,66 @@ do
   until not from or rounds > 20
   sock.gettime = real
   check("cue.values: a used up budget says where to go on; to is the last cue", table.concat(seen, ",") == "1000,2500" and rounds > 1, table.concat(seen, ",") .. " in " .. rounds)
+end
+
+-- cue.sheet (0.65.0)
+do
+  local group = H({ name = "Wash", class = "Group", no = 31, addr = "14.14.1.6.31", props = {} })
+  local function line(class, props) return H({ name = "Recipe", class = class, props = props }) end
+  local gone = H({ name = "Old", class = "Cue", props = {} })
+  local p0 = cuePart(0, nil, { CueInFade = "2.00", Command = "Off Sequence 9", CommandEnabled = "No" })
+  registry[p0].children = {
+    line("StandardRecipe", { Enabled = true, Selection = group, Values = source, XBlock = "2", XWings = "None", FadeFromX = "" }),
+    line("PhaserRecipe", { Enabled = false, Selection = group }), line("Other", {}),
+  }
+  local p1 = cuePart(1, nil, {})
+  registry[p1].children = { line("StandardRecipe", { Enabled = true, Selection = group, Values = deleted }) }
+  registry[seq].children = {
+    H({ name = "OffCue", class = "Cue", props = {} }), cueOf(0, "CueZero", {}), cueOf(1, "One", { p0, p1 }, { TrigType = "Follow", Note = "hi" }),
+    cueOf(2.5, "Two", {}), cueOf(3, "Three", { cuePart(0, nil, {}) }), cueOf(4, "Four", {}),
+  }
+  local ask = function(x)
+    x.ref = x.ref or "Sequence 1"; x.budgetMs = x.budgetMs or 1000
+    x.fields = { "Enabled", "Selection", "Values" }; x.columns = { "XBlock", "XWings", "FadeFromX", "NotThere" }
+    return request("cue.sheet", x)
+  end
+  local nos = function(res) local t = {}; for _, c in ipairs(res.result.cues) do t[#t + 1] = string.format("%d", c.no) end; return table.concat(t, ",") end
+  local q = ask({})
+  local one = q.ok and q.result.cues[1]
+  local l = one and one.parts[1].lines
+  check("cue.sheet: the numbered cues with settings, times and command", q.ok and nos(q) == "1000,2500,3000,4000" and q.result.unnumbered == 0 and q.result.next == nil and q.result.more == nil
+    and one.name == "One" and one.props.trigType == "Follow" and one.props.note == "hi" and one.parts[1].timing.cueInFade == "2.00" and one.parts[1].command.text == "Off Sequence 9" and one.parts[1].command.enabled == false, J(q))
+  check("cue.sheet: recipe lines of both kinds and every part; only columns that are set", l and #l == 2 and l[1].class == "StandardRecipe" and l[1].fields.Selection.class == "Group" and l[1].fields.Values.addr == "14.14.1.5.4.902"
+    and l[1].fields.XBlock == "2" and l[1].fields.XWings == nil and l[1].fields.FadeFromX == nil and l[1].fieldErrors == nil and l[2].class == "PhaserRecipe" and l[2].fields.Enabled == false and one.parts[2].part == 1 and #one.parts[2].lines == 1, J(l))
+  check("cue.sheet: a deleted preset is not named as a preset", one and one.parts[2].lines[1].fields.Values.invalid == true and one.parts[2].lines[1].fields.Values.class == nil, J(one))
+  check("cue.sheet: from, to, cues and limit", nos(ask({ from = 2500, to = 3000 })) == "2500,3000" and nos(ask({ cues = { 1000, 4000, 9000 } })) == "1000,4000" and nos(ask({ limit = 2 })) == "1000,2500" and ask({ limit = 2 }).result.more == 3000 and ask({ limit = 4 }).result.more == nil)
+  -- The same group and preset are described once per answer.
+  local plain, reads = J(q.result.cues), 0
+  local addr = methods.Addr
+  methods.Addr = function(u) if u == group then reads = reads + 1 end; return addr(u) end
+  local ids, n = {}, 0
+  HandleToInt = function(h) if not ids[h] then n = n + 1; ids[h] = n end; return ids[h] end
+  local again = ask({})
+  methods.Addr = addr; HandleToInt = nil
+  check("cue.sheet: known by its handle, a group is described once, with the same answer", reads == 1 and again.ok and #J(again.result.cues) == #plain and again.result.cues[1].parts[2].lines[1].fields.Selection.name == "Wash", reads)
+  local kids = registry[seq].children
+  invalid[gone] = true
+  registry[seq].children = { kids[3], gone, kids[4] }
+  check("cue.sheet: a cue without a readable number is counted", ask({}).result.unnumbered == 1 and nos(ask({})) == "1000,2500")
+  registry[seq].children = kids
+  local bad = ask({ ref = "Preset 23.3" })
+  check("cue.sheet: only a sequence", bad.ok == false and tostring(bad.error):find("not a sequence") ~= nil, J(bad))
+  local sock = require("socket")
+  local real, t = sock.gettime, 0
+  sock.gettime = function() t = t + 1; return t end
+  local seen, from, held, rounds, more = {}, nil, 0, 0, nil
+  repeat
+    local x = ask({ resume = from, held = held, limit = 3, budgetMs = 1 }).result
+    for _, c in ipairs(x.cues) do seen[#seen + 1] = string.format("%d", c.no) end
+    from, held, more, rounds = x.next, x.held, x.more, rounds + 1
+  until not from or rounds > 20
+  sock.gettime = real
+  check("cue.sheet: resumed with the limit counted over all answers", table.concat(seen, ",") == "1000,2500,3000" and more == 4000 and rounds > 1, table.concat(seen, ",") .. " in " .. rounds)
 end
 
 r = request("preset.context", { pool = 4 })

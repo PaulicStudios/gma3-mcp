@@ -176,8 +176,10 @@ export const listComplete = (r: { total?: number; offset?: number; count?: numbe
 
 const NEEDS_BRIDGE = "the console runs an older bridge plugin (bridge 0.24.0 reads the cooked state of a cue part); update the plugin";
 
+export interface LineItem { class?: string; index?: number; name?: string; fields?: Record<string, unknown>; fieldErrors?: Record<string, unknown> }
+
 export async function readLines(bridge: Gma3Bridge, t: Target, timeout: number): Promise<Line[] | null> {
-  let res: { total?: number; offset?: number; count?: number; items?: Array<{ class?: string; index?: number; name?: string; fields?: Record<string, unknown>; fieldErrors?: Record<string, unknown> }> };
+  let res: { total?: number; offset?: number; count?: number; items?: LineItem[] };
   try {
     res = (await bridge.request("children", { ref: targetRef(t), fields: LINE_FIELDS, asText: false, limit: 1000 }, timeout)) as typeof res;
   } catch (err) {
@@ -185,8 +187,13 @@ export async function readLines(bridge: Gma3Bridge, t: Target, timeout: number):
     throw err;
   }
   if (!listComplete(res)) throw new IncompleteRead(`${label(t)} has ${res.total} children; only ${res.count ?? res.items?.length ?? 0} were read`);
+  return linesOf(res.items ?? []);
+}
+
+/** The recipe lines among listed children. */
+export function linesOf(items: LineItem[]): Line[] {
   const lines: Line[] = [];
-  (res.items ?? []).forEach((it, i) => {
+  items.forEach((it, i) => {
     if (it.class !== "StandardRecipe" && it.class !== "PhaserRecipe") return;
     const f = it.fields ?? {};
     const unread = Object.entries(it.fieldErrors ?? {}).filter(([, e]) => e !== undefined && e !== null).map(([k]) => k);

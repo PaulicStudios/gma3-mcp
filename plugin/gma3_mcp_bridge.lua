@@ -156,7 +156,7 @@ local my_handle     = select(4, ...)
 local socket = require("socket")
 local json   = require("json")
 
-local VERSION      = "0.64.0"
+local VERSION      = "0.65.0"
 local DEFAULT_PORT = 9800
 -- Execution policy defaults for the "lua" op (see header). Changed per start with the
 -- "luatime=<ms>" / "luasteps=<n>" tokens, or at runtime with "lua on|off".
@@ -650,9 +650,14 @@ local function resolveMany(ref)
   return list
 end
 
-local function roleEdit()
-  if Enums and Enums.Roles and Enums.Roles.Edit then return Enums.Roles.Edit end
-  return nil
+local roleEdit
+do
+  -- Every property read asks for it, and looking it up costs console calls of its own: once found it is kept (0.65.0).
+  local edit
+  roleEdit = function()
+    if edit == nil and Enums and Enums.Roles then edit = Enums.Roles.Edit end
+    return edit
+  end
 end
 
 -- SU-21 (0.36.0): an object's TAGS, the tags it carries. The Edit role reads "#<hex>:<protect>,..." (tag handles;
@@ -8338,6 +8343,100 @@ ops["cue.values"] = function(args)
   return out
 end
 
+-- cue.sheet (0.65.0, read-only): what many cues are made of, for a table: settings, times, command and recipe lines, without
+-- the stored values. args: { ref (a sequence), from?, to? (No x 1000), cues? = [No x 1000, ...], limit?, resume?, budgetMs?,
+--   fields? = names read from every recipe line as stored, columns? = names read as displayed }
+-- -> { cues = [{ no, name, props, parts = [{ part, timing, command, lines, unread }], unread }], unnumbered, next?, more? }
+-- A line is { class, index, name, fields, fieldErrors }; a column that is empty, None or that the line does not have is left out. `next`: go on there
+-- after budgetMs; `more`: the first cue beyond limit.
+ops["cue.sheet"] = function(args)
+  local seq = resolve(args.ref)
+  if safeCall(seq, "GetClass") ~= "Sequence" then raise("[bad-args] " .. tostring(args.ref) .. " is not a sequence") end
+  local from, to, limit = tonumber(args.from), tonumber(args.to), tonumber(args.limit) or 200
+  local budget = math.max(1, math.min(tonumber(args.budgetMs) or 60, 1000)) / 1000
+  local want
+  if type(args.cues) == "table" then
+    want = {}
+    for _, no in ipairs(args.cues) do want[math.floor((tonumber(no) or -1) + 0.5)] = true end
+  end
+  local okK, kids = pcall(seq.Children, seq)
+  if not okK or type(kids) ~= "table" then raise("[unreadable] the cues of " .. tostring(args.ref) .. " could not be listed") end
+  local role = roleEdit()
+  -- As getProp, for plain texts; everything else goes there.
+  local function column(h, get, name)
+    local ok, v
+    if role then ok, v = pcall(get, h, name, role) else ok, v = pcall(get, h, name) end
+    if ok and type(v) == "string" and v:sub(1, 1) ~= "#" then return (v:gsub("^%s+", ""):gsub("%s+$", "")) end
+    return getProp(h, name, true)
+  end
+  -- The same group, preset or MAtricks is named by many lines: described once per answer, known by its handle.
+  local known = {}
+  local function field(h, get, name)
+    local ok, v = pcall(get, h, name)
+    if not ok or not isHandle(v) then return getProp(h, name, false) end
+    local okI, id = pcall(function() return HandleToInt(v) end)
+    if not okI or type(id) ~= "number" then return handleSummary(v) end
+    if not known[id] then known[id] = handleSummary(v) end
+    return known[id]
+  end
+  local function lineOf(r, class)
+    local line = { class = class, index = safeCall(r, "Index"), name = safeProp(r, "name"), fields = {} }
+    local get = r.Get
+    local function put(name, v, err)
+      if err ~= nil then line.fieldErrors = line.fieldErrors or {}; line.fieldErrors[name] = err else line.fields[name] = v end
+    end
+    for _, name in ipairs(type(args.fields) == "table" and args.fields or {}) do put(name, field(r, get, name)) end
+    for _, name in ipairs(type(args.columns) == "table" and args.columns or {}) do
+      local v = column(r, get, name)
+      if v ~= nil and v ~= "" and v ~= "None" then line.fields[name] = v end
+    end
+    -- Converted here: this deep in the answer it would be cut at the depth limit.
+    return setmetatable(toJsonSafe(line), { __jsonsafe = true })
+  end
+  local out = { cues = {}, unnumbered = 0, total = #kids }
+  local started, held = now(), tonumber(args.held) or 0
+  local i = math.max(1, tonumber(args.resume) or 1)
+  while i <= #kids do
+    local c = kids[i]
+    local okV, valid = pcall(IsObjectValid, c)
+    local no, noError
+    if okV and valid == false then noError = "invalid" elseif safeCall(c, "GetClass") == "Cue" then
+      no, noError = getProp(c, "No")
+      no = tonumber(no)
+    end
+    if not no and noError and not tostring(safeProp(c, "name")):lower():match("^offcue$") and not tostring(safeProp(c, "name")):lower():match("^cuezero$") then out.unnumbered = out.unnumbered + 1 end
+    if no and no > 0 and (not from or no >= from) and (not to or no <= to) and (not want or want[math.floor(no + 0.5)]) then
+      if held >= limit then out.more = no; break end
+      held = held + 1
+      local cue = { no = no, name = safeProp(c, "name"), parts = {}, props = {
+        trigType = textProp(c, "TrigType"), trigTime = textProp(c, "TrigTime"), release = textProp(c, "Release"), ["break"] = textProp(c, "Break"), note = textProp(c, "Note") } }
+      local okP, parts = pcall(c.Children, c)
+      if not okP or type(parts) ~= "table" then cue.unread = "its parts could not be listed"; parts = {} end
+      for _, p in ipairs(parts) do
+        local part = { part = numProp(p, "Part"), lines = {},
+          timing = { cueInFade = textProp(p, "CueInFade"), cueInDelay = textProp(p, "CueInDelay"), cueOutFade = textProp(p, "CueOutFade"), cueOutDelay = textProp(p, "CueOutDelay"),
+            snapDelay = textProp(p, "SnapDelay"), transition = textProp(p, "Transition"), trackingDistance = textProp(p, "TrackingDistance") },
+          command = { text = textProp(p, "Command"), delay = textProp(p, "CommandDelay"), enabled = yesNo(textProp(p, "CommandEnabled")) } }
+        local okL, lines = pcall(p.Children, p)
+        if not okL or type(lines) ~= "table" then part.unread = "its recipe lines could not be listed"; lines = {} end
+        for _, r in ipairs(lines) do
+          local class = safeCall(r, "GetClass")
+          if class == "StandardRecipe" or class == "PhaserRecipe" then part.lines[#part.lines + 1] = lineOf(r, class) end
+        end
+        emptyArray(part.lines)
+        cue.parts[#cue.parts + 1] = part
+      end
+      emptyArray(cue.parts)
+      out.cues[#out.cues + 1] = cue
+    end
+    i = i + 1
+    if i <= #kids and now() - started >= budget then out.next = i; break end
+  end
+  out.held = held
+  emptyArray(out.cues)
+  return out
+end
+
 local STORE_PREFERENCE_FIELDS = { "StoreMode", "StoreSource", "ChannelFilter", "StoreLook", "PresetMode", "PresetInputFilter", "StoreEmbedded", "StoreMAtricks",
   "KeepActivation", "UpdateModePresets", "UpdatePresetMode", "UpdateInputFilter", "GridMergeMode", "RecipeStoreMode", "CueOnly", "TrackingShield" }
 
@@ -8449,11 +8548,12 @@ end
 -- packed (0.64.0): what tells one event from another, in a sixth of the console calls and as one text instead of a table per
 -- event: lines "group,track,range,subtrack:index,raw,token code,status,cue;..." with every token text and cue named once.
 -- An event without a readable time or token is not packed. Status "~": there is none; cue 0: none.
-local function tcPacker()
-  local p = { tokens = {}, cues = {}, lines = {} }
+-- execute (0.65.0): also `noExecute`, the "group,track,range,subtrack,index" of every event whose ExecuteCommand is No.
+local function tcPacker(execute)
+  local p = { tokens = {}, cues = {}, lines = {}, noExecute = {} }
   local cueNo, texts, byHandle = {}, {}, {}
   return {
-    result = function() return { tokens = p.tokens, cues = emptyArray(p.cues), text = table.concat(p.lines, "\n") } end,
+    result = function() return { tokens = p.tokens, cues = emptyArray(p.cues), text = table.concat(p.lines, "\n"), noExecute = execute and emptyArray(p.noExecute) or nil } end,
     line = function(gi, ti, ri, si) p.at = string.format("%d,%d,%d,%d:", gi, ti, ri, si); p.now = {} end,
     close = function() if #p.now > 0 then p.lines[#p.lines + 1] = p.at .. table.concat(p.now, ";") end end,
     add = function(e, ei)
@@ -8481,6 +8581,10 @@ local function tcPacker()
         if id and addr then byHandle[id] = at end
       end
       p.tokens[key] = texts[key]
+      if execute then
+        local ex = getProp(e, "ExecuteCommand", true)
+        if ex ~= nil and tostring(ex):lower() == "no" then p.noExecute[#p.noExecute + 1] = p.at:sub(1, -2) .. "," .. string.format("%d", ei) end
+      end
       p.now[#p.now + 1] = string.format("%d,%d,%s,%s,%d", ei, raw, key, status or "~", at)
       return true
     end,
@@ -8494,7 +8598,7 @@ local TC_SHOW_FIELDS = { "Name", "Cursor", "Duration", "LoopMode", "LoopCount", 
 ops["timecode.read"] = function(args)
   state.tcReadErrors = 0
   local tc = tcShow(args.timecode)
-  local pack = args.packed == true and tcPacker() or nil
+  local pack = args.packed == true and tcPacker(args.execute == true) or nil
   local packedCount = 0
   -- only (0.64.0): with packed, only these events are read: { ["group.track.range.subtrack"] = { index... } }; the rest is counted.
   local only = pack and type(args.only) == "table" and args.only or nil
@@ -8864,7 +8968,7 @@ state._opClass = {
   -- Core & inspection reads
   ping = "read", modules = "read", api = "read",
   object = "read", children = "read", objects = "read", dump = "read",
-  getfader = "read", executor = "read", executors = "read", ["executor.references"] = "read",
+  getfader = "read", ["cue.sheet"] = "read", executor = "read", executors = "read", ["executor.references"] = "read",
   fixtureAttributes = "read", programmer = "read", fixtureOutput = "read", dmx = "read", cueContents = "read",
   ["feedback.describe"] = "read", ["feedback.read"] = "read", ["feedback.context"] = "read", ["feedback.watch"] = "read", ["feedback.unwatch"] = "read",
   ["undo.list"] = "read",

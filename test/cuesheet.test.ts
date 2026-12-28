@@ -266,3 +266,51 @@ test("a renamed preset is one change; what could not be read or listed is never 
     await s.h.close();
   }
 });
+
+test("cue.sheet: many cues per request, the same answer as cue by cue; an older bridge is read the old way", async () => {
+  const s = await setup();
+  try {
+    s.cues.get(3)!.phaser = 1;
+    s.cues.get(1)!.commandOff = true;
+    const calls = [{ sequence: 5 }, { sequence: 5, from: 2, to: 2.9 }, { sequence: 5, cues: [3, 9] }, { sequence: 5, state: [101, 201] }];
+    const old = [];
+    for (const c of calls) old.push((await s.sheet(c)).result);
+    const asked: Row[] = [];
+    s.h.fake.on("cue.sheet", async (a) => {
+      asked.push(a);
+      const list = [...s.cues];
+      const out: Row[] = [];
+      const at = Number(a.resume ?? 1);
+      for (const [no, c] of list.slice(at - 1, at + 1)) {
+        const k = no * 1000;
+        if ((a.from !== undefined && k < Number(a.from)) || (a.to !== undefined && k > Number(a.to)) || (a.cues && !(a.cues as number[]).includes(k))) continue;
+        const ref = `Sequence 5 Cue ${no}`;
+        const whole = s.h.fake.handlerFor("cueContents")!({ ref }) as { cue: Row; parts: Row[] };
+        const lines = s.h.fake.handlerFor("children")!({ ref: `${ref} Part 0`, asText: false }) as { items: Row[] };
+        const cols = s.h.fake.handlerFor("children")!({ ref: `${ref} Part 0` }) as { items: Row[] };
+        out.push({ no: k, name: c.name, props: whole.cue, parts: [{ part: 0, timing: whole.parts[0].timing, command: whole.parts[0].command, lines: lines.items.map((l, i) => ({ ...l, fields: { ...(cols.items[i].fields as Row), ...(l.fields as Row) } })) }] });
+      }
+      return { cues: out, unnumbered: 0, held: Number(a.held ?? 0) + out.length, ...(at + 2 <= list.length ? { next: at + 2 } : {}) };
+    });
+    s.h.fake.requests.length = 0;
+    for (const [i, c] of calls.entries()) assert.deepEqual((await s.sheet(c)).result, old[i], JSON.stringify(c));
+    assert.equal(asked.length, 8, "two requests per sheet here");
+    assert.deepEqual([asked[2].from, asked[2].to, asked[4].cues, asked[1].held], [2000, 2900, [3000, 9000], 2]);
+    assert.equal(s.h.fake.requests.some((r) => r.op === "cueContents"), true, "the state is still read from the whole cues here");
+    s.h.fake.requests.length = 0;
+    await s.sheet({ sequence: 5 });
+    assert.deepEqual(s.h.fake.requests.map((r) => r.op).filter((o) => o !== "ping"), ["cue.sheet", "cue.sheet"], "the listing is not needed");
+    s.h.fake.on("cue.sheet", () => ({ cues: [{ no: 1000, name: "a", props: {}, parts: [{ part: 0, lines: [], unread: "its recipe lines could not be listed" }] }, { no: 2000, name: "b", props: {}, parts: [], unread: "its parts could not be listed" }], unnumbered: 1, more: 3000 }));
+    const bad = (await s.sheet({ sequence: 5 })).result;
+    assert.equal(bad.complete, false);
+    assert.deepEqual(bad.cues.map((c: Row) => c.unread), [true, true]);
+    assert.match(bad.problems.join("\n"), /1 cue\(s\) of Sequence 5 without a readable number[^]*go on with from: 3[^]*recipe lines could not be listed[^]*parts could not be listed/);
+    assert.equal(bad.next, "3");
+    s.h.fake.on("cue.sheet", () => { throw new Error("[bad-args] Sequence 5 is not a sequence"); });
+    const none = await s.sheet({ sequence: 5 });
+    assert.equal(none.isError, true);
+    assert.match(none.text, /Sequence 5 could not be read/);
+  } finally {
+    await s.h.close();
+  }
+});

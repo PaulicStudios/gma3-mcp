@@ -205,7 +205,7 @@ and read back on a console (onPC 2.5.1).
 
 Read-only. Many cues of a sequence in one table: name, note, trigger when it is not Go, the times and the transition that are set,
 the command and each recipe line in short (`Group 31 < Preset 4.2 MAtricks 3 XBlock=2`: only what differs from a plain line).
-Group, preset and MAtricks names are listed once. `state: "all"` or `state: [fixtures]` adds what every fixture that stores something, or up to 12 fixtures, do in each cue with tracking
+Group, preset and MAtricks names are listed once. Bridge 0.65.0 reads many cues per request (`cue.sheet`); before, it was three requests per cue. `state: "all"` or `state: [fixtures]` adds what every fixture that stores something, or up to 12 fixtures, do in each cue with tracking
 counted in, computed from stored data (bridge 0.63.0: many cues per request with `cue.values`; before, two reads for every cue from the start of the sequence) (`~` tracks in, `*` is an effect, the relative layer on its own); the first
 cue shows all of it, the others only what is different from the cue listed before. A Release cue ends what was before; after a Break or an unread cue, and for values
 of a part with a TrackingDistance from the next cue on, it is `?`. That a relative value leaves the tracked absolute one in

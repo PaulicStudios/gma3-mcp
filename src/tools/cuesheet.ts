@@ -7,18 +7,18 @@
  */
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { Gma3Bridge } from "../bridge.js";
+import { type Gma3Bridge, isUnknownOp } from "../bridge.js";
 import { aheadTimeout, mapAhead } from "../ahead.js";
 import { timeToSeconds } from "../results.js";
 import { ValidationError, Validator, cueNumber, objectName, objectNumber, oneOf } from "../validate.js";
-import { cueUnread, isSet, listCues, readCue, readCueValues, unconfirmedListings, type CueRead } from "./analysis.js";
+import { cueText, cueUnread, isSet, listCues, readCue, readCueValues, unconfirmedListings, type CueRead } from "./analysis.js";
 import { json, type RegisterTools, type ToolContext } from "./context.js";
 import { dataPoolShape, inDataPool } from "./datapool.js";
 import { expandFixtures, fixtureRuns } from "./groups.js";
 import { readAllChildren } from "./poolusage.js";
 import { presetId, readPreset, type ObjectRefInfo, type PresetRow } from "./presets.js";
 import { readLineDetails } from "./phaserrecipes.js";
-import { LINE_COLUMN_PROPS, columnUnset, readColumns, readLines, targetRef, type Line, type Target } from "./recipes.js";
+import { LINE_COLUMN_PROPS, columnUnset, linesOf as linesFrom, readColumns, readLines, targetRef, type Line, type LineItem, type Target } from "./recipes.js";
 import { valueOf } from "./storedvalues.js";
 import { errText } from "../util.js";
 
@@ -147,6 +147,38 @@ export function foldState(cues: CueRead[], fixtures: string[], tracking: boolean
   return out;
 }
 
+interface SheetPart { part?: number | null; timing?: Row; command?: Row; lines?: LineItem[]; recipes?: unknown[]; otherChildren?: unknown[]; unread?: string }
+interface SheetCue { no: number; name?: string | null; props?: Row; parts?: SheetPart[]; unread?: string }
+const SHEET_FIELDS = ["Enabled", "Selection", "Values", "MAtricks", "Filter", "SelectionMode"];
+
+/**
+ * The chosen cues with their recipe lines, many per request (bridge 0.65.0); null when the bridge cannot. `no` is the
+ * cue number times 1000; `more` is the first cue beyond MAX_SHEET_CUES.
+ */
+async function readSheet(bridge: Gma3Bridge, sequence: number, which: { from?: string; to?: string; cues?: string[] }, t: number): Promise<{ cues: SheetCue[]; unnumbered: number; more?: number } | null> {
+  const k = (x: string | undefined) => (x === undefined ? undefined : Math.round(Number(x) * 1000));
+  const args = { ref: `Sequence ${sequence}`, from: k(which.from), to: k(which.to), cues: which.cues?.map((c) => k(c)), limit: MAX_SHEET_CUES, fields: SHEET_FIELDS, columns: LINE_COLUMN_PROPS };
+  const out: { cues: SheetCue[]; unnumbered: number; more?: number } = { cues: [], unnumbered: 0 };
+  for (let resume: number | undefined, held = 0; ; ) {
+    let r: { cues?: SheetCue[]; unnumbered?: number; next?: number; more?: number; held?: number };
+    try {
+      r = (await bridge.request("cue.sheet", { ...args, resume, held }, t)) as typeof r;
+    } catch (err) {
+      if (isUnknownOp(err)) return null;
+      throw new Error(`Sequence ${sequence} could not be read: ${errText(err)}`);
+    }
+    out.cues.push(...(r.cues ?? []));
+    out.unnumbered += r.unnumbered ?? 0;
+    if (r.more !== undefined) out.more = r.more;
+    if (r.next === undefined) break;
+    if (r.next <= (resume ?? 0)) throw new Error(`Sequence ${sequence} could not be read: the bridge does not go on after cue ${out.cues.length}`);
+    resume = r.next;
+    held = r.held ?? out.cues.length;
+  }
+  out.cues.sort((a, b) => a.no - b.no);
+  return out;
+}
+
 export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
   const v = new Validator();
   const sequence = v.check(() => objectNumber("sequence", raw.sequence));
@@ -170,14 +202,21 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
   const { bridge } = ctx;
   const t = aheadTimeout(ctx.requestTimeoutMs);
   const problems: string[] = [];
-  const list = await listCues(bridge, sequence, t);
+  const sheet = await readSheet(bridge, sequence, { from, to, cues: only }, t);
+  // Every cue: for the state, or to choose from with an older bridge.
+  const list = !sheet || state ? await listCues(bridge, sequence, t) : { cues: [], complete: true, answered: true, reason: undefined };
   if (!list.answered && !list.cues.length) throw new Error(`Sequence ${sequence} could not be read: ${list.reason ?? "no answer"}`);
   if (!list.complete) problems.push(`the cue listing is incomplete: ${list.reason}`);
-  let pick = list.cues.filter((c) => (only ? only.includes(c.cue) : (from === undefined || c.no >= Number(from) - 1e-9) && (to === undefined || c.no <= Number(to) + 1e-9)));
-  const gone = only?.filter((c) => !pick.some((p) => p.cue === c)) ?? [];
+  else if (sheet?.unnumbered) problems.push(`the cue listing is incomplete: ${sheet.unnumbered} cue(s) of Sequence ${sequence} without a readable number`);
+  const read = new Map(sheet?.cues.map((c) => [cueText(c.no / 1000), c]));
+  let pick = sheet
+    ? sheet.cues.map((c) => ({ no: c.no / 1000, cue: cueText(c.no / 1000), name: c.name ?? null }))
+    : list.cues.filter((c) => (only ? only.includes(c.cue) : (from === undefined || c.no >= Number(from) - 1e-9) && (to === undefined || c.no <= Number(to) + 1e-9)));
+  const gone = sheet?.more !== undefined ? [] : only?.filter((c) => !pick.some((p) => p.cue === c)) ?? [];
   if (gone.length) problems.push(`not in Sequence ${sequence}: cue ${gone.join(", ")}`);
-  let next: string | undefined;
-  if (pick.length > MAX_SHEET_CUES) { next = pick[MAX_SHEET_CUES].cue; pick = pick.slice(0, MAX_SHEET_CUES); problems.push(`the first ${MAX_SHEET_CUES} cues; go on with from: ${next}`); }
+  let next = sheet?.more !== undefined ? cueText(sheet.more / 1000) : undefined;
+  if (pick.length > MAX_SHEET_CUES) { next = pick[MAX_SHEET_CUES].cue; pick = pick.slice(0, MAX_SHEET_CUES); }
+  if (next) problems.push(`the first ${MAX_SHEET_CUES} cues; go on with from: ${next}`);
 
   // The state needs the values of every cue before the first one asked for, too.
   let states: Map<string, CueState> | undefined;
@@ -206,7 +245,9 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
   const cues = await mapAhead(pick, async (c) => {
     try {
       const own = full.get(c.cue);
-      const cc = own ? { cue: own.props, parts: own.parts } : ((await bridge.request("cueContents", { ref: `Sequence ${sequence} Cue ${c.cue}` }, t)) as { cue?: Row; parts?: Array<{ part?: number | null; timing?: Row; command?: Row; recipes?: unknown[]; otherChildren?: unknown[] }> });
+      const got = read.get(c.cue);
+      if (got?.unread) throw new Error(got.unread);
+      const cc: { cue?: Row; parts?: SheetPart[] } = got ? { cue: got.props, parts: got.parts } : own ? { cue: own.props, parts: own.parts } : ((await bridge.request("cueContents", { ref: `Sequence ${sequence} Cue ${c.cue}` }, t)) as { cue?: Row; parts?: SheetPart[] });
       if (own?.error) throw new Error(own.error);
       const p = cc.cue ?? {};
       const out: Row = { cue: c.cue, name: c.name };
@@ -222,12 +263,19 @@ export async function cueSheet(ctx0: ToolContext, raw: Row): Promise<unknown> {
         const cell: Row = timesOf((part.timing ?? {}) as Row);
         const cmd = (part.command ?? {}) as Row;
         if (text(cmd.text)) cell.command = `${text(cmd.text)}${cmd.enabled === false ? " (off)" : ""}${isSet(cmd.delay) && timeToSeconds(text(cmd.delay)) !== 0 ? ` (delay ${text(cmd.delay)})` : ""}`;
-        // Phaser recipe lines are among the other children.
-        if (part.recipes?.length || part.otherChildren?.length) {
-          const [read, cols] = await Promise.all([readLines(bridge, target, t), readColumns(bridge, target, LINE_COLUMN_PROPS, t)]);
-          const lines = read ?? [];
-          if (lines.length) cell.lines = lines.map((l) => lineText(l, cols.get(l.line), names));
+        if (part.unread) throw new Error(`part ${no}: ${part.unread}`);
+        let lines: Line[] = [];
+        let cols = new Map<number, Row>();
+        if (part.lines) {
+          lines = linesFrom(part.lines);
+          cols = new Map(part.lines.map((l, i) => [l.index ?? i + 1, l.fields ?? {}]));
+        } else if (part.recipes?.length || part.otherChildren?.length) {
+          // Phaser recipe lines are among the other children.
+          const [some, c2] = await Promise.all([readLines(bridge, target, t), readColumns(bridge, target, LINE_COLUMN_PROPS, t)]);
+          lines = some ?? [];
+          cols = c2;
         }
+        if (lines.length) cell.lines = lines.map((l) => lineText(l, cols.get(l.line), names));
         if (no === 0) Object.assign(out, cell);
         else out[`part ${no}`] = cell;
       }

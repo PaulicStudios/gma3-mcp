@@ -12,6 +12,7 @@ tool records.
 
 Bridge **0.25.0** adds `timecode.read` and `timecode.edit` (see [the bridge protocol](../reference.md#timecode-shows-plugin-v0250-sb-08)).
 Bridge **0.64.0** reads the events of a show in a compact form; with an older one everything works, more slowly.
+Bridge **0.65.0** also names the events that do not run their command there, so that the event list comes from the compact form, too.
 Bridge **0.62.0** adds `edit_events` to it, which `gma3_edit_timecode` needs to move, change or remove an event.
 Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
 

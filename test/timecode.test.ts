@@ -105,6 +105,8 @@ class Console {
   omit = new Set<string>();
   /** Bridge 0.64.0: `packed` events. false: an older bridge, which sends every event as a table. */
   packs = true;
+  /** Bridge 0.65.0: the packed read names the events with ExecuteCommand No. */
+  listsExecute = true;
   /** A delay on the show's playback-status read (ms). */
   statusDelayMs = 0;
 
@@ -152,7 +154,7 @@ class Console {
       tracks.push({ group: gi + 1, track: ti + 1, name: t.target ? `<Sequence ${t.target}>` : `Track ${ti + 1}`, target: t.sound ? { class: "Sound", no: t.sound, addr: `snd.${t.sound}`, name: `Song ${t.sound}` } : t.target && this.seqs.has(t.target) ? { class: "Sequence", no: t.target, addr: `seq.${t.target}`, name: `Sequence ${t.target}` } : null, ...(this.darkPlay.has(`${gi + 1}.${ti + 1}`) ? {} : { play: t.play ?? "" }) });
       ranges.push({ group: gi + 1, track: ti + 1, range: 1, play: this.rangeOff.has(`${gi + 1}.${ti + 1}`) ? "No" : "", rawStart: t.rawStart === undefined ? 0 : t.rawStart ?? undefined, offset: t.offset === undefined ? "0.00" : t.offset ?? undefined, ...(t.sound && t.speed === undefined ? {} : { speedFactor: t.speed ?? "1.0000000000" }), ...(t.rangeDuration ? { duration: t.rangeDuration } : {}) });
       if (t.events.length) subtracks.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, class: "CmdSubTrack", count: t.events.length });
-      if (!this.dropEvents) t.events.forEach((e, ei) => events.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, index: ei + 1, raw: e.raw, token: e.token, tokenCode: code(e.token), name: e.status === "Off" ? `${e.token}(Release)` : e.token, ...(e.status ? { status: e.status } : {}), cue: e.cue ? { sequence: e.cue.seq, no: e.cue.no * 1000, addr: `cue.${e.cue.seq}.${e.cue.no}` } : null, ...(e.note ? { note: e.note } : {}) }));
+      if (!this.dropEvents) t.events.forEach((e, ei) => events.push({ group: gi + 1, track: ti + 1, range: 1, subtrack: 1, index: ei + 1, raw: e.raw, token: e.token, tokenCode: code(e.token), name: e.status === "Off" ? `${e.token}(Release)` : e.token, ...(e.status ? { status: e.status } : {}), cue: e.cue ? { sequence: e.cue.seq, no: e.cue.no * 1000, addr: `cue.${e.cue.seq}.${e.cue.no}` } : null, ...(e.note ? { note: e.note } : {}), ...(e.noExecute ? { executeCommand: "No" } : {}) }));
     }));
     const settings: Record<string, unknown> = { Name: s.name, Cursor: s.cursor.toFixed(2), RawDuration: Math.round(this.duration(s) * RAW_PER_SECOND), ...s.settings };
     if (this.omit.has("RawDuration")) delete settings.RawDuration;
@@ -169,7 +171,9 @@ class Console {
       if (!this.packs || args.packed !== true) return full;
       const only = args.only as Record<string, number[]> | undefined;
       const some = only ? full.events.filter((e: any) => (only[`${e.group}.${e.track}.${e.range}.${e.subtrack}`] ?? []).includes(e.index)) : full.events;
-      return { ...packEvents({ ...full, events: some }), ...(only ? { only: true } : {}) };
+      const packed = packEvents({ ...full, events: some });
+      if (args.execute === true && this.listsExecute) packed.packed.noExecute = full.events.filter((e: any) => e.executeCommand === "No").map((e: any) => `${e.group},${e.track},${e.range},${e.subtrack},${e.index}`);
+      return { ...packed, ...(only ? { only: true } : {}) };
     });
     h.fake.on("timecode.edit", (args) => {
       const s = this.shows.get(Number(args.timecode))!;
@@ -708,6 +712,24 @@ test("read lists the pool and one show; a deleted target is a problem", async ()
   const part = await h.callJson("gma3_timecodes", { timecode: 901, from: at, until: at });
   assert.ok(part.result.listed >= 1 && part.result.tracks.every((t: any) => t.events.every((e: any) => e.seconds === at)), part.text);
   assert.equal((await h.callJson("gma3_timecodes", { timecode: 901, cues: [1], summary: true })).isError, true);
+});
+
+test("the event list comes from the compact read, with the events that do not run their command", async () => {
+  await h.callJson("gma3_build_timecode", { timecode: 901, mode: "create", tracks: SHOW });
+  con.shows.get(901)!.groups[0][0].events[1].noExecute = true;
+  const reads = () => h.fake.requests.filter((r) => r.op === "timecode.read").map((r) => r.args);
+  h.fake.requests.length = 0;
+  const now = (await h.callJson("gma3_timecodes", { timecode: 901 })).result;
+  assert.deepEqual(reads(), [{ timecode: 901, packed: true, execute: true }]);
+  assert.deepEqual(now.tracks.flatMap((t: any) => t.events.filter((e: any) => e.executeCommand === false).map((e: any) => e.index)), [2]);
+  // Bridge 0.64.0 does not name them: everything is read once more, from then on straight away.
+  con.listsExecute = false;
+  h.fake.requests.length = 0;
+  assert.deepEqual((await h.callJson("gma3_timecodes", { timecode: 901 })).result, now);
+  assert.deepEqual((await h.callJson("gma3_timecodes", { timecode: 901 })).result, now);
+  assert.deepEqual(reads(), [{ timecode: 901, packed: true, execute: true }, { timecode: 901 }, { timecode: 901 }]);
+  con.packs = false;
+  assert.deepEqual((await h.callJson("gma3_timecodes", { timecode: 901 })).result, now);
 });
 
 test("play checks the crossed events against the observed cue changes in order; stop, rewind and seek are verified", async () => {
