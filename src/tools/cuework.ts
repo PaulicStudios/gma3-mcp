@@ -186,7 +186,7 @@ export async function deleteCues(ctx: ToolContext, raw: Row): Promise<OperationR
     let events: OperationResult | undefined;
     let removed = 0;
     if (timecode !== undefined) {
-      const tc = await readTimecode(ctx.bridge, timecode, t);
+      const tc = await readTimecode(ctx.bridge, timecode, t, "events");
       if (!tc) return refuse(op, target, `Timecode ${timecode} does not exist`);
       if (tc.readErrors || tc.truncated) return refuse(op, target, `Timecode ${timecode} could not be read completely`);
       const edits = cues.flatMap((cue) => {
@@ -225,7 +225,7 @@ export async function deleteCues(ctx: ToolContext, raw: Row): Promise<OperationR
 export async function waitStopped(bridge: Gma3Bridge, timecode: number, seconds: number, t: number): Promise<{ waited: number } | { error: string }> {
   const start = Date.now();
   for (;;) {
-    const r = await readTimecode(bridge, timecode, t);
+    const r = await readTimecode(bridge, timecode, t, "structure");
     if (!r) return { error: `Timecode ${timecode} does not exist` };
     const waited = Math.round((Date.now() - start) / 1000);
     if (r.playing === false) return { waited };

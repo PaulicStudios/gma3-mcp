@@ -1635,7 +1635,7 @@ do
   r = request("feedback.read", {}, nil, C)
   check("feedback.read without items is refused with a code", r.ok == false and r.code == "no-items", r.error)
   r = request("feedback.read", { readers = { "commandText", "lastCommand", "blind", "solo", "page", "freeze", "selectedSequence", "previewBar", "sequenceActive" }, displays = { 1, 2, 9 }, executors = { 201, 202 }, sequences = { 5, 6 } }, nil, C)
-  check("feedback.read answers with Lua disabled", r.ok and r.result.atomic == false and r.result.epoch == 1 and r.result.bridgeVersion == "0.63.0" and r.result.module.version == feedbackModule.VERSION and r.result.identity.showFile == "mcp-test-disposable", J(r))
+  check("feedback.read answers with Lua disabled", r.ok and r.result.atomic == false and r.result.epoch == 1 and r.result.bridgeVersion == "0.64.0" and r.result.module.version == feedbackModule.VERSION and r.result.identity.showFile == "mcp-test-disposable", J(r))
   local by = {}
   if r.ok then for _, it in ipairs(r.result.items) do by[it.key] = it end end
   check("feedback.read: command text and last command are raw observations", by.commandText and by.commandText.value == "Store " and by.lastCommand.value == "Go+ Sequence 5 : OK" and by.lastCommand.note:find("not confirmation"), J(by.lastCommand))
@@ -1748,7 +1748,7 @@ do
   end
   local C = { id = 71 }
   r = request("feedback.context", { executors = { 201, 202 } }, nil, C)
-  check("feedback.context answers with Lua and input disabled", r.ok and r.result.bridgeVersion == "0.63.0" and r.result.module.version == feedbackModule.VERSION and r.result.atomic == false and r.result.generation == 1 and r.result.generationChanged == false and r.result.identity.showFile == "mcp-test-disposable" and r.result.identity.dataPool.name == "Default", J(r))
+  check("feedback.context answers with Lua and input disabled", r.ok and r.result.bridgeVersion == "0.64.0" and r.result.module.version == feedbackModule.VERSION and r.result.atomic == false and r.result.generation == 1 and r.result.generationChanged == false and r.result.identity.showFile == "mcp-test-disposable" and r.result.identity.dataPool.name == "Default", J(r))
   check("feedback.context: authoritative display, bank/page, slots with availability and value", r.ok and r.result.authoritativeDisplay.rule == "configured" and r.result.encoder.value.bank.name == "Color" and r.result.encoder.value.page.name == "RGB" and r.result.slots.value.slots[1].name == "ColorRGB_R" and r.result.slots.value.slots[1].availability == "available" and r.result.slots.value.slots[1].absolute == 50 and r.result.slots.value.slots[1].unit == "None" and r.result.slots.value.slots[2].valueState == "empty" and r.result.executorPage.no == 1, J(r.result.slots))
   check("feedback.context: executor targets with functions, level and playback-target status", r.ok and #r.result.executors == 2 and r.result.executors[1].value.functions.keyPress == "Temp" and r.result.executors[1].value.level.value == 100 and r.result.executors[1].value.playbackTarget == true and r.result.executors[2].value.empty == true and r.result.executors[2].value.reserved == nil, J(r.result.executors))
   check("feedback.context: nested fields survive the serialiser depth bound", r.ok and type(r.result.slots.value.slots[1].feature) == "string" and type(r.result.executors[1].value.assigned.name) == "string")
@@ -2167,6 +2167,42 @@ do
     co = coroutine.create(function() state._serviceClients() end); assert(coroutine.resume(co))
     check("...and runs on the next frame", #sent == 1 and sent[1]:find('"id":"e1"') ~= nil, json.encode(sent))
     for i = #state.clients, 1, -1 do if state.clients[i] == cl then table.remove(state.clients, i) end end
+    -- 0.64.0: a read is followed by the next read in the same frame; anything that is not a read ends the frame.
+    do
+      local socketLib, queue, out3, waits = require("socket"), {}, {}, {}
+      local held2 = state.clients
+      local cl3 = { sock = { receive = function() local l = queue.now; queue.now = nil; if l then return l end return nil, "timeout", "" end, send = function(_, d) out3[#out3 + 1] = d; return #d end }, buf = "", id = 997 }
+      state.clients = { cl3 }
+      socketLib.select = function(socks, _, timeout)
+        waits[#waits + 1] = timeout
+        queue.now = table.remove(queue, 1)
+        return queue.now and { socks[1] } or {}, nil, not queue.now and "timeout" or nil
+      end
+      local function round(...)
+        queue, out3, waits = { ... }, {}, {}
+        for k2, q in ipairs(queue) do queue[k2] = json.encode(q) end
+        queue.now = table.remove(queue, 1)
+        local c2 = coroutine.create(function() state._serviceClients() end)
+        assert(coroutine.resume(c2))
+        return #out3
+      end
+      local P1 = { id = "1", op = "ping", args = {} }
+      local W1 = { id = "2", op = "set", args = { ref = "Nothing 1", property = "Name", value = "x" } }
+      check("three reads in a row are answered in one frame", round(P1, P1, P1) == 3 and #waits == 3 and waits[1] <= 0.003, json.encode({ #out3, waits }))
+      check("a write ends the frame: the read after it waits", round(P1, W1, P1) == 2 and #queue == 1, json.encode({ #out3, #queue }))
+      check("a frame that starts with a write does not linger", round(W1, P1) == 1 and #waits == 0, json.encode({ #out3, waits }))
+      check("an idle frame does not wait", (function() queue, out3, waits = {}, {}, {}; state._serviceClients(); return #waits end)() == 0)
+      check("a batch of reads is a read, one with a command is not", state._onlyReads(json.encode({ op = "batch", args = { steps = { { op = "objects" }, { op = "children" } } } })) and not state._onlyReads(json.encode({ op = "batch", args = { steps = { { op = "objects" }, { op = "cmd" } } } })) and not state._onlyReads("nonsense"))
+      local realNow, at2 = socketLib.gettime, 100
+      socketLib.gettime = function() at2 = at2 + 0.005; return at2 end
+      local many = {}
+      for k2 = 1, 20 do many[k2] = P1 end
+      local n3 = round(table.unpack(many))
+      socketLib.gettime = realNow
+      check("lingering is bounded per frame", n3 >= 1 and n3 < 6, n3)
+      socketLib.select = nil
+      state.clients = held2
+    end
     -- serviceModules() raises the flag when the hardkeys service itself pressed a key.
     local realService = hk.instance.service
     hk.instance.service = function(self, t) self._pressCount = (self._pressCount or 0) + 1; return realService(self, t) end

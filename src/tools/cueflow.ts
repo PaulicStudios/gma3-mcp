@@ -10,7 +10,7 @@
  * missing value is worse than a jump: whatever is not known counts as "not the cue before".
  */
 import type { Gma3Bridge } from "../bridge.js";
-import { listCues } from "./analysis.js";
+import { cuesIn } from "./analysis.js";
 import { readAllChildren } from "./poolusage.js";
 
 export interface FlowCue {
@@ -100,10 +100,10 @@ async function cuesOf(bridge: Gma3Bridge, sequence: number, address: string | un
     const here = r?.items?.[0]?.addr;
     if (here !== undefined && here !== address) return { why: `the track points at Sequence ${sequence} of another data pool` };
   }
-  const list = await listCues(bridge, sequence, t);
+  // Both from one listing: a sequence can have hundreds of cues. As text a cue's No is its number.
+  const trig = await readAllChildren(bridge, `Sequence ${sequence}`, { fields: ["No", "TrigType"], slim: true }, t);
+  const list = cuesIn(trig, sequence, (no) => { const n = typeof no === "number" || (typeof no === "string" && /^\s*\d+(\.\d+)?\s*$/.test(no)) ? Number(no) : NaN; return Number.isFinite(n) ? n : null; });
   if (!list.answered || !list.complete) return { why: `the cues of Sequence ${sequence} could not be listed completely (${list.reason ?? "no answer"})` };
-  const trig = await readAllChildren(bridge, `Sequence ${sequence}`, { fields: ["No", "TrigType"] }, t);
-  if (!trig.complete) return { why: `the triggers of the cues of Sequence ${sequence} could not be read (${trig.reason ?? "no answer"})` };
   // Per numbered cue; OffCue and CueZero may have a trigger of their own, which does not matter here.
   const how = new Map(trig.items.map((x) => [Number(x?.fields?.No), x?.fieldErrors?.TrigType === undefined ? String(x?.fields?.TrigType ?? "").trim() : ""]));
   const dark = list.cues.filter((c) => !how.get(c.no));

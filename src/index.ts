@@ -64,6 +64,7 @@ import { UndoGroups, inToolScope } from "./undo.js";
 import { withProgress } from "./progress.js";
 import { changeLogPath, changeOf, logChange, readChanges } from "./changelog.js";
 import { followUpShape, withFollowUps } from "./followup.js";
+import { takeSaveProblems } from "./bgsave.js";
 import { registerCueWorkTools } from "./tools/cuework.js";
 import { DETAIL_ARG, SHORT_FORMS, fullAnswers, shortenResult } from "./shorten.js";
 import { clientDescription, clientSchema, fullToolText } from "./descriptions.js";
@@ -154,7 +155,9 @@ let listFullTools: () => Promise<ListToolsResult> = async () => ({ tools: [] });
         const change = changeOf(name, passed[0], result as ToolResult);
         if (change) void logChange(changeLog, change, showNow);
       }
-      return shortens && detail !== true ? shortenResult(name, result as ToolResult) : result;
+      const answer = (shortens && detail !== true ? shortenResult(name, result as ToolResult) : result) as ToolResult;
+      const unsaved = takeSaveProblems();
+      return unsaved.length ? { ...answer, content: [...(answer.content ?? []), { type: "text", text: `ATTENTION, about an earlier call: ${unsaved.join("; ")}. Save again (gma3_save_show).` }] } : answer;
     });
   };
 }

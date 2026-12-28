@@ -67,7 +67,8 @@ export async function backupShow(src: BackupSource, show: string, label: string 
   const to = join(dir, backupName(show, label, opts.now ?? new Date()));
   if (await stat(to).then(() => true, () => false)) throw new Error(`${to} already exists; nothing was replaced`);
   try {
-    await copyFile(from, to, constants.COPYFILE_EXCL);
+    // A clone where the file system has them (APFS): no second copy of the data is written.
+    await copyFile(from, to, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`${to} already exists; nothing was replaced`);
     // No file of that name was there, so what is there now is this call's unfinished copy.

@@ -292,7 +292,7 @@ export async function findReferencesWhere(bridge: Gma3Bridge, match: (addr: stri
         continue;
       }
       out.requests++;
-      const execs = (await bridge.request("children", { ref: pg.addr, fields: ["No", "Object"], asText: false, limit: 10000 }, timeoutMs)) as Listing;
+      const execs = (await bridge.request("children", { ref: pg.addr, fields: ["No", "Object"], asText: false, limit: 10000, slim: true }, timeoutMs)) as Listing;
       out.pagesScanned++;
       const pageNo = leadingInt(pg.fields?.No) ?? pg.index;
       if (strict) {

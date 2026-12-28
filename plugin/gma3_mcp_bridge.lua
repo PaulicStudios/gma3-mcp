@@ -157,7 +157,7 @@ local my_handle     = select(4, ...)
 local socket = require("socket")
 local json   = require("json")
 
-local VERSION      = "0.63.0"
+local VERSION      = "0.64.0"
 local DEFAULT_PORT = 9800
 -- Execution policy defaults for the "lua" op (see header). Changed per start with the
 -- "luatime=<ms>" / "luasteps=<n>" tokens, or at runtime with "lua on|off".
@@ -796,8 +796,13 @@ local function currentCueOf(seq)
   return { no = no and no / 1000 or nil, name = safeProp(c, "name") }
 end
 
-local function childSummary(c, fields, asText, playback)
-  local s = handleSummary(c)
+-- slim (0.64.0): only name, class and index beside the fields. Addresses and counts are most of the work in a long list.
+local function childSummary(c, fields, asText, playback, slim)
+  local s
+  if slim then
+    local ok, valid = pcall(IsObjectValid, c)
+    if ok and valid == false then s = { invalid = true } else s = { name = safeProp(c, "name"), class = safeCall(c, "GetClass"), index = safeCall(c, "Index") } end
+  else s = handleSummary(c) end
   if playback then
     pcall(function() s.hasActivePlayback = c:HasActivePlayback() end)
     s.currentCue = currentCueOf(c)
@@ -818,7 +823,7 @@ local function childSummary(c, fields, asText, playback)
   return s
 end
 
-local function listChildren(h, fields, limit, offset, asText, playback)
+local function listChildren(h, fields, limit, offset, asText, playback, slim)
   -- 0.47.0 (#96): a Children() that raises is reported as enumerationError next to the empty listing it gave before,
   -- so a parent whose children could not be listed no longer reads like an empty one. A missing method is still empty.
   local children, enumerationError = {}, nil
@@ -834,7 +839,7 @@ local function listChildren(h, fields, limit, offset, asText, playback)
   limit = tonumber(limit) or 200
   local out = {}
   for i = offset + 1, math.min(total, offset + limit) do
-    table.insert(out, childSummary(children[i], fields, asText, playback))
+    table.insert(out, childSummary(children[i], fields, asText, playback, slim))
   end
   if #out == 0 then setmetatable(out, { __jsontype = "array" }) end
   return { total = total, offset = offset, count = #out, items = out, enumerationError = enumerationError }
@@ -3160,7 +3165,7 @@ end
 
 ops.children = function(args)
   local h = resolve(args.ref)
-  return listChildren(h, args.fields, args.limit, args.offset, args.asText ~= false, args.playback == true)
+  return listChildren(h, args.fields, args.limit, args.offset, args.asText ~= false, args.playback == true, args.slim == true)
 end
 
 ops.objects = function(args)
@@ -3170,7 +3175,7 @@ ops.objects = function(args)
   local limit = tonumber(args.limit) or 500
   local offset = tonumber(args.offset) or 0
   for i = offset + 1, math.min(#list, offset + limit) do
-    table.insert(out, childSummary(list[i], args.fields, args.asText ~= false))
+    table.insert(out, childSummary(list[i], args.fields, args.asText ~= false, false, args.slim == true))
   end
   if #out == 0 then setmetatable(out, { __jsontype = "array" }) end
   return { total = #list, offset = offset, count = #out, items = out }
@@ -8396,6 +8401,42 @@ local function tcEvent(e, index)
   }
 end
 
+-- packed (0.64.0): what tells one event from another, in a sixth of the console calls and as one text instead of a table per
+-- event: lines "group,track,range,subtrack:index,raw,token code,status,cue;..." with every token text and cue named once.
+-- An event without a readable time or token is not packed. Status "~": there is none; cue 0: none.
+local function tcPacker()
+  local p = { tokens = {}, cues = {}, lines = {} }
+  local cueNo, texts = {}, {}
+  return {
+    result = function() return { tokens = p.tokens, cues = emptyArray(p.cues), text = table.concat(p.lines, "\n") } end,
+    line = function(gi, ti, ri, si) p.at = string.format("%d,%d,%d,%d:", gi, ti, ri, si); p.now = {} end,
+    close = function() if #p.now > 0 then p.lines[#p.lines + 1] = p.at .. table.concat(p.now, ";") end end,
+    add = function(e, ei)
+      local raw, code = tonumber(safeCall(e, "Get", "RawTime")), tonumber(safeCall(e, "Get", "Token"))
+      if raw == nil or code == nil or raw ~= math.floor(raw) or code ~= math.floor(code) then return false end
+      local key = string.format("%d", code)
+      if texts[key] == nil then texts[key] = getProp(e, "Token", true) or false end
+      if type(texts[key]) ~= "string" then return false end
+      local status = getProp(e, "Status", true)
+      if status ~= nil and (type(status) ~= "string" or status:find("[,;:\n~]")) then return false end
+      local okC, c = pcall(e.Get, e, "CueDestination")
+      if not okC then return false end
+      local at = 0
+      if isHandle(c) then
+        local okV, valid = pcall(IsObjectValid, c)
+        local addr = not (okV and valid == false) and safeCall(c, "Addr") or nil
+        if addr == nil and not (okV and valid == false) then return false end
+        local k = addr or "invalid"
+        if not cueNo[k] then p.cues[#p.cues + 1] = tcCue(e); cueNo[k] = #p.cues end
+        at = cueNo[k]
+      end
+      p.tokens[key] = texts[key]
+      p.now[#p.now + 1] = string.format("%d,%d,%s,%s,%d", ei, raw, key, status or "~", at)
+      return true
+    end,
+  }
+end
+
 local TC_SHOW_FIELDS = { "Name", "Cursor", "Duration", "LoopMode", "LoopCount", "TCSlot", "OffsetTCSlot", "AutoStart", "AutoStop", "SwitchOff", "Goto",
   "AssertPrevEvents", "PlaybackAndRecord", "RestartOption", "FrameReadout", "TimeDisplayFormat", "Lock" }
 
@@ -8403,6 +8444,8 @@ local TC_SHOW_FIELDS = { "Name", "Cursor", "Duration", "LoopMode", "LoopCount", 
 ops["timecode.read"] = function(args)
   state.tcReadErrors = 0
   local tc = tcShow(args.timecode)
+  local pack = args.packed == true and tcPacker() or nil
+  local packedCount = 0
   local maxEvents = math.min(tonumber(args.maxEvents) or TC_MAX_EVENTS, TC_MAX_EVENTS)
   local out = { no = safeProp(tc, "no"), addr = safeCall(tc, "Addr"), settings = {}, groups = {}, tracks = {}, ranges = {}, subtracks = {}, events = {}, eventCount = 0, truncated = false }
   for _, f in ipairs(TC_SHOW_FIELDS) do out.settings[f] = getProp(tc, f, true) end
@@ -8420,20 +8463,29 @@ ops["timecode.read"] = function(args)
         for si, st in ipairs(tcChildren(r, nil)) do
           local okN, n = pcall(st.Count, st)
           out.subtracks[#out.subtracks + 1] = { group = gi, track = ti, range = ri, subtrack = si, class = safeCall(st, "GetClass"), name = safeProp(st, "name"), count = okN and n or nil }
-          for ei, e in ipairs(tcChildren(st, nil)) do
+          -- Without the events their number is enough: no handle per event.
+          if maxEvents <= 0 and okN then
+            out.eventCount = out.eventCount + n
+            if n > 0 then out.truncated = true end
+          end
+          if pack then pack.line(gi, ti, ri, si) end
+          for ei, e in ipairs((maxEvents > 0 or not okN) and tcChildren(st, nil) or {}) do
             out.eventCount = out.eventCount + 1
-            if #out.events >= maxEvents then out.truncated = true
+            if #out.events + packedCount >= maxEvents then out.truncated = true
+            elseif pack and pack.add(e, ei) then packedCount = packedCount + 1
             else
               local ev = tcEvent(e, ei)
               ev.group, ev.track, ev.range, ev.subtrack = gi, ti, ri, si
               out.events[#out.events + 1] = ev
             end
           end
+          if pack then pack.close() end
         end
       end
     end
   end
   for _, k in ipairs({ "groups", "tracks", "ranges", "subtracks", "events" }) do out[k] = emptyArray(out[k]) end
+  if pack then out.packed = pack.result() end
   if state.tcReadErrors > 0 then out.readErrors = state.tcReadErrors end
   return out
 end
@@ -8456,7 +8508,7 @@ local function tcEditEvents(args, t)
   if type(changes) ~= "table" or type(removes) ~= "table" or #changes + #removes == 0 then raise("[bad-args] changes or removes must be a non-empty list") end
   local before = st:Count()
   if tonumber(args.count) ~= before then raise(string.format("[changed] the subtrack has %d events, %s expected", before, tostring(args.count))) end
-  local used = {}
+  local used, extras = {}, {}
   local function at(what, i, x)
     local index = type(x) == "table" and tonumber(x.index)
     if not index or index ~= math.floor(index) or index < 1 or index > before then raise(string.format("[bad-args] %s[%d].index must be 1 to %d", what, i, before)) end
@@ -8468,6 +8520,8 @@ local function tcEditEvents(args, t)
     if type(x.was) ~= "table" or now.raw == nil or now.raw ~= tonumber(x.was.raw) or now.token ~= x.was.token or now.status ~= x.was.status or tcCueKey(now.cue) ~= x.was.cue then
       raise(string.format("[changed] event %d is %s at %s (cue %s), not what was read before", index, tostring(now.token), tostring(now.raw), tcCueKey(now.cue)))
     end
+    -- 0.64.0: what the packed read leaves out, for the caller to name before the event goes.
+    if args.check == true then extras[#extras + 1] = { index = index, executeCommand = now.executeCommand, fadeOverride = now.fadeOverride, note = now.note } end
     return e, index
   end
   local plan, drop = {}, {}
@@ -8491,7 +8545,7 @@ local function tcEditEvents(args, t)
     drop[i] = index
   end
   table.sort(drop, function(a, b) return a > b end)
-  if args.check == true then return { action = "edit_events", checked = #plan + #drop } end
+  if args.check == true then return { action = "edit_events", checked = #plan + #drop, extras = emptyArray(extras) } end
   for i, p in ipairs(plan) do
     local okS, err = pcall(function()
       if p.raw then p.event:Set("RawTime", p.raw) end
@@ -8717,6 +8771,17 @@ local function handleLine(client, line)
   return errorReply(id, req.op, result)
 end
 
+-- Whether a request only read: the next one may be answered in the same frame (serviceClients).
+state._onlyReads = function(line)
+  local ok, req = pcall(json.decode, line)
+  if not ok or type(req) ~= "table" then return false end
+  if req.op == "batch" and type(req.args) == "table" and type(req.args.steps) == "table" then
+    for _, s in ipairs(req.args.steps) do if type(s) ~= "table" or state._opClass[s.op or ""] ~= "read" then return false end end
+    return true
+  end
+  return state._opClass[req.op or ""] == "read"
+end
+
 state._handleLine = handleLine  -- exposed for local testing
 state._ops = ops
 state._guardedOps = GUARDED_OPS
@@ -8829,11 +8894,37 @@ local function lineOp(line)
   local ok, req = pcall(json.decode, line)
   return ok and type(req) == "table" and type(req.op) == "string" and req.op or nil
 end
+-- Read after read (0.64.0): a client that waits for each reply would get one per frame. After a frame in which requests only
+-- read, the loop waits LINGER_WAIT for the next line and answers it in the same frame, LINGER_FRAME in all. After anything
+-- else the frame ends as before, because the console applies some changes a frame later. Off while keys or controls are held.
+local LINGER_WAIT, LINGER_FRAME = 0.003, 0.012
+local serviceOnce
 serviceClients = function()
+  local started = now()
+  local wrote, served = serviceOnce()
+  while served > 0 and not wrote and socket.select and not state.stopRequested do
+    local left = LINGER_FRAME - (now() - started)
+    if left <= 0 or #state.clients == 0 or inputBusy() then return end
+    local socks = {}
+    for i, c in ipairs(state.clients) do
+      if c.pending then return end
+      socks[i] = c.sock
+    end
+    local ok, ready = pcall(socket.select, socks, nil, math.min(LINGER_WAIT, left))
+    if not ok or type(ready) ~= "table" or #ready == 0 then return end
+    wrote, served = serviceOnce(true)
+  end
+end
+-- more: another round in the same frame; the frame's key gate stays as it is. Returns whether a request did more than read,
+-- and how many were answered.
+serviceOnce = function(more)
+  local wrote, served = false, 0
+  if not more then
   state.keyFrame = state.serviceKeyFrame or false
   state.serviceKeyFrame = false
+  end
   local n = #state.clients
-  if n == 0 then return end
+  if n == 0 then return wrote, served end
   state.clientCursor = ((state.clientCursor or 0) % n) + 1
   local order = {}
   for k = 0, n - 1 do order[#order + 1] = state.clients[((state.clientCursor - 1 + k) % n) + 1] end
@@ -8849,6 +8940,8 @@ serviceClients = function()
         if full ~= "" then
           if state.keyFrame and KEY_OPS[lineOp(full) or ""] then cl.pending = full; break end
           local response = handleLine(cl, full)
+          served = served + 1
+          if not wrote and not state._onlyReads(full) then wrote = true end
           if not sendAll(cl.sock, response .. "\n") then closed = true; break end
         end
       else
@@ -8864,6 +8957,7 @@ serviceClients = function()
       if state.clients[i] == cl then closeClient(i); log("client disconnected (%d total)", #state.clients) end
     end
   end
+  return wrote, served
 end
 end
 state._serviceClients = serviceClients  -- exposed for local testing

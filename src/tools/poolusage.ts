@@ -151,7 +151,7 @@ export const PAGE_SIZE = 500;
 /** Requests per listing at most (500 000 objects): a guard against a total that never ends. */
 const MAX_PAGES = 1000;
 
-interface ReadAll {
+export interface ReadAll {
   items: Item[];
   complete: boolean;
   reason?: string;

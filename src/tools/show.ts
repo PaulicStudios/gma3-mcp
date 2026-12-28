@@ -76,7 +76,7 @@ export function dialogTarget(title: string, text: unknown): string | null {
 }
 const NEEDS_BRIDGE = "the console runs an older bridge plugin without the show ops (bridge 0.35.0); update the plugin";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const POLL_MS = 150;
+const POLL_MS = 60;
 
 export async function readShowFiles(bridge: Gma3Bridge, t: number): Promise<ShowFiles> {
   try {
@@ -117,7 +117,8 @@ export function showName(raw: unknown): string {
   return n;
 }
 
-export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): Promise<OperationResult> {
+/** `queued` is called once the console has taken the save; what follows is the wait for the file, and the backup copy. */
+export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>, queued?: () => void): Promise<OperationResult> {
   const op = "save_show";
   const errors: string[] = [];
   let name: string | undefined;
@@ -195,6 +196,7 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
       // The request went out and its answer was lost: the save may still run. It is not resent; it is watched.
       queueUncertain = true;
     }
+    if (!queueUncertain) queued?.();
 
     // Poll: answer only SaveShow's own dialog naming this show, stop at any other dialog, finish when a file this save
     // produced is there and current. Only the latest read counts: a failed read is a gap, never the old snapshot.

@@ -42,6 +42,8 @@ handleMeta.__index = function(u, key)
 end
 function methods.Get(u, name, role)
   local v = registry[u].props[tostring(name):lower()]
+  -- As text (with a role) the console reads a Token by its name.
+  if role ~= nil and tostring(name):lower() == "token" and registry[u].class == "CmdEvent" then return registry[u].tokenName end
   if type(v) == "function" then return v(role) end
   return v
 end
@@ -162,7 +164,7 @@ end
 
 
 local r = request("ping")
-check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.63.0", J(r))
+check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.64.0", J(r))
 
 r = request("timecode.read", { timecode = 902 })
 check("a missing show is not found", not r.ok and r.code == "not-found", J(r))
@@ -210,6 +212,32 @@ check("read: the target, one subtrack and six events in storage order with their
 check("read: the Goto's cue with its sequence", ev[3] and ev[3].cue.sequence == 908 and ev[3].cue.no == 2000, J(ev[3]))
 check("read: Flash press and release", ev[4] and ev[4].status == "On" and ev[5].status == "Off" and ev[5].name == "Flash(Release)", J(ev[5]))
 check("read: the empty second track", res and res.tracks[2].target == nil and res.ranges[2].track == 2, J(res and res.tracks[2]))
+do -- packed (0.64.0): the same events as one text; structure only counts them
+  local full = request("timecode.read", { timecode = 901 }).result
+  local got = request("timecode.read", { timecode = 901, packed = true }).result
+  local seen, k = {}, 0
+  for line in got.packed.text:gmatch("[^\n]+") do
+    local g, t, r2, s2, rest = line:match("^(%d+),(%d+),(%d+),(%d+):(.*)$")
+    for one in rest:gmatch("[^;]+") do
+      local ei, raw, code, status, cue = one:match("^(%d+),(%d+),(%-?%d+),([^,]*),(%d+)$")
+      k = k + 1
+      seen[k] = { g, t, r2, s2, ei, raw, got.packed.tokens[code], status == "~" and "nil" or status, cue ~= "0" and got.packed.cues[tonumber(cue)].addr or "nil" }
+    end
+  end
+  local same = k == #full.events and #got.events == 0 and got.eventCount == full.eventCount and got.truncated == false
+  for i, e in ipairs(full.events) do
+    local w = { e.group, e.track, e.range, e.subtrack, e.index, e.raw, e.token, tostring(e.status), tostring(e.cue and e.cue.addr) }
+    for j = 1, 9 do
+      local a, b = seen[i] and seen[i][j], w[j]
+      if tostring(a) ~= tostring(b) and tonumber(a) ~= tonumber(b) or a == nil then same = false end
+    end
+  end
+  check("packed names every event as the full read does", same, J({ got.packed, full.events }))
+  local none = request("timecode.read", { timecode = 901, maxEvents = 0 }).result
+  check("maxEvents 0 counts the events and says that they are missing", none.eventCount == full.eventCount and none.truncated and #none.events == 0, J(none))
+  local part = request("timecode.read", { timecode = 901, maxEvents = 2, packed = true }).result
+  check("packed keeps to maxEvents", part.truncated and part.eventCount == full.eventCount and select(2, part.packed.text:gsub(",~?[^;]*", "%0")) >= 1, J(part.packed))
+end
 r = request("timecode.read", { timecode = 901, maxEvents = 4 })
 check("the event read is bounded and says so", r.ok and r.result.truncated == true and #r.result.events == 4 and r.result.eventCount == 6, J(r))
 

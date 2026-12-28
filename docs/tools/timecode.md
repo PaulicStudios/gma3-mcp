@@ -11,6 +11,7 @@ Four tools author and run timecode shows from structured timestamps, with no man
 tool records.
 
 Bridge **0.25.0** adds `timecode.read` and `timecode.edit` (see [the bridge protocol](../reference.md#timecode-shows-plugin-v0250-sb-08)).
+Bridge **0.64.0** reads the events of a show in a compact form; with an older one everything works, more slowly.
 Bridge **0.62.0** adds `edit_events` to it, which `gma3_edit_timecode` needs to move, change or remove an event.
 Evidence: [the SB-08 probe record](../probes/sb-08-timecode-macos-2.5.1.md).
 
@@ -195,8 +196,8 @@ rebuilt, so other events, tracks, the sound and the settings are never touched.
   written again only when the console let it follow the events, after a failed step too. Event times count from the start of
   their time range; when a range with events has its own start, offset or speed, the length is left to the console and a
   warning says so.
-- Verification compares the whole show with the plan: the edited events, and that every other event, track, target and time
-  range reads as before. After a failed step the show is read too, and `verification` says what differs from the plan.
+- Verification compares the whole show with the plan: the edited events, and that the time, action and cue of every other
+  event, every track, target and time range read as before. After a failed step the show is read too, and `verification` says what differs from the plan.
 - Not checked: locks on groups and tracks, the length of time ranges, fader values and the settings of the show.
 - There is no undo. `edits` in the result has the old time and cue of each event; removed and changed events are listed one by one with
   the exact time (`raw`, seconds x 2^24) and their own settings.

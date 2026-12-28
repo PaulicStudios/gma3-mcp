@@ -183,7 +183,10 @@ Live-tested by silly82 on macOS with the keystroke restart (`test/live/load-show
 
 - `save: true | "label"`: after a verified success the show is saved as `gma3_save_show` does (a text also makes a backup copy
   with that label). The answer has `saved`; it starts with `NO` when the show was not saved, and the write itself is never
-  hidden by a failed save.
+  hidden by a failed save. The answer comes as soon as the console has taken the save; a dialog that blocks it is still said at
+  once. The wait for the file and the backup copy go on behind it, and the next change waits until they are done. If the save
+  then fails, the next answer of any tool starts its last part with `ATTENTION, about an earlier call`. `GMA3_SAVE_BACKGROUND=off`
+  waits as before. If the MCP server is closed right after the answer, the console still saves, but the copy may be missing.
 - `wait_stopped: {timecode, seconds}` (also on `gma3_save_show`): waits until that timecode show stops playing. Still
   playing after `seconds`, or not readable: refused, nothing sent.
 - `now` (recipe cue writes that cook: `gma3_store_recipe_cues`, `gma3_swap_preset`, `gma3_cook_recipes`): what every fixture

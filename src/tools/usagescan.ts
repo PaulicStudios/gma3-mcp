@@ -279,7 +279,7 @@ export async function buildUsageIndex(bridge: Gma3Bridge, requestTimeoutMs: numb
   if (dataPoolOf(bridge) !== undefined) incomplete.push("timecode shows can only be read in the current data pool");
   else
     await each(await poolNumbers("DataPool.Timecodes", "timecode shows", true), (n) => `Timecode ${n}`, async (n) => {
-      const r = await readTimecode(bridge, n, t);
+      const r = await readTimecode(bridge, n, t, "events");
       if (!r) return;
       count("timecodes");
       if (r.truncated) incomplete.push(`only ${r.events.length} of ${r.eventCount} events of Timecode ${n} were read`);

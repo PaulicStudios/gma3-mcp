@@ -54,7 +54,7 @@ import type { RegisterTools, ToolContext } from "./context.js";
 import { dataPoolShape, scopedBridge } from "./datapool.js";
 import { CUE_KEYS, PART_TIMING_KEYS, RECIPE_KEYS } from "./inspection.js";
 import { findReferencesWhere } from "./playback.js";
-import { FIELD_ERRORS_BRIDGE, readAllChildren, versionAtLeast } from "./poolusage.js";
+import { FIELD_ERRORS_BRIDGE, readAllChildren, versionAtLeast, type ReadAll } from "./poolusage.js";
 import type { ObjectRefInfo, PresetRead, PresetRow } from "./presets.js";
 import { cueNo } from "./speed.js";
 import { PART_DATA_BRIDGE, readPartRows, refAddress, refLabel, valueOf } from "./storedvalues.js";
@@ -204,7 +204,11 @@ interface CueEntry {
 
 /** The cues of a sequence (numbers > 0, in order). CueZero and OffCue are counted in `special`. Never throws. */
 export async function listCues(bridge: Gma3Bridge, sequence: number, t: number): Promise<{ cues: CueEntry[]; complete: boolean; reason?: string; special: number; answered: boolean }> {
-  const read = await readAllChildren(bridge, `Sequence ${sequence}`, { fields: ["No"], asText: false }, t);
+  return cuesIn(await readAllChildren(bridge, `Sequence ${sequence}`, { fields: ["No"], asText: false, slim: true }, t), sequence, cueNo);
+}
+
+/** The cues in a listing of a sequence's children; `number` reads the No it was listed with. */
+export function cuesIn(read: ReadAll, sequence: number, number: (no: unknown) => number | null): { cues: CueEntry[]; complete: boolean; reason?: string; special: number; answered: boolean } {
   const cues: CueEntry[] = [];
   let special = 0;
   let unnumbered = 0;
@@ -216,7 +220,7 @@ export async function listCues(bridge: Gma3Bridge, sequence: number, t: number):
     if (it.class !== undefined && it.class !== "Cue") continue;
     // The cue number decides first: an ordinary cue may be named OffCue or CueZero (review of #129). OffCue has no
     // readable No (its read may fail) and CueZero reads 0: only without a usable number does the name mark them.
-    const no = it.fieldErrors?.No === undefined ? cueNo(it.fields?.No) : null;
+    const no = it.fieldErrors?.No === undefined ? number(it.fields?.No) : null;
     if (no !== null && no > 0) {
       cues.push({ no, cue: cueText(no), name: it.name ?? null });
       continue;

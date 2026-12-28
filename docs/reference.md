@@ -20,6 +20,7 @@
 | `GMA3_CHANGE_LOG` | `~/.gma3-mcp/changes.jsonl` | Where `gma3_change_log` keeps the writes of this server; `0`: nowhere |
 | `GMA3_FULL_ANSWERS` | off | `1`: every answer and every tool description in full, as before the short forms ([below](#short-answers-and-descriptions)) |
 | `GMA3_BATCH` | on | `off`: every small request is sent on its own, never several in one `batch` (bridge 0.63.0) |
+| `GMA3_SAVE_BACKGROUND` | on | `off`: a write tool called with `save` answers only when the show file is written (and copied) |
 | `GMA3_AFTER_SAVE_HOOK` | *(none)* | Program started after every verified `gma3_save_show`, with the saved show's name (for example to commit show files to git); see [show.md](tools/show.md) |
 | `GMA3_BACKUP_DIR` | `backups` in the console's shows folder | Folder for the copies `gma3_save_show` makes with `backup`; see [show.md](tools/show.md#backup-copy) |
 | `GMA3_UNDO_GROUPS` / `GMA3_UNDO_EXCLUDE` | off / *(none)* | `1` makes each tool call's commands one console undo group, so one Oops reverts them (bridge 0.55.0). Only commands sent through the bridge's `cmd` op join; property writes, CmdIndirect sends and Lua do not, and `gma3_load_show`, `gma3_save_show` and `gma3_patch_*` are never grouped. While a call runs, an operator's Oops answers "Not possible at the moment". `GMA3_UNDO_EXCLUDE`: more tool names (or `prefix*`) to leave out. `gma3_undo` (bridge 0.56.0) undoes the latest groups after checking they are the console's latest undo steps |
@@ -563,6 +564,14 @@ Both stop at 10000 items (`truncated: true`). Tools: [tools/groups.md](tools/gro
   `budgetMs` (default 100) is used up and, unless `stopOnError: false`, after the first step that did not go through: an error, a command not
   answered with OK, a `set` that does not read back as `expect`. Steps without a reply in the list were not run.
 
+### Several reads in one frame (plugin v0.64.0)
+
+The bridge answers once per console frame. When everything it answered in a frame only read (`state._opClass`; a `batch` of reads
+too), it waits up to 3 ms for the next line and answers it in the same frame, for at most 12 ms per frame. A request that
+is not a read ends the frame, because the console applies some changes one frame later. So does a held key or control.
+
+`children` and `objects` take `slim: true` (0.64.0): items with `name`, `class`, `index` and the asked `fields` only.
+
 ### Preset reads (plugin v0.22.0, SB-03)
 
 Three read-only ops (not guarded, usable with Lua disabled):
@@ -630,7 +639,7 @@ carries `class` (`"Preset"` or `"Part"`), and every row has `cooked` (true when 
 Timecode events have no command-line address, so two ops reach them (evidence:
 [sb-08-timecode-macos-2.5.1.md](probes/sb-08-timecode-macos-2.5.1.md)):
 
-- `timecode.read` `{timecode, maxEvents?}` (read-only): `settings` (Name, Cursor, Duration, RawDuration, LoopMode, LoopCount,
+- `timecode.read` `{timecode, maxEvents?, packed?}` (read-only): `settings` (Name, Cursor, Duration, RawDuration, LoopMode, LoopCount,
   TCSlot, OffsetTCSlot, AutoStart, AutoStop, SwitchOff, Goto, AssertPrevEvents, PlaybackAndRecord, RestartOption,
   FrameReadout, TimeDisplayFormat, Lock), `playing`, and flat lists:
   - `groups`;
@@ -639,6 +648,11 @@ Timecode events have no command-line address, so two ops reach them (evidence:
   - `subtracks` with their class;
   - `events`, each with `group`, `track`, `range`, `subtrack` and `index` (storage order), `raw` (seconds × 2^24),
     `time`, `token`, `status`, `cue` (addr, no ×1000, sequence) and `executeCommand`.
+
+  With `packed: true` (0.64.0) the events come as one text, for about a third of the console calls:
+  `packed: {tokens: {code: name}, cues: [cue...], text}` with a line `group,track,range,subtrack:` per subtrack, then
+  `index,raw,token code,status,cue;...` (`~`: no status; `cue` counts from 1 in `cues`, 0: none). It has no `executeCommand`,
+  `fadeOverride` and `note`. An event that cannot be read this way is still in `events`. `maxEvents: 0` only counts the events.
 
   `eventCount` and `truncated` (more than `maxEvents`, default and maximum 5000) report completeness. The lists are
   flat because replies nest at most six levels.
@@ -653,7 +667,8 @@ Timecode events have no command-line address, so two ops reach them (evidence:
   - `edit_events {group, track, range?, subtrack, count, changes?: [{index, was: {raw, token, status?, cue}, raw?, cue?}], removes?:
     [{index, was}], check?}` (0.62.0). Changes the time or the cue of stored events, then removes events from the end.
     `count` and `was` are what the caller read (`was.cue`: the cue's address, `""` without one): any difference is refused (`[changed]`). Everything is checked before the
-    first write; `check: true` stops there. A removal that leaves another count than expected stops with `[partial]`.
+    first write; `check: true` stops there and answers with
+    `extras: [{index, executeCommand, fadeOverride, note}]` of the named events (0.64.0). A removal that leaves another count than expected stops with `[partial]`.
 
   Target and cue references go through the bridge's guarded object lookup, so an executor range is expanded or refused
   (`[unsafe-range]`) and never reaches `ObjectList`.

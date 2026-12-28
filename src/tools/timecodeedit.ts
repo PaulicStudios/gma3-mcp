@@ -32,6 +32,8 @@ import {
   pairProblems,
   parseTime,
   readTimecode,
+  LENGTH_SETTLES_MS,
+  settledLength,
   sequenceAddresses,
   shiftedTracks,
   timeSchema,
@@ -134,6 +136,9 @@ interface Added {
   action: AskedAction;
   cue?: number;
 }
+
+/** What an event has set beside its time, action and cue. */
+const settingsOf = (x: Partial<RawEvent>) => ({ ...(x.executeCommand && !/^yes$/i.test(x.executeCommand) ? { executeCommand: x.executeCommand } : {}), ...(x.fadeOverride ? { fadeOverride: x.fadeOverride } : {}), ...(x.note ? { note: x.note } : {}) });
 
 /** Only once auto is decided. */
 const tokenOf = (a: AskedAction): string => ACTIONS[a as Action].token;
@@ -244,7 +249,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     // 1. The show as it is.
     let before: TimecodeRead | null;
     try {
-      before = await readTimecode(bridge, n, t);
+      before = await readTimecode(bridge, n, t, "events");
     } catch (err) {
       return refuse("read_timecode", err instanceof Error ? err.message : String(err));
     }
@@ -260,6 +265,8 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     const planned = new Map<RawEvent, Planned & { by: Set<Op> }>();
     const added: Added[] = [];
     const report: Array<Record<string, unknown>> = [];
+    /** Where the report names an event that is changed or removed. */
+    const rows = new Map<RawEvent, Record<string, unknown>>();
     /** What the report says once Go or Goto is chosen. */
     const chosen: Array<() => void> = [];
     const tolerance = fps ? toRaw(0.5 / fps) : toRaw(0.005);
@@ -330,9 +337,13 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
       const one = hits[0];
       const who = (x: RawEvent) => ({ action: actionOf(x.token ?? x.name, x.status) ?? x.token, ...(eventCue(x) !== null ? { cue: eventCue(x) } : {}), at: formatTime(x.raw!, fps) });
       // What the edit overwrites or deletes cannot be read any more: every such event, with its exact time and own settings.
-      const old = (x: RawEvent) => ({ ...who(x), raw: x.raw, ...(x.executeCommand && !/^yes$/i.test(x.executeCommand) ? { executeCommand: x.executeCommand } : {}), ...(x.fadeOverride ? { fadeOverride: x.fadeOverride } : {}), ...(x.note ? { note: x.note } : {}) });
+      const old = (x: RawEvent) => {
+        const r = { ...who(x), raw: x.raw, ...settingsOf(x) };
+        rows.set(x, r);
+        return r;
+      };
       const row: Record<string, unknown> = { edit: i, op: e.op, sequence };
-      if (e.op === "remove") Object.assign(row, hits.length === 1 ? old(one) : { events: hits.length, removed: hits.map(old) });
+      if (e.op === "remove") Object.assign(row, hits.length === 1 ? (old(one), rows.set(one, row), { ...who(one), raw: one.raw, ...settingsOf(one) }) : { events: hits.length, removed: hits.map(old) });
       else {
         Object.assign(row, hits.length === 1 ? { ...who(one), raw: one.raw } : e.op === "change" ? { events: hits.length, before: hits.map(old) } : { events: hits.length, first: who(one), last: who(hits[hits.length - 1]) });
         if (e.op === "move") Object.assign(row, hits.length === 1 ? { to: formatTime(planned.get(one)!.raw!, fps) } : { bySeconds: fromRaw(e.by!) });
@@ -362,7 +373,26 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     // The events of a switched off track do not run, so they do not count for the others.
     const touched = new Set([...slots.filter((x) => x.changed), ...flowBefore.filter((x) => planned.has(x.was as RawEvent))].map((x) => x.lane));
     const quiet = new Set([...offLanes(b)].filter((x) => !touched.has(x)));
-    const flow = await decideFlow(bridge, { slots: slots.filter((x) => !quiet.has(x.lane)), before: flowBefore.filter((x) => !quiet.has(x.lane)), shifted: shiftedTracks(b), addresses: sequenceAddresses(b), coming: around.coming, leaving: around.leaving }, t);
+    const judge = (xs: FlowSlot[], was: FlowSlot[]) => decideFlow(bridge, { slots: xs, before: was, shifted: shiftedTracks(b), addresses: sequenceAddresses(b), coming: around.coming, leaving: around.leaving }, t);
+    // Edits on switched on and switched off tracks in one call: the ones that run are judged without the others, and those
+    // then as if switched on, beside what the first are now.
+    const dark = new Set([...offLanes(b)].filter((x) => touched.has(x)));
+    const mixed = dark.size > 0 && [...touched].some((x) => !dark.has(x));
+    const loud = (x: FlowSlot) => !quiet.has(x.lane) && (!mixed || !dark.has(x.lane));
+    const flow = await judge(slots.filter(loud), flowBefore.filter(loud));
+    if (mixed && !flow.undecided.length) {
+      const settled = slots.map((x): FlowSlot => {
+        if (!loud(x) || !x.changed) return x;
+        const p = x.was ? planned.get(x.was as RawEvent) : undefined;
+        const a = x.was ? undefined : added.find((y) => `${y.group}.${y.track}` === x.lane && y.raw === x.raw && (y.cue ?? null) === x.cue);
+        const action = p?.newAction ?? a?.action ?? x.action;
+        return { ...x, action, own: false, changed: false, put: undefined };
+      });
+      const heard = (x: FlowSlot) => !quiet.has(x.lane);
+      const second = await judge(settled.filter(heard), flowBefore.filter(heard));
+      flow.undecided.push(...second.undecided);
+      flow.warnings.push(...second.warnings.filter((x) => !flow.warnings.includes(x)));
+    }
     if (flow.undecided.length) return refuse("check_cues", `${flow.undecided.join("; ")}, so go or goto cannot be chosen; give the action`);
     warnings.push(...flow.warnings);
     if (b.settings.AssertPrevEvents === "No" && ([...planned.values()].some((p) => p.newAction === "go") || added.some((a) => a.action === "go" && a.cue !== undefined))) warnings.push(ASSERT_WARNING);
@@ -423,6 +453,11 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
       for (const [key, part] of [...chunks(pl.changes).map((c) => ["changes", c] as const), ...chunks(pl.removes).map((c) => ["removes", c] as const)]) {
         if (bridgeProblem) break;
         const s = await edit(bridge, { ...pl.at, count: pl.count, [key]: part, check: true }, t, "check_events");
+        // A packed read leaves out an event's own settings: the bridge names them before the event is changed or removed.
+        for (const x of ((s.detail as { extras?: Array<Partial<RawEvent>> } | undefined)?.extras ?? [])) {
+          const e = work.find((p) => placeOf(p.event) === placeOf({ ...pl.at, index: 0 } as unknown as RawEvent) && p.event.index === x.index)?.event;
+          if (e) Object.assign(rows.get(e) ?? {}, settingsOf(x));
+        }
         if (s.status !== "succeeded") bridgeProblem = /action must be|unknown op|older bridge/i.test(s.error ?? "") ? EDIT_NEEDS_BRIDGE : (s.error ?? "the check got no answer");
       }
     }
@@ -472,21 +507,22 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
     try {
       let after: TimecodeRead | null = null;
       // The console moves the end to the last event a frame later (probe SB-08).
-      if (raw.verify !== false || !ok || keep !== undefined) await sleep(150);
+      if (raw.verify !== false || !ok || keep !== undefined) await sleep(LENGTH_SETTLES_MS);
       // After a failed step too: the part that is stored may have moved the end.
       if (keep !== undefined) {
         // Without the events: every stored time, old or new, is within the length that is kept.
-        const now = await readTimecode(bridge, n, t, true);
+        const now = await readTimecode(bridge, n, t, "structure");
         const got = now?.settings.RawDuration;
         if (now && (typeof got !== "number" || Math.abs(fromRaw(got) - fromRaw(keep)) > 0.01)) {
           const set = await commandStep(bridge, "duration", `Set ${ref} Property "Duration" "${durationText(fromRaw(keep))}"`, t);
           steps.push(set);
           if (set.status !== "succeeded") ok = false;
-          await sleep(150);
+          await sleep(LENGTH_SETTLES_MS);
         }
       }
       if (raw.verify !== false || !ok) {
-        after = await readTimecode(bridge, n, t);
+        after = await readTimecode(bridge, n, t, "events");
+        if (after && keep !== undefined) await settledLength(bridge, n, t, after, keep);
         steps.push(asRead({ name: "read_back", status: "succeeded", op: "timecode.read" }));
         const addedPer = new Map<string, number>();
         for (const a of added) { const k = `${a.group}.${a.track}.1.${expectedSubtrack(b, a.group, a.track)}`; addedPer.set(k, (addedPer.get(k) ?? 0) + 1); }
@@ -495,7 +531,7 @@ export async function editTimecode(ctx: ToolContext, raw: EditTimecodeArgs, arou
           const got = after.settings.RawDuration;
           if (typeof got !== "number" || Math.abs(fromRaw(got) - fromRaw(keep)) > 0.01) problems.unshift(`the show's length reads ${typeof got === "number" ? formatTime(got, fps) : "nothing"}, it was ${formatTime(keep, fps)}`);
         }
-        const checked = `the whole ${ref} against the plan: the edited events, every other event, and that the tracks, targets, sounds and the start, offset and speed of the time ranges are unchanged${keep !== undefined ? ", the length too" : ""}`;
+        const checked = `the whole ${ref} against the plan: the edited events, the time, action and cue of every other event, and that the tracks, targets, sounds and the start, offset and speed of the time ranges are unchanged${keep !== undefined ? ", the length too" : ""}`;
         verification = problems.length ? { status: "mismatched", checked, detail: `${problems.slice(0, 12).join("; ")}${problems.length > 12 ? `; and ${problems.length - 12} more` : ""}` } : { status: "matched", checked };
         if (after) extra.show = { eventCount: after.eventCount, durationSeconds: typeof after.settings.RawDuration === "number" ? fromRaw(after.settings.RawDuration) : null };
       }
@@ -537,7 +573,7 @@ function expectedSubtrack(b: TimecodeRead, group: number, track: number): number
  * track has one; added when it has none, as go or goto, whichever fits there.
  */
 export async function gotoEdits(bridge: Gma3Bridge, timecode: number, sequence: number, cues: Array<{ cue: string; at: number }>, t: number): Promise<{ edits: Array<Record<string, unknown>> } | { error: string }> {
-  const b = await readTimecode(bridge, timecode, t);
+  const b = await readTimecode(bridge, timecode, t, "events");
   if (!b) return { error: `Timecode ${timecode} does not exist` };
   if (b.readErrors || b.truncated) return { error: `Timecode ${timecode} could not be read completely` };
   const many: string[] = [];
